@@ -66,14 +66,6 @@ pub struct MachineArgs {
     #[arg(long = "log-level", value_name = "LOG_LEVEL", value_parser = parse_log_level)]
     pub log_level: Option<LogLevel>,
 
-    /// Record structured network policy events independently of the log level.
-    #[arg(long, hide = true)]
-    pub network_policy_events: bool,
-
-    /// Select the network events this process may record.
-    #[arg(long, hide = true, requires = "network_policy_events")]
-    pub network_policy_event_filters: Option<String>,
-
     /// Read end of the attached-parent watchdog pipe.
     #[cfg(unix)]
     #[arg(long = "parent-watch-fd", hide = true)]
@@ -183,6 +175,18 @@ pub fn run(args: MachineArgs) -> ! {
             std::process::exit(2);
         }
     };
+    if let Some(journal) = launch
+        .recording
+        .as_ref()
+        .and_then(|recording| recording.network.as_ref())
+        && (!cfg!(all(unix, feature = "net"))
+            || !journal.directory.is_absolute()
+            || !journal.retention.has_valid_budget()
+            || journal.filters.is_empty())
+    {
+        eprintln!("invalid or unsupported network policy journal configuration");
+        std::process::exit(2);
+    }
     #[cfg(unix)]
     let parent_watchdog = match args
         .parent_watch_fd
@@ -390,6 +394,7 @@ pub fn run(args: MachineArgs) -> ! {
 
     let config = Config {
         retention_source: launch.retention_source,
+        recording: launch.recording.unwrap_or_default(),
         agent_transport: args.agent_transport,
         sandbox_name: args.sandbox_name,
         sandbox_id: args.sandbox_id,
@@ -827,8 +832,6 @@ mod tests {
             sandbox_name: "test".to_string(),
             sandbox_id: 1,
             log_level: None,
-            network_policy_events: false,
-            network_policy_event_filters: None,
             #[cfg(unix)]
             parent_watch_fd: None,
             #[cfg(unix)]

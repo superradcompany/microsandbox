@@ -15,6 +15,7 @@
 
 pub(crate) mod backend;
 mod dns;
+mod events;
 pub(crate) mod layers;
 mod network;
 pub(crate) mod persistence;
@@ -241,6 +242,14 @@ pub struct GlobalConfig {
     /// Host-owned secret-store settings.
     #[config_patch(nested)]
     pub secrets: HostSecretsConfig,
+
+    /// Host journal retention and administrator label selection.
+    #[config_patch(nested)]
+    pub events: HostEventsConfig,
+
+    /// Host-owned ordinary log settings.
+    #[config_patch(nested)]
+    pub logs: HostLogsConfig,
 }
 
 /// Compatibility alias for the backend-owned global configuration.
@@ -382,6 +391,10 @@ pub struct SandboxDefaults {
     /// Default OCI rootfs settings.
     #[config_patch(nested)]
     pub oci: OciSandboxDefaults,
+
+    /// Default event recording options.
+    #[config_patch(nested)]
+    pub events: SandboxEvents,
 
     /// Default shell for interactive sessions and scripts.
     pub shell: String,
@@ -820,6 +833,7 @@ impl Default for SandboxDefaults {
             thp: TransparentHugePagePolicy::Madvise,
             nested_virt: None,
             oci: OciSandboxDefaults::default(),
+            events: SandboxEvents::default(),
             shell: "/bin/sh".into(),
             workdir: None,
             outbound_proxy: None,
@@ -971,6 +985,8 @@ fn launched_runtimes_can_share_as(
 
 pub use backend::{BackendContext, ContextProfile};
 pub use dns::{HostDnsConfig, HostDnsConfigPatch};
+pub use events::{HostEventsConfig, HostEventsConfigPatch, HostLogsConfig, HostLogsConfigPatch};
+pub use microsandbox_types::network_event::{SandboxEvents, SandboxEventsPatch};
 pub use network::{HostNetworkConfig, HostNetworkConfigPatch, HostTcpConfig, HostTcpConfigPatch};
 pub(crate) use registry::RegistrySettingsPatch;
 pub use registry::{
@@ -1053,7 +1069,8 @@ mod tests {
                     "user_id": "employee"
                 },
                 "metrics_sample_interval_ms": 2500,
-                "disable_metrics_sample": true
+                "disable_metrics_sample": true,
+                "events": {"record": ["network"]}
             },
             "runtime": {
                 "strict_host_files": true,
@@ -1091,7 +1108,14 @@ mod tests {
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
             "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]},
             "network": {"tcp": {"nagle": true}},
-            "secrets": {"store": "file"}
+            "secrets": {"store": "file"},
+            "logs": {"structured": true},
+            "events": {
+                "max_age": "12h",
+                "max_bytes": 1048576,
+                "retain_platform_label_keys": ["platform.owner"],
+                "exclude_label_prefixes": ["platform."]
+            }
         });
         let mut previous = expected.clone();
         previous["allowed_backends"] = serde_json::json!(["local", "cloud"]);

@@ -61,13 +61,14 @@ use microsandbox_protocol::{
     exec::ExecRlimit,
 };
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
-use microsandbox_runtime::launch::{FileMountConfig, LaunchConfig, Lifecycle};
+use microsandbox_runtime::launch::{
+    FileMountConfig, LaunchConfig, Lifecycle, NetworkRecordingConfig, RecordingConfig,
+};
 use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
+use microsandbox_types::events::EventRetention;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
-#[cfg(unix)]
-use microsandbox_utils::event_retention::{EventRetention, MAX_AGE_ENV, MAX_BYTES_ENV};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
@@ -210,26 +211,14 @@ pub enum SpawnMode {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
-    /// Verify the recording capability before an existing sandbox's state changes.
-    pub(crate) async fn validate_event_recording_before_start(
-        &self,
-        enabled: bool,
-    ) -> MicrosandboxResult<()> {
-        if !enabled {
-            return Ok(());
-        }
-        #[cfg(feature = "embed-binaries")]
-        let runtime = crate::setup::ensure_runtime(
-            self.config(),
-            crate::setup::InstallOptions {
-                source: crate::setup::InstallSource::EmbeddedArchive,
-                ..Default::default()
-            },
-        )
-        .await?;
-        #[cfg(not(feature = "embed-binaries"))]
-        let runtime = crate::setup::resolve_runtime(self.config())?;
-        launch_contract::validate_network_policy_events(&runtime.msb_path, enabled).await
+    /// Project the effective launch settings into the persisted active configuration.
+    pub(crate) fn active_launch_config(&self, config: &SandboxConfig) -> SandboxConfig {
+        let mut active = config.clone_for_active_persistence();
+        active.spec.events.record = self
+            .config_sources()
+            .event_selectors(config)
+            .map(<[_]>::to_vec);
+        active
     }
 
     /// Complete filesystem preparation while its storage owner is still held.
@@ -258,7 +247,7 @@ impl LocalContext {
         .await?;
         #[cfg(not(feature = "embed-binaries"))]
         crate::setup::resolve_runtime(self.config())?;
-        launch_contract::validate_runtime_config(config, self.config()).await?;
+        self.validate_runtime_config(config).await?;
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
         let scripts = config.spec.runtime.scripts.clone();
@@ -319,15 +308,6 @@ impl LocalContext {
         mode: SpawnMode,
         lifecycle_guard: Option<SandboxLifecycleGuard>,
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
-        let effective = self.launch_network_event_recording(config);
-        let mut overridden;
-        let config = if effective == &config.network_event_recording {
-            config
-        } else {
-            overridden = config.clone();
-            overridden.network_event_recording = effective.clone();
-            &overridden
-        };
         let lifecycle_guard = match lifecycle_guard {
             Some(guard) => Some(guard),
             None => Some(
@@ -402,9 +382,16 @@ impl LocalContext {
                 .resolve_network(network)
                 .await?
         };
-        launch_contract::validate_network_policy_events(
+        let selectors = self
+            .config_sources()
+            .event_selectors(config)
+            .unwrap_or_default();
+        let label_policy = self.config_sources().label_recording_policy();
+        launch_contract::validate_event_capabilities(
             &resolved_runtime.msb_path,
-            config.records_network_policy_events(),
+            !selectors.is_empty(),
+            label_policy.is_some(),
+            global.logs.structured,
         )
         .await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
@@ -696,10 +683,31 @@ impl LocalContext {
         }
         // Only advertise private tracking to a runtime that passed protected-state admission.
         if retention_supported {
+            let active_config = self.active_launch_config(config);
             launch.retention_source = Some(microsandbox_runtime::retention::RetentionSource {
-                configuration: serde_json::to_value(config.clone_for_persistence())?,
+                configuration: serde_json::to_value(active_config)?,
             });
         }
+
+        let events = &self.config().events;
+        if !selectors.is_empty() || label_policy.is_some() || global.logs.structured {
+            launch.recording = Some(RecordingConfig {
+                network: (!selectors.is_empty()).then(|| NetworkRecordingConfig {
+                    directory: self.config().home().join(microsandbox_utils::EVENTS_SUBDIR),
+                    retention: EventRetention {
+                        max_age: events.max_age,
+                        max_bytes: events.max_bytes,
+                    },
+                    filters: selectors
+                        .iter()
+                        .map(crate::logs::EventRecordingSelector::network_filter)
+                        .collect(),
+                }),
+                structured_logs: global.logs.structured,
+                labels: label_policy,
+            });
+        }
+
         let launch_value = match launch_contract.encode_for_runtime(&msb_path, &launch).await {
             Ok(launch) => launch,
             Err(error) => {
@@ -751,12 +759,6 @@ impl LocalContext {
         // A detached runtime's Windows creation flags are set by `spawn_runtime_command`.
         let mut cmd = Command::new(&msb_path);
         cmd.args(visible);
-        #[cfg(unix)]
-        if config.records_network_policy_events() {
-            let retention = self.config_sources().event_retention();
-            cmd.env(MAX_AGE_ENV, EventRetention::format_age(retention.max_age));
-            cmd.env(MAX_BYTES_ENV, retention.max_bytes.to_string());
-        }
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
             // even if an installation changes after the SDK's earlier capability probe.
@@ -2668,12 +2670,6 @@ fn machine_cli_args(
         visible.push(OsString::from("--restore"));
     }
 
-    if config.records_network_policy_events() {
-        visible.push(OsString::from("--network-policy-events"));
-        visible.push(OsString::from("--network-policy-event-filters"));
-        visible.push(serde_json::to_string(&config.network_event_recording)?.into());
-    }
-
     if let Some(log_level) = config.spec.runtime.log_level {
         visible.push(OsString::from(sandbox_log_level_cli_flag(log_level)));
     }
@@ -2710,6 +2706,7 @@ fn machine_cli_args(
     }
 
     let mut launch = LaunchConfig {
+        recording: None,
         protected_guest_state: true,
         owned_volumes: config
             .spec

@@ -52,11 +52,9 @@ func TestRecordingFiltersAreForwardedByCreateAndRestoreOptions(t *testing.T) {
 		Directions: []PolicyDirection{},
 	}
 	var create SandboxConfig
-	WithRecordEvents(EventCategoryNetwork)(&create)
-	WithRecordEventFilters(filter)(&create)
+	WithRecordEvents(EventCategoryNetwork, filter)(&create)
 	var restore RestoreConfig
-	WithRestoreRecordEvents(EventCategoryNetwork)(&restore)
-	WithRestoreRecordEventFilters(filter)(&restore)
+	WithRestoreRecordEvents(EventCategoryNetwork, filter)(&restore)
 	created := buildFFICreateOptions(create)
 	restored := buildFFIRestoreOptions("snapshot", restore)
 	for _, options := range []any{created, restored} {
@@ -68,18 +66,16 @@ func TestRecordingFiltersAreForwardedByCreateAndRestoreOptions(t *testing.T) {
 		if err := json.Unmarshal(encoded, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		if got := string(decoded["record_event_filters"]); got != `[{"category":"network","kind":"secret","outcomes":["substituted"],"directions":[]}]` {
-			t.Fatalf("record_event_filters = %s", got)
+		if got := string(decoded["record_events"]); got != `["network",{"category":"network","kind":"secret","outcomes":["substituted"],"directions":[]}]` {
+			t.Fatalf("record_events = %s", got)
 		}
-		if _, exists := decoded["record_events"]; exists {
-			t.Fatal("category shorthand should be cleared by the filter option")
-		}
+
 	}
-	WithRecordEventFilters()(&create)
-	WithRestoreRecordEventFilters()(&restore)
-	for _, filters := range []*[]ffi.EventRecordingFilter{
-		buildFFICreateOptions(create).RecordEventFilters,
-		buildFFIRestoreOptions("snapshot", restore).RecordEventFilters,
+	WithRecordEvents()(&create)
+	WithRestoreRecordEvents()(&restore)
+	for _, filters := range []*[]any{
+		buildFFICreateOptions(create).RecordEvents,
+		buildFFIRestoreOptions("snapshot", restore).RecordEvents,
 	} {
 		if filters == nil || *filters == nil || len(*filters) != 0 {
 			t.Fatalf("explicitly disabled recording must encode as an empty array: %#v", filters)

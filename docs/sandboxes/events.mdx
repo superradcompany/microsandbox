@@ -6,7 +6,8 @@ icon: "bolt"
 
 Sandbox events are structured records you can replay or follow through the CLI
 and SDK. Network policy is the first category. Record and read events on local
-Linux and macOS sandboxes. Cloud returns an unsupported-operation error.
+Linux and macOS sandboxes. The runtime writes records to files on the local host.
+Reading sandbox events on Cloud returns an unsupported-operation error.
 
 ## Record and follow events
 
@@ -190,9 +191,61 @@ msb events audit-demo --category network --since 10m --json
 ```
 </CodeGroup>
 
-Omit the category filter to read every recorded category. In the CLI, omit the sandbox name to read the whole local home. For example, `msb events --category network --follow --json` follows network events across sandboxes.
+Omit the category filter to read every recorded category. Open a stream on a
+context's sandbox collection to read by name after deletion or to read the whole
+local home. The CLI selects the whole home when you omit the sandbox name.
 
-Each JSON line includes the sandbox, category, kind, and outcome, with event-specific fields in `details`. A follower continues when retention removes older files. A saved cursor into an evicted file expires. See the [CLI reference](/cli/sandbox-commands#msb-events) for cursor resume and a JSON example.
+<CodeGroup>
+```typescript TypeScript
+import { LocalContext } from "microsandbox";
+
+const events = await new LocalContext().sandboxes.eventStream("audit-demo");
+for await (const event of events) console.log(event.kind, event.labels);
+```
+
+```rust Rust
+use microsandbox::{context::configured_context, logs::EventStreamOptions};
+
+let options = EventStreamOptions::default();
+let events = configured_context().sandboxes().event_stream(Some("audit-demo"), &options).await?;
+```
+
+```python Python
+from microsandbox import LocalContext
+
+events = await LocalContext().sandboxes.event_stream("audit-demo")
+async for event in events:
+    print(event.kind, event.labels)
+```
+
+```go Go
+local, err := m.NewLocalContext(m.LocalOptions{})
+if err != nil {
+    return err
+}
+events, err := local.Sandboxes().EventStream(ctx, "audit-demo", m.EventStreamOptions{})
+if err != nil {
+    return err
+}
+defer events.Close()
+```
+
+```ruby Ruby
+require "microsandbox"
+
+events = Microsandbox::Sandbox.local.event_stream("audit-demo")
+events.each { |event| puts event.kind }
+```
+
+```bash CLI
+msb events audit-demo --since 1h --until 10m --json
+msb events --category network --follow --json
+```
+</CodeGroup>
+
+Each JSON line includes the sandbox, category, kind, and outcome. Event-specific
+fields are in `details`, and `labels` holds the filtered capture-time snapshot
+when available. A follower continues when retention removes older files. A saved cursor into an evicted file expires. See the [CLI reference](/cli/sandbox-commands#msb-events) for cursor resume and a JSON example.
 
 ## Network policy events
 
@@ -206,7 +259,7 @@ import { Sandbox } from "microsandbox";
 
 const sandbox = await Sandbox.builder("audit-demo")
     .image("alpine")
-    .recordEventFilters([
+    .recordEvents([
         { category: "network", kind: "dns", outcomes: ["denied"] },
         { category: "network", kind: "secret", outcomes: ["substituted"] },
     ])
@@ -215,7 +268,7 @@ const sandbox = await Sandbox.builder("audit-demo")
 
 ```rust Rust
 use microsandbox::{Sandbox, logs::{
-    EventRecordingFilter, EventRecordingSelector, NetworkEventFilter,
+    EventRecordingFilter, NetworkEventFilter,
     NetworkEventKind, NetworkEventOutcome,
 }};
 
@@ -229,9 +282,9 @@ secrets.outcomes = Some(vec![NetworkEventOutcome::Substituted]);
 
 let sandbox = Sandbox::builder("audit-demo")
     .image("alpine")
-    .record_event_filters([
-        EventRecordingSelector::Filter(EventRecordingFilter::Network(dns)),
-        EventRecordingSelector::Filter(EventRecordingFilter::Network(secrets)),
+    .record_events([
+        EventRecordingFilter::Network(dns),
+        EventRecordingFilter::Network(secrets),
     ])
     .create()
     .await?;
@@ -243,7 +296,7 @@ from microsandbox import Sandbox
 sandbox = await Sandbox.create(
     "audit-demo",
     image="alpine",
-    record_event_filters=[
+    record_events=[
         {"category": "network", "kind": "dns", "outcomes": ["denied"]},
         {"category": "network", "kind": "secret", "outcomes": ["substituted"]},
     ],
@@ -252,7 +305,7 @@ sandbox = await Sandbox.create(
 
 ```go Go
 sandbox, err := m.CreateSandbox(ctx, "audit-demo", m.WithImage("alpine"),
-    m.WithRecordEventFilters(
+    m.WithRecordEvents(
         m.EventRecordingFilter{
             Category: m.EventCategoryNetwork,
             Kind:     m.EventKindDNS,
@@ -276,7 +329,7 @@ require "microsandbox"
 sandbox = Microsandbox::Sandbox.create(
   "audit-demo",
   image: "alpine",
-  record_event_filters: [
+  record_events: [
     { category: :network, kind: :dns, outcomes: [:denied] },
     { category: :network, kind: :secret, outcomes: [:substituted] }
   ]
@@ -315,8 +368,18 @@ query strings.
 
 Omit `events.record` to inherit the local default from `sandbox_defaults.events.record`
 in `config.json`. Set `events.record` to `[]` or use `--no-record-events` to
-turn off recording for one sandbox. Administrators can enforce filters.
+turn off recording for one sandbox. In Rust, use `disable_event_recording()`.
+Administrators can enforce filters.
 [Managed configuration](/enterprise/managed-configuration#require-network-policy-event-recording)
+
+New selectors take effect when the sandbox starts. If the running sandbox
+already uses the requested selectors, saving them does not require a restart.
+
+You can use the same Sandboxfile to create or restore a sandbox on Cloud. Cloud
+ignores an explicit `events.record` list, including `[]`, and continues with a
+warning. The CLI shows the warning on stderr. SDK callers can receive it through
+Rust tracing. A request to change event recording through Cloud `modify()`
+returns an unsupported-operation error.
 
 Records omit credential values, query values, and request bodies. A secret
 substitution identifies the environment variable and the field that received it.
@@ -328,26 +391,37 @@ Older Microsandbox versions can restart the sandbox without recording.
 
 ## Retention
 
-Journaled events remain available after a sandbox stops or is deleted. The
-runtime stores events and launch labels in private per-run journals under
-`$MSB_HOME/events`. When a secret violation triggers termination, the runtime
-blocks the request and waits for the journal write before requesting teardown.
+Recorded events remain available after a sandbox stops or is deleted. The
+runtime stores events and the labels active when each event was captured in
+private per-run files under `$MSB_HOME/events`. These files stay on the host.
+When a secret violation triggers termination, the runtime blocks the request
+and gives the event up to two seconds to be saved before requesting teardown.
+If the write times out, the runtime logs an error and proceeds with teardown.
 This also applies to ephemeral sandboxes.
 
 Each run keeps up to four files, each at most 10 MiB. The runtime clears expired
 closed files when recording starts or rotates to a new file. It removes the
-oldest closed files first when the journal needs space, and keeps each run's
+oldest closed files first when the event store needs space, and keeps each run's
 metadata until its last file is gone.
 
 Set the age and shared byte budget in [`events`](/configuration#events). If the
-recording queue fills or a journal write fails, the runtime reports the problem
-and uses the regular runtime log. Network policy enforcement continues. The
-runtime log can disappear when the sandbox is deleted. During ordinary shutdown,
-the runtime gives queued writes up to one second to finish. If an independent
-shutdown starts while a violation is waiting to be saved, its record can be
-lost when that window expires.
+recording queue fills or an event write fails, the runtime logs the problem and
+the affected events may be lost. Network policy enforcement continues. A reserved
+slot keeps ordinary traffic from crowding out the event that triggers termination.
+If the runtime cannot open the event store when recording is requested, startup fails.
+During ordinary shutdown, the runtime gives queued writes up to one second to
+finish. If an independent shutdown starts while a violation is waiting to be
+saved, its record can be lost when that window expires.
 
-The home budget covers all journals in the selected local home. Treat reads
-without a sandbox name as a host operator interface on a shared worker. Tenant-facing
+The home budget covers all recorded events in the selected local home. On a
+shared worker, reads without a sandbox name are for host operators. Tenant-facing
 collectors need to authorize access using trusted sandbox ownership metadata.
-Saved event labels provide context for ingestion.
+Live edits apply to events captured after the edit takes effect. Earlier events
+retain their previous labels, including events still waiting to be written when
+the edit is applied. If an event and its label snapshot exceed the
+maximum record size together, the runtime preserves the event with labels
+unavailable. Administrators can [control which labels are retained](/enterprise/managed-configuration#retain-event-labels).
+
+Rust collectors can use `microsandbox::logs::jsonl::SegmentReader`
+to read event log segments and [versioned sandbox logs](/sandboxes/logs#versioned-logs-for-collectors).
+Event streams support retention and cursor resume directly.

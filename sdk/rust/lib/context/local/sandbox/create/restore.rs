@@ -770,7 +770,7 @@ esac
 
         assert_eq!(
             rows.iter()
-                .map(|(row, _)| row.name.as_str())
+                .map(|row| row.model.name.as_str())
                 .collect::<Vec<_>>(),
             ["replaceable"]
         );
@@ -975,7 +975,7 @@ esac
         let error = LocalContext::insert_starting_sandbox_record(
             pools.write(),
             &config,
-            Some(backend.config()),
+            Some(backend.as_ref()),
         )
         .await
         .unwrap_err();

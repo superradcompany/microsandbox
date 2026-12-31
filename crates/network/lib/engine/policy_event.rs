@@ -1,111 +1,64 @@
 //! Shared publisher for final network policy decisions.
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use microsandbox_types::Direction;
 use microsandbox_types::network_event::{
-    NetworkEventFilter, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, TARGET,
+    NetworkEventFilter, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord,
 };
-use serde::Serialize;
 
 use crate::policy::Protocol;
-
-//--------------------------------------------------------------------------------------------------
-// Constants
-//--------------------------------------------------------------------------------------------------
-
-/// Policy-event publisher for the run owned by this runtime process.
-#[doc(hidden)]
-pub static POLICY_EVENTS: PolicyEventPublisher = PolicyEventPublisher {
-    run_id: OnceLock::new(),
-    sink: OnceLock::new(),
-    filters: OnceLock::new(),
-};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Publishes network decisions and optionally records them in the VM run's journal.
-#[doc(hidden)]
+/// Publishes network decisions to the recorder owned by one VM.
+#[derive(Clone, Default)]
 pub struct PolicyEventPublisher {
-    run_id: OnceLock<i32>,
-    sink: OnceLock<Box<PolicyEventSink>>,
-    filters: OnceLock<Vec<NetworkEventFilter>>,
+    run_id: Option<i32>,
+    sink: Option<Arc<PolicyEventSink>>,
+    filters: Arc<[NetworkEventFilter]>,
 }
 
-type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> bool + Send + Sync;
-
-#[derive(Serialize)]
-struct TracedRecord<'a> {
-    #[serde(flatten)]
-    record: &'a NetworkEventRecord,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    journaled: bool,
-}
+type PolicyEventSink = dyn Fn(&NetworkEventRecord) + Send + Sync;
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
 impl PolicyEventPublisher {
-    /// Set the recording filters for this runtime process before publishing events.
-    #[doc(hidden)]
-    pub fn set_filters(&self, filters: Vec<NetworkEventFilter>) {
-        let _ = self.filters.set(filters);
-    }
-
-    /// Attribute events to the single VM run owned by the runtime subprocess.
-    #[doc(hidden)]
-    pub fn set_run_id(&self, run_id: i32) {
-        let _ = self.run_id.set(run_id);
-    }
-
-    /// Install a nonblocking host sink before the VM starts producing events.
-    /// It returns whether it accepted responsibility for recording and tracing.
-    #[doc(hidden)]
-    pub fn set_sink(&self, sink: impl Fn(&NetworkEventRecord) -> bool + Send + Sync + 'static) {
-        let _ = self.sink.set(Box::new(sink));
-    }
-
-    /// Whether the current subscriber enables the policy event target.
-    pub fn enabled(&self) -> bool {
-        tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
+    /// Bind the run identity, selection, and nonblocking recorder before networking starts.
+    pub fn new(
+        run_id: i32,
+        filters: Vec<NetworkEventFilter>,
+        sink: impl Fn(&NetworkEventRecord) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            run_id: Some(run_id),
+            filters: filters.into(),
+            sink: Some(Arc::new(sink)),
+        }
     }
 
     pub(crate) fn explicitly_records_secret(&self, outcome: NetworkEventOutcome) -> bool {
-        self.enabled()
-            && self.filters.get().is_some_and(|filters| {
-                filters.iter().any(|filter| {
-                    filter.matches_decision(NetworkEventKind::Secret, outcome, Direction::Egress)
-                })
-            })
+        self.filters.iter().any(|filter| {
+            filter.matches_decision(NetworkEventKind::Secret, outcome, Direction::Egress)
+        })
     }
 
     pub(crate) fn emit(&self, build: impl FnOnce() -> NetworkEventRecord) {
-        if !self.enabled() {
-            return;
-        }
-        let mut record = build();
-        if let Some(filters) = self.filters.get()
-            && !filters.iter().any(|filter| filter.matches(&record))
-        {
-            return;
-        }
-        record.run_id = self.run_id.get().copied();
-        if !self.sink.get().is_some_and(|sink| sink(&record)) {
-            self.trace(&record, false);
-        }
-    }
-
-    /// Publish the targeted log copy after the host journal write or fallback.
-    #[doc(hidden)]
-    pub fn trace(&self, record: &NetworkEventRecord, journaled: bool) {
-        let Ok(record) = serde_json::to_string(&TracedRecord { record, journaled }) else {
+        let Some(sink) = &self.sink else {
             return;
         };
-        tracing::debug!(target: TARGET, "{record}");
+        let mut record = build();
+        if !self.filters.iter().any(|filter| filter.matches(&record)) {
+            return;
+        }
+
+        record.run_id = self.run_id;
+        sink(&record);
     }
 
     pub(crate) fn dns(

@@ -57,6 +57,7 @@ import {
   LogStream,
   EventStream,
   type EventStreamOptions,
+  eventStreamOptionsToNapi,
   type LogReadOptions,
   type LogStreamOptions,
   logEntryFromNapi,
@@ -702,7 +703,7 @@ export class Sandbox implements AsyncDisposable {
       throw new Error("Sandbox event streams require a newer Microsandbox native SDK.");
     }
     const raw = await withMappedErrors(() =>
-      open.call(this.inner, logStreamOptionsToNapi(opts), opts?.categories),
+      open.call(this.inner, eventStreamOptionsToNapi(opts)),
     );
     return new EventStream(raw);
   }

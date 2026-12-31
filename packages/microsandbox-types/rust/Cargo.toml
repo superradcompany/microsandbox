@@ -35,6 +35,7 @@ ts = [
 ]
 
 [dependencies]
+humantime = "2"
 tokio = { workspace = true, optional = true }
 chrono.workspace = true
 dprint-plugin-typescript = { version = "=0.95", optional = true }

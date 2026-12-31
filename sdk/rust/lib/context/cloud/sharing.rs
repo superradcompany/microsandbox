@@ -101,8 +101,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let user = directory.path().join("config.json");
         let managed = directory.path().join("managed.json");
-        std::fs::write(&user, r#"{"sandbox_defaults":{"cpus":4}}"#).unwrap();
-        std::fs::write(&managed, r#"{"overrides":{"sandbox_defaults":{"cpus":2}}}"#).unwrap();
+        std::fs::write(
+            &user,
+            r#"{"sandbox_defaults":{"cpus":4,"events":{"record":["network"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &managed,
+            r#"{"overrides":{"sandbox_defaults":{"cpus":2,"events":{"record":[]}}}}"#,
+        )
+        .unwrap();
         let source = RemoteContext::builder()
             .url("https://original.example")
             .api_key("original-key")
@@ -130,14 +138,9 @@ mod tests {
         assert_eq!(derived.inner.api_key, "derived-key");
         assert_eq!(derived.inner.request_timeout, Duration::from_secs(17));
         assert_eq!(derived.inner.user_agent.as_deref(), Some("captured-agent"));
-        assert_eq!(
-            derived
-                .config_sources()
-                .resolved_config()
-                .sandbox_defaults
-                .cpus,
-            2
-        );
+        let defaults = &derived.config_sources().resolved_config().sandbox_defaults;
+        assert_eq!(defaults.cpus, 2);
+        assert!(defaults.events.is_unset());
         assert!(Arc::ptr_eq(&source.inner.config, &derived.inner.config));
         assert!(!Arc::ptr_eq(&source.inner, &derived.inner));
         assert!(derived.agent_identity.is_none());

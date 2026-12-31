@@ -37,7 +37,8 @@ use microsandbox_protocol::bulk::BulkOffer;
 use microsandbox_protocol::bulk::BulkRecord;
 use microsandbox_protocol::bulk::{
     BULK_FLOW_MASK_GUEST_TO_HOST, BULK_HEADER_SIZE, BulkAccepted, BulkCancel, BulkCancelReason,
-    BulkCredit, BulkFinish, BulkFlow, BulkKind, MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
+    BulkCredit, BulkFinish, BulkFlow, BulkKind, DEFAULT_FILESYSTEM_BULK_WINDOW,
+    MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
 };
 use microsandbox_protocol::codec::{self, MAX_FRAME_SIZE, MAX_WIRE_FRAME};
 #[cfg(test)]
@@ -185,7 +186,7 @@ const AGENT_WRITE_CONTROL_BYTES: usize = 8 * 1024 * 1024;
 const BULK_WRITE_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
 
 /// Maximum bytes queued for one bulk correlation.
-const BULK_WRITE_FLOW_CAPACITY: usize = 8 * 1024 * 1024;
+const BULK_WRITE_FLOW_CAPACITY: usize = DEFAULT_FILESYSTEM_BULK_WINDOW as usize;
 
 /// Per-correlation deficit increment for the bulk lane.
 const BULK_WRITE_QUANTUM: usize = 256 * 1024;
@@ -8144,10 +8145,11 @@ mod tests {
         const PAYLOAD: &[u8] = &[0x2d; 1024 * 1024];
 
         let id = 53;
-        let budget = Arc::new(Semaphore::new(16 * 1024 * 1024));
+        let max_records = (BULK_WRITE_FLOW_CAPACITY / PAYLOAD.len()) as u64;
+        let budget = Arc::new(Semaphore::new(BULK_WRITE_FLOW_CAPACITY + 2 * PAYLOAD.len()));
         let mut merger = GuestFrameMerger::default();
         merger.register(TEST_INCARNATION, id).unwrap();
-        for record in 0..8 {
+        for record in 0..max_records {
             let offset = 1 + record * PAYLOAD.len() as u64;
             assert!(
                 merger
@@ -8159,11 +8161,11 @@ mod tests {
 
         let error = merger
             .push(lane_frame(
-                encoded_raw(id, 1 + 8 * PAYLOAD.len() as u64, PAYLOAD),
+                encoded_raw(id, 1 + max_records * PAYLOAD.len() as u64, PAYLOAD),
                 &budget,
             ))
             .err()
-            .expect("ninth mebibyte must exceed the per-flow merge budget");
+            .expect("record past BULK_WRITE_FLOW_CAPACITY must exceed the per-flow merge budget");
 
         assert!(error.to_string().contains("exceeded merge byte budget"));
     }

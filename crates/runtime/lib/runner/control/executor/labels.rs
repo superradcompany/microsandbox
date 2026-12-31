@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::RuntimeControlExecutor;
 use crate::control::RuntimeLifecycle;
+use crate::logging::capture::ActiveLabels;
 use crate::retention::{RetentionJournal, RetentionTransition, catalog_file_identity};
 use crate::runner::workload_control::{WORKLOAD_CONTROL_ID, WorkloadControl};
 
@@ -47,6 +48,7 @@ struct ActiveMetadataUpdate<'a> {
     labels_remove: &'a [String],
     exec_defaults: Option<&'a ExecDefaultsUpdate>,
     guest: Option<&'a Arc<WorkloadControl>>,
+    active_labels: Option<&'a ActiveLabels>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -144,6 +146,7 @@ impl RuntimeControlExecutor {
                 labels_remove: remove,
                 exec_defaults,
                 guest: Some(&self.signal_workload),
+                active_labels: self.active_labels.as_deref(),
             },
             |journal, source| journal.confirm(source),
         ));
@@ -209,6 +212,7 @@ async fn update_labels_with(
             labels_remove: remove,
             exec_defaults: None,
             guest: None,
+            active_labels: None,
         },
         confirm,
     )
@@ -228,6 +232,7 @@ async fn update_labels_plan(
         labels_remove: remove,
         exec_defaults,
         guest,
+        active_labels,
     } = update;
     // Match existing SDK rules: reserved keys may be removed to repair an old record.
     if set.keys().any(|key| {
@@ -444,6 +449,18 @@ async fn update_labels_plan(
     if let Some(exec_defaults) = exec_defaults {
         apply_exec_defaults_to_active(object, exec_defaults)?;
     }
+    let updated_labels = active_labels.and_then(|_| {
+        object
+            .get("labels")
+            .map(|labels| {
+                serde_json::from_value(labels.clone())
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "could not decode updated labels for recording"),
+                    )
+                    .ok()
+            })
+            .unwrap_or_else(|| Some(BTreeMap::new()))
+    });
     let after_json = serde_json::to_string(&after)
         .map_err(|_| error("configuration_not_applied", "cannot encode updated labels"))?;
     // A valid catalog value is not evidence that an old writer's other settings were
@@ -589,6 +606,9 @@ async fn update_labels_plan(
             "configuration_not_applied",
             "active run changed before label publication",
         ));
+    }
+    if let (Some(recording), Some(labels)) = (active_labels, updated_labels) {
+        recording.update(labels);
     }
     if let Some((guest, message, gate)) = guest_update {
         // Catalog writes are complete. The runtime settles the guest even if the

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::domain::{
     EnvVar, PortProtocol, PublishedPortSpec, SecretSubstitution, SecretViolationAction, VolumeMount,
 };
+use crate::network_event::SandboxEvents;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -99,6 +100,10 @@ pub struct SandboxModificationPatch {
     /// sandbox-owned volume, is a conflict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts_remove: Vec<String>,
+
+    /// Recording selectors to apply the next time the local sandbox starts.
+    #[serde(default, skip_serializing_if = "SandboxEvents::is_unset")]
+    pub events: SandboxEvents,
 }
 
 /// Host endpoint identifying a published port independently of its guest destination.

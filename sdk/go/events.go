@@ -46,23 +46,39 @@ type EventRecordingFilter struct {
 	Directions []PolicyDirection
 }
 
-func eventFiltersToFFI(filters []EventRecordingFilter) []ffi.EventRecordingFilter {
-	options := make([]ffi.EventRecordingFilter, len(filters))
-	for i, filter := range filters {
-		options[i] = ffi.EventRecordingFilter{Category: string(filter.Category), Kind: string(filter.Kind)}
-		if filter.Outcomes != nil {
-			choices := make([]string, len(filter.Outcomes))
-			for index, outcome := range filter.Outcomes {
-				choices[index] = string(outcome)
-			}
-			options[i].Outcomes = &choices
+// EventRecordingSelector is a category shorthand or a specific recording filter.
+type EventRecordingSelector interface {
+	recordingSelector() any
+}
+
+func (category EventCategory) recordingSelector() any {
+	return string(category)
+}
+
+func (filter EventRecordingFilter) recordingSelector() any {
+	options := ffi.EventRecordingFilter{Category: string(filter.Category), Kind: string(filter.Kind)}
+	if filter.Outcomes != nil {
+		choices := make([]string, len(filter.Outcomes))
+		for i, outcome := range filter.Outcomes {
+			choices[i] = string(outcome)
 		}
-		if filter.Directions != nil {
-			choices := make([]string, len(filter.Directions))
-			for index, direction := range filter.Directions {
-				choices[index] = string(direction)
-			}
-			options[i].Directions = &choices
+		options.Outcomes = &choices
+	}
+	if filter.Directions != nil {
+		choices := make([]string, len(filter.Directions))
+		for i, direction := range filter.Directions {
+			choices[i] = string(direction)
+		}
+		options.Directions = &choices
+	}
+	return options
+}
+
+func eventSelectorsToFFI(selectors []EventRecordingSelector) []any {
+	options := make([]any, len(selectors))
+	for i, selector := range selectors {
+		if selector != nil {
+			options[i] = selector.recordingSelector()
 		}
 	}
 	return options
@@ -91,6 +107,7 @@ type SandboxEvent struct {
 	Version     uint8               `json:"version"`
 	Sandbox     string              `json:"sandbox"`
 	RunID       *int32              `json:"run_id,omitempty"`
+	Labels      map[string]string   `json:"labels,omitempty"`
 	Category    EventCategory       `json:"category"`
 	Kind        string              `json:"kind"`
 	Outcome     string              `json:"outcome"`
@@ -117,27 +134,45 @@ type NetworkEventDetails struct {
 
 // EventStreamHandle receives network policy decisions.
 type EventStreamHandle struct {
-	inner *ffi.LogStreamHandle
+	inner *ffi.EventStreamHandle
 }
 
 // EventStream opens the recorded policy events for a local sandbox.
 func (s *Sandbox) EventStream(ctx context.Context, opts EventStreamOptions) (*EventStreamHandle, error) {
-	streamOpts := LogStreamOptions{
-		Since: opts.Since, Until: opts.Until, FromCursor: opts.FromCursor, Follow: opts.Follow,
-	}
-	ffiOpts := logStreamOptionsToFFI(streamOpts)
-	ffiOpts.Categories = eventCategoryNames(opts.Categories)
-	stream, err := s.inner.EventStream(ctx, ffiOpts)
+	stream, err := s.inner.EventStream(ctx, opts.toFFI())
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
 	return &EventStreamHandle{inner: stream}, nil
 }
 
+// EventStream reads retained events by name. Pass an empty name for all journals.
+func (s *Sandboxes) EventStream(ctx context.Context, name string, opts EventStreamOptions) (*EventStreamHandle, error) {
+	native, err := nativeDestination(s.selected)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := native.EventStream(ctx, name, opts.toFFI())
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return &EventStreamHandle{inner: stream}, nil
+}
+
+func (opts EventStreamOptions) toFFI() ffi.EventStreamOptions {
+	times := logStreamOptionsToFFI(LogStreamOptions{
+		Since: opts.Since, Until: opts.Until, FromCursor: opts.FromCursor, Follow: opts.Follow,
+	})
+	return ffi.EventStreamOptions{
+		SinceMs: times.SinceMs, UntilMs: times.UntilMs, FromCursor: times.FromCursor,
+		Follow: opts.Follow, Categories: eventCategoryNames(opts.Categories),
+	}
+}
+
 // Recv receives the next event, or nil when the stream ends.
 func (h *EventStreamHandle) Recv(ctx context.Context) (*SandboxEvent, error) {
 	var event SandboxEvent
-	more, err := h.inner.RecvEvent(ctx, &event)
+	more, err := h.inner.Recv(ctx, &event)
 	if err != nil || !more {
 		return nil, wrapFFI(err)
 	}

@@ -708,6 +708,8 @@ pub enum Operation {
     SandboxFsReadDirHandle,
     /// `SandboxFsOps::stat_handle`.
     SandboxFsStatHandle,
+    /// `SandboxFsOps::set_stat`.
+    SandboxFsSetStat,
     /// `SandboxFsOps::set_stat_handle`.
     SandboxFsSetStatHandle,
     /// `SandboxSshOps::server`.
@@ -880,6 +882,7 @@ impl Operation {
             Operation::SandboxFsWriteHandleStream => "SandboxFsOps::write_handle_stream",
             Operation::SandboxFsReadDirHandle => "SandboxFsOps::read_dir_handle",
             Operation::SandboxFsStatHandle => "SandboxFsOps::stat_handle",
+            Operation::SandboxFsSetStat => "SandboxFsOps::set_stat",
             Operation::SandboxFsSetStatHandle => "SandboxFsOps::set_stat_handle",
             Operation::SandboxSshServer => "SandboxSshOps::server",
             Operation::SshServerServe => "SshServer::serve",

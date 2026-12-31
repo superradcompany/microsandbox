@@ -113,6 +113,35 @@ impl PyContext {
 
 #[pymethods]
 impl PySandboxes {
+    /// Stream retained events by sandbox name or across the selected home.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name=None, *, categories=None, since_ms=None, until_ms=None, from_cursor=None, follow=false))]
+    fn event_stream<'py>(
+        &self,
+        py: Python<'py>,
+        name: Option<String>,
+        categories: Option<Vec<String>>,
+        since_ms: Option<f64>,
+        until_ms: Option<f64>,
+        from_cursor: Option<String>,
+        follow: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options =
+            crate::logs::parse_event_stream_options(since_ms, from_cursor, until_ms, follow)?
+                .categories(crate::helpers::parse_event_categories(
+                    categories.unwrap_or_default(),
+                )?);
+        let collection = self.inner.sandboxes();
+
+        crate::runtime::future_into_py(py, async move {
+            collection
+                .event_stream(name.as_deref(), &options)
+                .await
+                .map(crate::logs::PyEventStream::new)
+                .map_err(to_py_err)
+        })
+    }
+
     /// Restore on this destination, preserving explicit snapshot ID/path interpretation.
     #[pyo3(signature = (snapshot, *, name, **kwargs))]
     fn restore<'py>(

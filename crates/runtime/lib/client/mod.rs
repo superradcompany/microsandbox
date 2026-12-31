@@ -13,12 +13,9 @@ pub mod disk_lock_handoff;
 pub mod ipc;
 pub mod jobs;
 pub mod launch;
-pub mod logging;
 pub mod maintenance;
 #[cfg(target_os = "linux")]
 pub mod memory_handoff;
-#[cfg(unix)]
-pub mod policy_journal;
 pub mod restored_exec_limits;
 pub mod retention;
 pub mod startup_progress;
