@@ -82,6 +82,8 @@ pub struct RuntimeControlExecutor {
 pub(super) struct ExecutorState {
     #[cfg(feature = "net")]
     guest_trust_uncertain: bool,
+    #[cfg(feature = "net")]
+    placeholder_owners: secrets::PlaceholderOwners,
     runtime_boot_id: String,
     pub(super) resize: ResizeTracker,
     revision: u64,
@@ -155,6 +157,12 @@ impl RuntimeControlExecutor {
         #[cfg(feature = "net")]
         let guest_tls_dir =
             crate::checkpoint::layout::guest_root(runtime_dir)?.join(network::GUEST_TLS_DIR);
+        #[cfg(feature = "net")]
+        let mut placeholder_owners = secrets::PlaceholderOwners::default();
+        #[cfg(feature = "net")]
+        if let Some(handle) = &secrets {
+            placeholder_owners.record(&handle.load());
+        }
         Ok(Self {
             mounted_filesystems: mounted_filesystems.guest_evidence(guest_bootstrap),
             managed_block_mounts: crate::runner::storage_observation::managed_block_mounts(
@@ -203,6 +211,8 @@ impl RuntimeControlExecutor {
                 checkpoint,
                 #[cfg(feature = "net")]
                 guest_trust_uncertain: false,
+                #[cfg(feature = "net")]
+                placeholder_owners,
                 user_pause: None,
                 retention,
             }),
