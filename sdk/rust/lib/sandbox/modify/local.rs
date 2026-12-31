@@ -1703,8 +1703,8 @@ fn build_plan(
         secrets_remove: &patch.secrets_remove,
     });
     // Only local runtimes with an active snapshot can install a brand-new binding.
-    // A pending removal may have freed the name in desired config while the old
-    // binding still exists in the proxy.
+    // A pending removal can free a name or placeholder in the saved config
+    // while the proxy still owns it. Only a removal in this batch frees it live.
     let explicit_tls_change = patch
         .network
         .as_ref()
@@ -1726,9 +1726,14 @@ fn build_plan(
         && (!needs_tls || live.guest_trust)
         && secrets.changes.iter().all(|change| match change {
             PlannedChange::Secret(secret) if secret.change == SecretChangeKind::Added => {
-                running_secrets
-                    .as_ref()
-                    .is_some_and(|entries| !entries.contains_key(&secret.name))
+                running_secrets.as_ref().is_some_and(|entries| {
+                    !entries.contains_key(&secret.name)
+                        && !entries.values().any(|entry| {
+                            matches!(entry, RunningSecret::Known(old)
+                                if Some(&old.placeholder) == secret.after_ref.as_ref()
+                                    && !patch.secrets_remove.contains(&old.name))
+                        })
+                })
             }
             PlannedChange::Secret(secret) => secret.disposition == ModificationDisposition::Live,
             PlannedChange::Config(_) => false,
@@ -1738,6 +1743,22 @@ fn build_plan(
             && let PlannedChange::Secret(secret) = &mut change
             && secret.change == SecretChangeKind::Added
         {
+            // SDK commands send the sandbox environment after guest defaults.
+            // Never silently replace a configured value or hide a new binding.
+            let override_env = patched_env(&patch)
+                .find(|var| var.key == secret.name)
+                .or_else(|| active.and_then(|running| env_entry(running, &secret.name)));
+            if !patch.env_remove.contains(&secret.name)
+                && override_env.is_some_and(|var| Some(&var.value) != secret.after_ref.as_ref())
+            {
+                planner.conflicts.push(ModificationConflict {
+                    field: ENV_FIELD.into(),
+                    message: format!(
+                        "environment variable {} would hide the new secret placeholder; remove the variable or choose another secret name",
+                        secret.name
+                    ),
+                });
+            }
             secret.disposition = ModificationDisposition::Live;
             secret.reason = None;
         }
@@ -13192,6 +13213,66 @@ mod tests {
         assert!(plan_requires_restart(&plan(
             &active,
             ModificationPolicy::NoRestart
+        )));
+
+        let mut active = config_with_secret("OLD", SECRET_SENTINEL);
+        let mut network = active.local_network_config().unwrap();
+        network.secrets.secrets[0].placeholder = "$MSB_SECOND".into();
+        active.set_local_network_config(network).unwrap();
+        for policy in [ModificationPolicy::NoRestart, ModificationPolicy::Restart] {
+            let pending = plan(&active, policy);
+            assert!(plan_requires_restart(&pending));
+            assert_eq!(
+                validate_apply_supported(&pending).is_ok(),
+                policy == ModificationPolicy::Restart
+            );
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn live_secret_addition_checks_the_resulting_command_environment() {
+        let mut config = config_with_secret("TOKEN", SECRET_SENTINEL);
+        let mut patch = patch_with_specs(vec![source_spec("SECOND", &["service.example"])]);
+        let preview = |config: &SandboxConfig, patch: &SandboxModificationPatch| {
+            build_plan(
+                "worker".into(),
+                SandboxStatus::Running,
+                config,
+                Some(config),
+                LiveControl {
+                    secrets_install: true,
+                    ..Default::default()
+                },
+                true,
+                patch.clone(),
+                ModificationPolicy::NoRestart,
+            )
+        };
+
+        patch.env.push(EnvVar::new("SECOND", "override"));
+        assert!(
+            preview(&config, &patch)
+                .conflicts
+                .iter()
+                .any(|c| c.message.contains("would hide"))
+        );
+
+        config.spec.env = std::mem::take(&mut patch.env);
+        assert!(
+            preview(&config, &patch)
+                .conflicts
+                .iter()
+                .any(|c| c.message.contains("would hide"))
+        );
+
+        patch.env_remove.push("SECOND".into());
+        let plan = preview(&config, &patch);
+        assert!(validate_apply_supported(&plan).is_ok(), "{plan:?}");
+        assert!(has_live_exec_default_change(&plan));
+        assert!(plan.changes.iter().any(|change| matches!(
+            change, PlannedChange::Secret(secret)
+                if secret.name == "SECOND" && secret.disposition == ModificationDisposition::Live
         )));
     }
 

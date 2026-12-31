@@ -7,7 +7,7 @@ use microsandbox_network::secrets::handle::SecretsHandle;
 use microsandbox_protocol::control::{ControlError, ErrorEffect, SecretChange, SecretInstallBatch};
 use microsandbox_protocol::exec::ExecDefaultsUpdateRequest;
 use microsandbox_types::modify::{NetworkModification, TlsModification};
-use microsandbox_types::{HostPattern, SecretEntry, SecretsConfig, TlsConfig};
+use microsandbox_types::{EnvVar, HostPattern, SecretEntry, SecretsConfig, TlsConfig};
 use serde_json::{Map, Value};
 
 use super::{RuntimeControlExecutor, network::intercept_digest};
@@ -56,6 +56,14 @@ impl<'a> SecretInstallation<'a> {
             .network_settings
             .as_ref()
             .ok_or_else(unavailable)?;
+        // The active view already includes any environment changes in this batch.
+        let environment: Vec<EnvVar> = active
+            .get("env")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
         let network = active
             .get_mut("network")
             .and_then(Value::as_object_mut)
@@ -78,7 +86,14 @@ impl<'a> SecretInstallation<'a> {
         )
         .map_err(|_| invalid())?;
         let mut snapshot = (*handle.load()).clone();
-        stage_entries(self.batch, &target, &mut recorded, &mut snapshot, defaults)?;
+        stage_entries(
+            self.batch,
+            &target,
+            &mut recorded,
+            &mut snapshot,
+            defaults,
+            &environment,
+        )?;
         network.insert(
             "secrets".into(),
             serde_json::to_value(&recorded).map_err(|_| invalid())?,
@@ -189,6 +204,7 @@ fn stage_entries(
     recorded: &mut SecretsConfig,
     snapshot: &mut SecretsConfig,
     defaults: &mut ExecDefaultsUpdateRequest,
+    environment: &[EnvVar],
 ) -> Result<(), ControlError> {
     if batch.additions.is_empty() {
         return Err(invalid());
@@ -243,6 +259,16 @@ fn stage_entries(
                 .any(|old| old.placeholder == entry.placeholder)
         {
             return Err(invalid());
+        }
+        if environment
+            .iter()
+            .rfind(|var| var.key == entry.env_var)
+            .is_some_and(|var| var.value != entry.placeholder)
+        {
+            return Err(ControlError::rejected(
+                "invalid_request",
+                "a command environment variable would hide the new secret placeholder",
+            ));
         }
         recorded.secrets.push(entry.clone());
         let mut resolved = entry.clone();
@@ -371,7 +397,15 @@ mod tests {
         };
         let mut defaults = ExecDefaultsUpdateRequest::default();
 
-        stage_entries(&batch, &target, &mut recorded, &mut snapshot, &mut defaults).unwrap();
+        stage_entries(
+            &batch,
+            &target,
+            &mut recorded,
+            &mut snapshot,
+            &mut defaults,
+            &[],
+        )
+        .unwrap();
 
         assert_eq!(recorded.secrets.len(), 2);
         for (saved, desired) in recorded.secrets.iter().zip(&target.secrets) {
@@ -388,6 +422,36 @@ mod tests {
         );
         assert!(snapshot.secrets[0].value.as_str() == "rotated-material");
         assert!(snapshot.secrets[1].value.as_str() == "new-material");
+    }
+
+    #[test]
+    fn install_rejects_shadowed_placeholders_before_publication() {
+        let batch = SecretInstallBatch {
+            additions: [("NEW".into(), SecretValue("host-only".into()))].into(),
+            ..Default::default()
+        };
+        let target = SecretsConfig {
+            secrets: vec![entry("NEW")],
+            ..Default::default()
+        };
+        let mut recorded = SecretsConfig::default();
+        let mut snapshot = recorded.clone();
+        let mut defaults = ExecDefaultsUpdateRequest::default();
+
+        let error = stage_entries(
+            &batch,
+            &target,
+            &mut recorded,
+            &mut snapshot,
+            &mut defaults,
+            &[EnvVar::new("NEW", "override")],
+        )
+        .unwrap_err();
+
+        assert_eq!(error.effect, ErrorEffect::None);
+        assert!(recorded.secrets.is_empty());
+        assert!(snapshot.secrets.is_empty());
+        assert!(defaults.env_set.is_empty());
     }
 
     #[test]
@@ -414,8 +478,15 @@ mod tests {
             };
             let mut snapshot = recorded.clone();
             let mut defaults = ExecDefaultsUpdateRequest::default();
-            let error = stage_entries(&batch, &target, &mut recorded, &mut snapshot, &mut defaults)
-                .unwrap_err();
+            let error = stage_entries(
+                &batch,
+                &target,
+                &mut recorded,
+                &mut snapshot,
+                &mut defaults,
+                &[],
+            )
+            .unwrap_err();
 
             assert_eq!(error.effect, ErrorEffect::None);
             assert!(defaults.env_set.is_empty());
