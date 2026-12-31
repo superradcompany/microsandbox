@@ -159,6 +159,8 @@ char * provider_call_msb_volume_list(msb_library *library, uint64_t cancel_id, u
 char * provider_call_msb_volume_get(msb_library *library, uint64_t cancel_id, const char *name, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_volume_get_default(msb_library *library, uint64_t cancel_id, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_volume_fs_op(msb_library *library, uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len);
+bool provider_has_msb_volume_fs_op_owned(msb_library *library);
+char * provider_call_msb_volume_fs_op_owned(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len);
 char * provider_call_msb_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_read_stream_recv(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_read_stream_close(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len);

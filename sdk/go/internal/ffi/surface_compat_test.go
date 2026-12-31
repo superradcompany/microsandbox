@@ -30,6 +30,13 @@ func TestFsListOwnedAbsentFromOlderNativeLibrary(t *testing.T) {
 	}
 }
 
+func TestVolumeFsOpOwnedAbsentFromOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	if defaultLibrary().hasVolumeFsOpOwned() {
+		t.Fatal("older native library unexpectedly exports msb_volume_fs_op_owned")
+	}
+}
+
 func expectUnsupported(t *testing.T, err error) {
 	t.Helper()
 	var nativeError *Error
@@ -273,6 +280,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
+	}
+	if !library.hasVolumeFsOpOwned() {
+		t.Error("msb_volume_fs_op_owned symbol missing from current native library")
 	}
 	if err := library.requireHostSecretStore(); err != nil {
 		t.Errorf("host secret-store marker missing: %v", err)

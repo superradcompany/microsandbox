@@ -253,6 +253,7 @@ typedef char *(*msb_volume_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf
 typedef char *(*msb_volume_get_fn)(uint64_t cancel_id, const char *name, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_get_default_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_op_fn)(uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_op_owned_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len);
 typedef char *(*msb_version_fn)(uint8_t *buf, size_t buf_len);
 typedef char *(*msb_agent_socket_path_fn)(const char *name, uint8_t *buf, size_t buf_len);
 
@@ -483,6 +484,7 @@ struct msb_library {
     msb_volume_get_fn ptr_msb_volume_get;
     msb_volume_get_default_fn ptr_msb_volume_get_default;
     msb_volume_fs_op_fn ptr_msb_volume_fs_op;
+    msb_volume_fs_op_owned_fn ptr_msb_volume_fs_op_owned;
     msb_fs_read_stream_fn ptr_msb_fs_read_stream;
     msb_fs_read_stream_recv_fn ptr_msb_fs_read_stream_recv;
     msb_fs_read_stream_close_fn ptr_msb_fs_read_stream_close;
@@ -809,6 +811,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_volume_get);
 	RESOLVE(msb_volume_get_default);
 	RESOLVE(msb_volume_fs_op);
+	RESOLVE_OPTIONAL(msb_volume_fs_op_owned);
 	RESOLVE(msb_fs_read_stream);
 	RESOLVE(msb_fs_read_stream_recv);
 	RESOLVE(msb_fs_read_stream_close);
@@ -1507,6 +1510,10 @@ char * provider_call_msb_volume_fs_op(msb_library *library, uint64_t cancel_id, 
 	return library->ptr_msb_volume_fs_op ? library->ptr_msb_volume_fs_op(cancel_id, name, op, args_json, buf, buf_len) : NULL;
 }
 char * call_msb_volume_fs_op(uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_volume_fs_op(&default_library, cancel_id, name, op, args_json, buf, buf_len); }
+bool provider_has_msb_volume_fs_op_owned(msb_library *library) { return library->ptr_msb_volume_fs_op_owned != NULL; }
+char * provider_call_msb_volume_fs_op_owned(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len) {
+	return library->ptr_msb_volume_fs_op_owned ? library->ptr_msb_volume_fs_op_owned(cancel_id, resource_handle, name, op, args_json, out, len) : NULL;
+}
 char * provider_call_msb_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_read_stream ? library->ptr_msb_fs_read_stream(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -5872,6 +5879,18 @@ func VolumeFsOp(ctx context.Context, name, op string, args any, result any) erro
 	return defaultLibrary().VolumeFsOp(ctx, name, op, args, result)
 }
 
+// VolumeFsOpOwned dispatches a volume filesystem operation that returns an
+// exact-size response. A retained resource targets its captured volume; a nil
+// resource uses the default library with a bare target handle.
+func VolumeFsOpOwned(ctx context.Context, resource *PersistentResource, name, op string, args any, result any) error {
+	if resource == nil {
+		return defaultLibrary().volumeFsOpOwned(ctx, 0, name, op, args, result)
+	}
+	err := resource.lib().volumeFsOpOwned(ctx, resource.handle, name, op, args, result)
+	runtime.KeepAlive(resource)
+	return err
+}
+
 // =============================================================================
 // Image cache
 // =============================================================================
@@ -7748,6 +7767,49 @@ func (library *Library) VolumeFsOp(ctx context.Context, name, op string, args an
 		return nil
 	}
 	if err := json.Unmarshal([]byte(out), result); err != nil {
+		return fmt.Errorf("parse volume fs response: %w", err)
+	}
+	return nil
+}
+
+// hasVolumeFsOpOwned reports whether the selected provider exports the optional
+// exact-size volume filesystem entry point.
+func (library *Library) hasVolumeFsOpOwned() bool {
+	return bool(C.provider_has_msb_volume_fs_op_owned(library.table))
+}
+
+// volumeFsOpOwned retrieves an exact-size volume filesystem response. Metadata
+// operations do not fall back to the fixed-buffer entry point.
+func (library *Library) volumeFsOpOwned(ctx context.Context, resourceHandle uint64, name, op string, args any, result any) error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !library.hasVolumeFsOpOwned() {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "volume filesystem metadata operations require an updated microsandbox native library",
+		}
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Errorf("marshal volume fs args: %w", err)
+	}
+	cName := C.CString(name)
+	cOp := C.CString(op)
+	cArgs := C.CString(string(encoded))
+	defer C.free(unsafe.Pointer(cName))
+	defer C.free(unsafe.Pointer(cOp))
+	defer C.free(unsafe.Pointer(cArgs))
+	out, err := library.callOwned(ctx, func(cancelID C.uint64_t, outPtr **C.uint8_t, length *C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_op_owned(library.table, cancelID, C.uint64_t(resourceHandle), cName, cOp, cArgs, outPtr, length)
+	})
+	if err != nil {
+		return err
+	}
+	if result == nil {
+		return nil
+	}
+	if err := json.Unmarshal(out, result); err != nil {
 		return fmt.Errorf("parse volume fs response: %w", err)
 	}
 	return nil
