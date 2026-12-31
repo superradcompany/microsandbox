@@ -360,8 +360,10 @@ fn open_xattr_fd(fs: &PassthroughFs, ino: u64) -> io::Result<i32> {
         if guest_file_type == platform::MODE_LNK {
             return metadata::open_symlink_inode_fd_macos(fs, ino);
         }
+        inode::open_inode_fd(fs, ino, libc::O_RDONLY | libc::O_NONBLOCK)
     }
 
+    #[cfg(target_os = "linux")]
     inode::open_inode_fd(fs, ino, libc::O_RDONLY)
 }
 

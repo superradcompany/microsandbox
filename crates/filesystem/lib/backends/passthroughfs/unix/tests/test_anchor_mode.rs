@@ -950,6 +950,23 @@ fn test_anchor_getattr_without_read_access_checks_identity() {
 }
 
 #[test]
+fn test_anchor_fifo_metadata_never_waits_for_writer() {
+    let sb = TestSandbox::with_anchor_mode();
+    make_fifo(&sb, "pipe");
+    let entry = sb.lookup_root("pipe").unwrap();
+    *sb.fs.before_blocking_fifo_open.write().unwrap() = Some(std::sync::Arc::new(|| {
+        panic!("metadata attempted a blocking FIFO open")
+    }));
+    sb.fs.listxattr(sb.ctx(), entry.inode, 4096).unwrap();
+    let mut attr = entry.attr;
+    attr.st_mode = libc::S_IFIFO | 0o600;
+    sb.fs
+        .setattr(sb.ctx(), entry.inode, attr, None, SetattrValid::MODE)
+        .unwrap();
+    assert_eq!(sb.get_mode(entry.inode), 0o600);
+}
+
+#[test]
 fn test_anchor_fifo_redirect_ignores_truncate() {
     use std::os::unix::fs::OpenOptionsExt;
 

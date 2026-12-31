@@ -125,7 +125,7 @@ pub(crate) fn do_setattr(
             let fd = if guest_file_type == platform::MODE_LNK {
                 open_symlink_inode_fd_macos(fs, ino)?
             } else {
-                inode::open_inode_fd(fs, ino, open_flags)?
+                inode::open_inode_fd(fs, ino, open_flags | libc::O_NONBLOCK)?
             };
 
             // SAFETY: each open helper returns a newly owned descriptor.
