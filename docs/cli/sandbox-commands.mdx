@@ -909,15 +909,17 @@ msb events --category network --follow
 msb events --since 10m --json
 ```
 
-`--follow` replays retained events, then waits for new ones until you press
-Ctrl-C. With no name, it also discovers new sandboxes with recording enabled.
+`--follow` replays retained events, then waits for new ones. For a named sandbox,
+it drains and exits when the sandbox stops. With no name, it discovers new journals
+and runs until Ctrl-C or the `--until` cutoff.
 The combined output can interleave entries from different sandboxes. Retained
 events can be read by name even after the sandbox has been deleted.
 Use `--category network` to view only network events. Repeat `--category` or
 pass a comma-separated list to include multiple categories. Omit the filter to
 see every recorded category.
 
-Use `--since` with an RFC 3339 timestamp or a relative duration such as `10m`.
+Use `--since` to include events at or after a cutoff and `--until` to stop before
+it. Both accept an RFC 3339 timestamp or a relative duration such as `10m`.
 `--from-cursor <cursor>` resumes a named sandbox after a retained event. Pass
 the sandbox name and the cursor from `--json` output.
 `--json` emits one event per line. Filter on top-level fields such as

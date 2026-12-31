@@ -33,7 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::runtime::launch_input::{legacy_cwd, legacy_env, unsupported};
-use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig};
+use crate::{
+    LocalContext, MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -316,6 +318,16 @@ impl LaunchContract {
         path: &Path,
         launch: &LaunchConfig,
     ) -> MicrosandboxResult<Value> {
+        if let Some(recording) = &launch.recording {
+            validate_event_capabilities(
+                path,
+                recording.network.is_some(),
+                recording.labels.is_some(),
+                recording.structured_logs,
+            )
+            .await?;
+        }
+
         let mut value = self.encode(launch)?;
         if launch.nested_virt == Some(true) {
             validate_nested_host(capabilities(path).await?.as_ref())?;
@@ -341,6 +353,9 @@ impl LaunchContract {
     }
 
     fn to_previous_version(self, launch: &LaunchConfig) -> MicrosandboxResult<Value> {
+        if launch.recording.is_some() {
+            return unsupported("structured sandbox recording");
+        }
         if launch.nested_virt == Some(true)
             || (launch.nested_virt == Some(false)
                 && cfg!(all(target_os = "linux", target_arch = "x86_64")))
@@ -694,6 +709,88 @@ impl FileIdentity {
     }
 }
 
+impl LocalContext {
+    /// Check launch intent before create can replace an existing sandbox.
+    /// Host paths, named volumes and network slots are checked again in the final encoder.
+    pub(crate) async fn validate_runtime_config(
+        &self,
+        config: &SandboxConfig,
+    ) -> MicrosandboxResult<()> {
+        let global = self.config();
+        let recording_events = self
+            .config_sources()
+            .event_selectors(config)
+            .is_some_and(|selectors| !selectors.is_empty());
+        let label_recording = self.config_sources().label_recording_policy().is_some();
+        #[cfg(feature = "net")]
+        let network = config.local_network_config()?;
+        #[cfg(feature = "net")]
+        network.secrets.validate().map_err(|error| {
+            MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
+        })?;
+        let needs_bindings = !config.deferred_command_bindings.is_empty();
+        let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+        let needs_feature_probe =
+            needs_guard || recording_events || label_recording || global.logs.structured;
+        let runtime = match crate::setup::resolve_runtime(global) {
+            Ok(runtime) => runtime,
+            #[cfg(feature = "embed-binaries")]
+            Err(MicrosandboxError::RuntimeNotInstalled(_))
+                if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
+            {
+                // Keep first-use installation working, but discover host support
+                // before replacement can remove the existing sandbox.
+                crate::setup::ensure_runtime(
+                    global,
+                    crate::setup::InstallOptions {
+                        source: crate::setup::InstallSource::EmbeddedArchive,
+                        ..Default::default()
+                    },
+                )
+                .await?
+            }
+            Err(MicrosandboxError::RuntimeNotInstalled(_))
+                if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        require_protected_guest_state(&runtime.msb_path).await?;
+        if needs_guard {
+            let advertisement = capabilities(&runtime.msb_path).await?;
+            require_restore_guard(
+                &advertisement,
+                config.retained_exec_limits().is_some(),
+                needs_bindings,
+            )?;
+        }
+        let contract = resolve(&runtime.msb_path).await?;
+        validate_nested_virt(&runtime.msb_path, config, contract).await?;
+        contract.validate_launch_intent(config)?;
+        #[cfg(feature = "net")]
+        validate_http_deny_response(&runtime.msb_path, config).await?;
+        // Probed here, not only at spawn, so `replace` cannot delete its target first.
+        #[cfg(feature = "net")]
+        contract
+            .require_network_capabilities(&runtime.msb_path, &network)
+            .await?;
+        validate_event_capabilities(
+            &runtime.msb_path,
+            recording_events,
+            label_recording,
+            global.logs.structured,
+        )
+        .await?;
+        validate_exec_limits(&runtime.msb_path, config).await?;
+        validate_guest_clock(&runtime.msb_path, config).await?;
+        validate_fs_state_limit(&runtime.msb_path, global).await?;
+        #[cfg(feature = "net")]
+        validate_multi_tenant_config(&runtime.msb_path, config, global).await?;
+        Ok(())
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -742,76 +839,8 @@ async fn bounded_advertise(
         .map_err(|_| MicrosandboxError::Runtime("runtime version probe failed".into()))
 }
 
-/// Check launch intent before create can replace an existing sandbox.
-/// Host paths, named volumes and network slots are checked again in the final encoder.
-pub(crate) async fn validate_runtime_config(
-    config: &SandboxConfig,
-    global: &GlobalConfig,
-) -> MicrosandboxResult<()> {
-    #[cfg(feature = "net")]
-    let network = config.local_network_config()?;
-    #[cfg(feature = "net")]
-    network.secrets.validate().map_err(|error| {
-        MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
-    })?;
-    let needs_bindings = !config.deferred_command_bindings.is_empty();
-    let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
-    let needs_feature_probe = needs_guard || config.records_network_policy_events();
-    let runtime = match crate::setup::resolve_runtime(global) {
-        Ok(runtime) => runtime,
-        #[cfg(feature = "embed-binaries")]
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
-        {
-            // Keep first-use installation working, but discover host support
-            // before replacement can remove the existing sandbox.
-            crate::setup::ensure_runtime(
-                global,
-                crate::setup::InstallOptions {
-                    source: crate::setup::InstallSource::EmbeddedArchive,
-                    ..Default::default()
-                },
-            )
-            .await?
-        }
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    require_protected_guest_state(&runtime.msb_path).await?;
-    if needs_guard {
-        let advertisement = capabilities(&runtime.msb_path).await?;
-        require_restore_guard(
-            &advertisement,
-            config.retained_exec_limits().is_some(),
-            needs_bindings,
-        )?;
-    }
-    let contract = resolve(&runtime.msb_path).await?;
-    validate_nested_virt(&runtime.msb_path, config, contract).await?;
-    contract.validate_launch_intent(config)?;
-    #[cfg(feature = "net")]
-    validate_http_deny_response(&runtime.msb_path, config).await?;
-    // Probed here, not only at spawn, so `replace` cannot delete its target first.
-    #[cfg(feature = "net")]
-    contract
-        .require_network_capabilities(&runtime.msb_path, &network)
-        .await?;
-    validate_network_policy_events(&runtime.msb_path, config.records_network_policy_events())
-        .await?;
-    validate_exec_limits(&runtime.msb_path, config).await?;
-    validate_guest_clock(&runtime.msb_path, config).await?;
-    validate_fs_state_limit(&runtime.msb_path, global).await?;
-    #[cfg(feature = "net")]
-    validate_multi_tenant_config(&runtime.msb_path, config, global).await?;
-    Ok(())
-}
-
 /// Check a workdir against the installed runtime's launch contract, as create's
-/// [`validate_runtime_config`] does, without checking the rest of the config.
+/// [`LocalContext::validate_runtime_config`] does, without checking the rest of the config.
 pub(crate) async fn validate_runtime_workdir(
     workdir: &str,
     global: &GlobalConfig,
@@ -1009,22 +1038,38 @@ pub(crate) async fn validate_exec_limits(
     require_capability(path, |capabilities| capabilities.exec_limits, "exec").await
 }
 
-/// Refuse opt-in recording when the installed runtime cannot publish records.
-pub(crate) async fn validate_network_policy_events(
+/// Require support for the requested host recording features.
+pub(crate) async fn validate_event_capabilities(
     path: &Path,
-    enabled: bool,
+    network_events: bool,
+    label_recording: bool,
+    structured_logs: bool,
 ) -> MicrosandboxResult<()> {
-    if !enabled {
+    if !network_events && !label_recording && !structured_logs {
         return Ok(());
     }
 
-    let supported = capabilities(path)
-        .await
-        .is_ok_and(|advertisement| advertisement.network_policy_event_filters);
-    if !supported {
+    let advertisement = capabilities(path).await;
+    // The earlier recording advertisement used a different launch payload.
+    // The label capability also identifies support for the structured handoff.
+    if network_events
+        && !advertisement.as_ref().is_ok_and(|capabilities| {
+            capabilities.network_policy_events && capabilities.label_recording_policy
+        })
+    {
         return Err(MicrosandboxError::Runtime(upgrade_required(
-            "network policy event recording filters",
+            "network policy event recording",
         )));
+    }
+    if (label_recording || structured_logs)
+        && !advertisement.is_ok_and(|capabilities| capabilities.label_recording_policy)
+    {
+        let setting = if label_recording {
+            "managed label recording policy"
+        } else {
+            "logs.structured"
+        };
+        return Err(MicrosandboxError::Runtime(upgrade_required(setting)));
     }
     Ok(())
 }
@@ -2692,10 +2737,10 @@ mod tests {
         assert!(error.to_string().contains("Probe failed"), "{error}");
     }
 
-    /// Create and restart admission refuse a restore guard the selected runtime
-    /// does not advertise, before any later launch check runs.
+    /// Create and restart admission check restore guards and managed event policy
+    /// before any later launch check runs.
     #[tokio::test]
-    async fn runtime_admission_refuses_an_unadvertised_restore_guard() {
+    async fn runtime_admission_refuses_unadvertised_restore_and_event_capabilities() {
         let dir = tempfile::tempdir().unwrap();
         let msb = dir
             .path()
@@ -2706,9 +2751,42 @@ mod tests {
 
         let canonical = std::fs::canonicalize(&msb).unwrap();
         let _evict = EvictCapabilities(canonical.clone());
-        let mut global = GlobalConfig::default();
-        global.paths.msb = Some(msb.clone());
-        global.paths.libkrunfw = Some(library);
+        let file = File::open(&canonical).unwrap();
+        CONTRACTS.lock().await.insert(
+            canonical.clone(),
+            CachedContract {
+                identity: FileIdentity::capture(&file).unwrap(),
+                contract: LaunchContract::from_capabilities(
+                    &Version::new(0, 8, 7),
+                    &all_capabilities(),
+                )
+                .unwrap(),
+                _file: file,
+            },
+        );
+        let user = dir.path().join("config.json");
+        let managed = dir.path().join("managed.json");
+        std::fs::write(
+            &user,
+            serde_json::to_vec(&json!({"paths": {"msb": msb, "libkrunfw": library}})).unwrap(),
+        )
+        .unwrap();
+        let build = || {
+            LocalContext::builder()
+                .config_path(&user)
+                .managed_config_path(&managed)
+                .home(dir.path())
+                .build()
+                .unwrap()
+        };
+        let local = build();
+
+        std::fs::write(
+            &managed,
+            r#"{"overrides":{"events":{"exclude_label_prefixes":[]}}}"#,
+        )
+        .unwrap();
+        let with_policy = build();
 
         let limited = SandboxConfig {
             restored_exec_limits: Some(microsandbox_types::ExecLimits {
@@ -2720,20 +2798,32 @@ mod tests {
         let mut bound = SandboxConfig::default();
         bound.deferred_command_bindings.cmd.insert("ARGS".into());
 
-        for (field, config, refusal) in [
+        let ordinary = SandboxConfig::default();
+        assert!(!ordinary.records_network_policy_events());
+
+        for (context, field, config, refusal) in [
             (
+                &local,
                 "restored_exec_limits",
                 &limited,
                 "retained execution limits",
             ),
             (
+                &local,
                 "deferred_command_bindings",
                 &bound,
                 "deferred command bindings",
             ),
+            (
+                &with_policy,
+                "label_recording_policy",
+                &ordinary,
+                "managed label recording policy",
+            ),
         ] {
             for advertised in [false, true] {
                 let mut advertisement = serde_json::to_value(all_capabilities()).unwrap();
+                advertisement["nested_virt"] = false.into();
                 advertisement[field] = advertised.into();
                 let file = File::open(&canonical).unwrap();
                 CAPABILITIES.lock().await.insert(
@@ -2745,7 +2835,7 @@ mod tests {
                     },
                 );
 
-                let result = validate_runtime_config(config, &global).await;
+                let result = context.validate_runtime_config(config).await;
 
                 let refused = result
                     .as_ref()
@@ -2756,6 +2846,7 @@ mod tests {
                 );
             }
         }
+        CONTRACTS.lock().await.remove(&canonical);
     }
 
     #[test]
@@ -2795,6 +2886,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_label_recording_policy_requires_its_own_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels_only = script(
+            dir.path(),
+            "label-policy-only",
+            r#"printf '%s' '{"protocols":[2,1],"label_recording_policy":true}'"#,
+        );
+        let previous = script(
+            dir.path(),
+            "recording",
+            r#"printf '%s' '{"protocols":[2,1],"network_policy_events":true}'"#,
+        );
+        let current = script(
+            dir.path(),
+            "recording-with-label-policy",
+            r#"printf '%s' '{"protocols":[2,1],"network_policy_events":true,"label_recording_policy":true}'"#,
+        );
+
+        validate_event_capabilities(&labels_only, false, true, false)
+            .await
+            .unwrap();
+        let error = validate_event_capabilities(&labels_only, true, true, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("network policy event recording"));
+        let error = validate_event_capabilities(&previous, true, false, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("network policy event recording"));
+        validate_event_capabilities(&dir.path().join("missing-runtime"), false, false, false)
+            .await
+            .unwrap();
+        assert!(
+            validate_event_capabilities(&previous, false, true, false)
+                .await
+                .is_err_and(|error| error.to_string().contains("managed label recording policy"))
+        );
+        let error = validate_event_capabilities(&previous, true, true, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("network policy event recording"));
+        let error = validate_event_capabilities(&previous, false, false, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("logs.structured"));
+        validate_event_capabilities(&labels_only, false, false, true)
+            .await
+            .unwrap();
+        validate_event_capabilities(&current, false, true, false)
+            .await
+            .unwrap();
+        validate_event_capabilities(&current, true, false, false)
+            .await
+            .unwrap();
+        validate_event_capabilities(&current, true, true, false)
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]

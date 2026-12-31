@@ -53,7 +53,6 @@ use super::response_policy::filter_response;
 use super::windows_resolver::WindowsSystemResolver;
 use super::wire_names::expand_names;
 use crate::addr::normalize_ip_addr;
-use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::{
     poll::GatewayIps,
     shared::{ResolvedHostnameFamily, SharedState},
@@ -471,7 +470,7 @@ impl DnsForwarder {
         };
         let record_decision = |reason| {
             if matches!(purpose, DnsQueryPurpose::GuestLookup) {
-                POLICY_EVENTS.dns(domain, protocol, reason);
+                self.shared.policy_events().dns(domain, protocol, reason);
             }
         };
 

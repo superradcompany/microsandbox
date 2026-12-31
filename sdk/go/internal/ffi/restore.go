@@ -43,7 +43,7 @@ type RestoreOptions struct {
 	SnapshotBase                string                `json:"snapshot_base,omitempty"`
 	User                        string                `json:"user,omitempty"`
 	LogLevel                    string                `json:"log_level,omitempty"`
-	RecordEvents                *[]string             `json:"record_events,omitempty"`
+	RecordEvents                *[]any                `json:"record_events,omitempty"`
 	ExternalMountPolicy         string                `json:"external_mount_policy,omitempty"`
 	DangerouslyInheritResources bool                  `json:"dangerously_inherit_resources,omitempty"`
 	AllowMissingResources       bool                  `json:"allow_missing_resources,omitempty"`
@@ -54,8 +54,6 @@ type RestoreOptions struct {
 	DNSExpiryGraceSecs          *uint64               `json:"dns_expiry_grace_secs,omitempty"`
 	MaxInboundTCPConnections    *uint                 `json:"max_inbound_tcp_connections,omitempty"`
 	Vsock                       []VsockRouteOptions   `json:"vsock,omitempty"`
-
-	RecordEventFilters *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
 }
 
 // CheckRestoreGuestClock requires acknowledgement only for explicit selection. Older native
@@ -103,11 +101,11 @@ func (library *Library) CheckRestoreBootOptions(ctx context.Context, options Res
 	if err := library.CheckDNSExpiryGrace(ctx, options.DNSExpiryGraceSecs); err != nil {
 		return err
 	}
-	if options.RecordEventFilters != nil {
+	if options.RecordEvents != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := library.RequireEventRecordingFilters(); err != nil {
+		if err := library.RequireEventRecording(); err != nil {
 			return err
 		}
 	}

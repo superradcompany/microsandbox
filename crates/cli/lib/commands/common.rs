@@ -27,6 +27,8 @@ use microsandbox_types::SecretSubstitution;
 
 use crate::ui;
 
+use super::events::EventCategoryArg;
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -393,12 +395,13 @@ pub struct SandboxOpts {
 
     /// Record default events for each category. The network category records denials.
     #[arg(
+        value_enum,
         long,
         value_name = "CATEGORY",
         value_delimiter = ',',
         conflicts_with = "no_record_events"
     )]
-    pub record_events: Vec<EventCategory>,
+    pub record_events: Vec<EventCategoryArg>,
 
     /// Disable event recording for this sandbox.
     #[arg(long)]
@@ -1692,8 +1695,11 @@ fn apply_sandbox_opts_inner(
         builder = builder.log_level(parse_log_level(level)?);
     }
 
-    if opts.no_record_events || !opts.record_events.is_empty() {
-        builder = builder.record_events(opts.record_events.iter().copied());
+    if opts.no_record_events {
+        builder = builder.disable_event_recording();
+    } else if !opts.record_events.is_empty() {
+        builder =
+            builder.record_events(opts.record_events.iter().copied().map(EventCategory::from));
     }
 
     // --- Lifecycle ---

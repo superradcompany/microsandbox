@@ -8,6 +8,8 @@ use std::str::FromStr;
 
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use microsandbox_types_macros::ConfigPatch;
+
+use crate::network_event::{SandboxEvents, SandboxEventsPatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use typed_path::{Utf8Component, Utf8UnixComponent, Utf8UnixPath};
@@ -1044,6 +1046,12 @@ pub struct SandboxSpec {
     /// Sandbox lifecycle policy.
     #[config_patch(nested)]
     pub lifecycle: SandboxPolicy,
+
+    /// Local sandbox policy-event recording.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    #[serde(skip_serializing_if = "SandboxEvents::is_unset")]
+    #[config_patch(nested)]
+    pub events: SandboxEvents,
 }
 
 /// CPU and memory resources for a sandbox.
@@ -2415,10 +2423,10 @@ impl fmt::Debug for VolumeMount {
 }
 
 /// Case-insensitive string to [`RlimitResource`] conversion.
-impl TryFrom<&str> for RlimitResource {
-    type Error = String;
+impl core::str::FromStr for RlimitResource {
+    type Err = String;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "cpu" => Ok(Self::Cpu),
             "fsize" => Ok(Self::Fsize),
@@ -2438,6 +2446,15 @@ impl TryFrom<&str> for RlimitResource {
             "rttime" => Ok(Self::Rttime),
             _ => Err(format!("unknown rlimit resource: {s}")),
         }
+    }
+}
+
+/// Case-insensitive string to [`RlimitResource`] conversion.
+impl TryFrom<&str> for RlimitResource {
+    type Error = String;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
     }
 }
 
@@ -3798,6 +3815,14 @@ mod tests {
         assert_eq!(
             RlimitResource::try_from("NOFILE").unwrap(),
             RlimitResource::Nofile
+        );
+        assert_eq!(
+            "NoFile".parse::<RlimitResource>(),
+            Ok(RlimitResource::Nofile)
+        );
+        assert_eq!(
+            "bogus".parse::<RlimitResource>(),
+            RlimitResource::try_from("bogus")
         );
         assert!(RlimitResource::try_from("bogus").is_err());
     }

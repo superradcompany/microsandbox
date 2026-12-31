@@ -1479,16 +1479,8 @@ Attach many labels at once.
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEvents()</span>
 
-```typescript
-recordEvents(categories: EventCategory[]): this
-```
-
-Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
-
-#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEventFilters()</span>
-
 ```ts
-recordEventFilters(filters: readonly EventRecordingSelector[]): this
+recordEvents(selectors: readonly EventRecordingSelector[]): this
 ```
 
 Set filters for this sandbox. Each entry is `"network"` or a typed

@@ -1743,17 +1743,8 @@ Hand off PID 1 inside the guest to a custom init binary after agentd finishes bo
 #### <span className="msb-recv"></span><span className="msb-hn">WithRecordEvents()</span>
 
 ```go
-func WithRecordEvents(categories ...EventCategory) SandboxOption
-func WithRestoreRecordEvents(categories ...EventCategory) RestoreOption
-```
-
-Use `EventCategoryNetwork` to record network policy denials. Omit the option to inherit the local defaults. Call either option without arguments to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
-
-#### <span className="msb-recv"></span><span className="msb-hn">WithRecordEventFilters()</span>
-
-```go
-func WithRecordEventFilters(filters ...EventRecordingFilter) SandboxOption
-func WithRestoreRecordEventFilters(filters ...EventRecordingFilter) RestoreOption
+func WithRecordEvents(selectors ...EventRecordingSelector) SandboxOption
+func WithRestoreRecordEvents(selectors ...EventRecordingSelector) RestoreOption
 ```
 
 Each filter selects a category, an optional kind, outcomes, and directions.

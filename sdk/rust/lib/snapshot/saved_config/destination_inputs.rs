@@ -118,6 +118,8 @@ pub(super) fn destination_fields(lower: &SandboxSpec, explicit: &SandboxSpecPatc
     // These fields belong to the destination operation, never the saved source. Select
     // only them here: applying the whole patch after family assembly could revive cleared
     // CMD, overwrite bound mounts, or route exact scripts through the ordinary writer.
+    let mut events = lower.events.clone();
+    explicit.events.clone().apply_to(&mut events);
     SandboxSpec {
         name: explicit.name.clone().unwrap_or_else(|| lower.name.clone()),
         image: explicit
@@ -129,6 +131,7 @@ pub(super) fn destination_fields(lower: &SandboxSpec, explicit: &SandboxSpecPatc
             .clone()
             .unwrap_or_else(|| lower.patches.clone()),
         pull_policy: explicit.pull_policy.unwrap_or(lower.pull_policy),
+        events,
         deployment_profile: explicit
             .deployment_profile
             .unwrap_or(lower.deployment_profile),

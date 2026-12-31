@@ -849,6 +849,14 @@ fn cloud_create_body_and_config(
         resolve_env,
     )?;
     crate::sandbox::validate_volume_mounts(&mut config.spec.mounts)?;
+    if !config.spec.events.is_unset() {
+        tracing::warn!(
+            target: "microsandbox::config_warning",
+            "Cloud manages event recording. events.record was ignored."
+        );
+        config.spec.events = Default::default();
+    }
+
     Ok((request, config))
 }
 
@@ -941,9 +949,6 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         )
     };
 
-    if config.records_network_policy_events() {
-        return Err(unsupported("record_events (local-only)"));
-    }
     if config.spec.resources.nested_virt == Some(true) {
         return Err(unsupported("nested_virt (local-only)"));
     }
@@ -1282,6 +1287,7 @@ mod tests {
     use super::*;
     use crate::ComputeType;
     use crate::context::{Context, SandboxOps};
+    use crate::logs::{EventCategory, EventRecordingSelector};
     use crate::sandbox::{EnvVar, OciRootfsSource, RootDisk, SandboxBuilder, SandboxSpec};
     use crate::snapshot::SnapshotReference;
     use crate::test_support;
@@ -2372,6 +2378,50 @@ mod tests {
 
         assert!(json.get("slug").is_none());
         assert!(json.get("registry").is_none());
+    }
+
+    #[test]
+    fn cloud_create_and_restore_warn_and_ignore_explicit_event_recording() {
+        for base in [
+            base_cloud_config(),
+            base_snapshot_cloud_config(SnapshotReference::id(
+                "00000000-0000-0000-0000-000000000003",
+            )),
+        ] {
+            let expected =
+                serde_json::to_value(CloudCreateBody::try_from(base.clone()).unwrap()).unwrap();
+
+            for record in [
+                None,
+                Some(vec![EventRecordingSelector::Category(
+                    EventCategory::Network,
+                )]),
+                Some(vec![]),
+            ] {
+                let explicit = record.is_some();
+                let mut config = base.clone();
+                config.spec.events.record = record;
+                let warnings = tempfile::NamedTempFile::new().unwrap();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(warnings.reopen().unwrap())
+                    .finish();
+
+                let (request, retained) = tracing::subscriber::with_default(subscriber, || {
+                    cloud_create_body_and_config(config, |_| None).unwrap()
+                });
+
+                assert_eq!(serde_json::to_value(request).unwrap(), expected);
+                assert!(retained.spec.events.is_unset());
+                let warnings = std::fs::read_to_string(warnings.path()).unwrap();
+                assert_eq!(
+                    warnings.matches("events.record was ignored").count(),
+                    usize::from(explicit),
+                    "{warnings}"
+                );
+            }
+        }
     }
 
     #[test]

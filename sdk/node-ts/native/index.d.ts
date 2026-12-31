@@ -79,6 +79,7 @@ export type JsAttachOptionsBuilder = AttachOptionsBuilder
 
 /** An explicit shared destination. Construction never changes global selection. */
 export declare class Context {
+  sandboxEventStream(name?: string | undefined | null, options?: JsEventStreamOptions | undefined | null): Promise<EventStream>
   /** Snapshot destination selection is captured before the restore builder escapes. */
   sandboxRestore(snapshot: string, kind?: string | undefined | null): JsRestoreBuilder
   constructor(optionsJson: string)
@@ -446,8 +447,18 @@ export declare class EventStream {
 }
 export type JsEventStream = EventStream
 
+/** Replay and follow controls for recorded events. */
+export interface JsEventStreamOptions {
+  sinceMs?: number
+  untilMs?: number
+  fromCursor?: string
+  follow?: boolean
+  categories?: Array<string>
+}
+
 /** Recorded sandbox event with category-specific details. */
 export interface SandboxEvent {
+  labels?: Record<string, string>
   version: number
   sandbox: string
   runId?: number
@@ -970,10 +981,8 @@ export declare class RestoreBuilder {
   externalMountPolicy(policy: 'strict' | 'relaxed'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
-  /** Set the event filters for this sandbox. */
-  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
-  /** Set the event categories to record. */
-  recordEvents(categories: Array<string>): this
+  /** Set the selectors recorded by this sandbox. */
+  recordEvents(selectors: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
   /** Default running user. */
   user(user: string): this
   /**
@@ -1412,7 +1421,7 @@ export declare class Sandbox {
    */
   logStream(opts?: LogStreamOptions | undefined | null): Promise<LogStream>
   /** Stream structured policy events recorded by a local sandbox. */
-  eventStream(opts?: LogStreamOptions | undefined | null, categories?: Array<string> | undefined | null): Promise<EventStream>
+  eventStream(opts?: JsEventStreamOptions | undefined | null): Promise<EventStream>
 }
 
 /**
@@ -1466,12 +1475,10 @@ export declare class SandboxBuilder {
   nestedVirt(enabled: boolean): this
   /** Guest transparent huge-page policy selected at boot. */
   thp(policy: 'always' | 'madvise' | 'never'): this
-  /** Set the event filters for this sandbox. */
-  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
+  /** Set the selectors recorded by this sandbox. */
+  recordEvents(selectors: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
-  /** Set the event categories to record. */
-  recordEvents(categories: Array<string>): this
   /** Suppress sandbox logs. */
   quietLogs(): this
   /** Create the sandbox in detached/background mode when enabled. */

@@ -71,7 +71,6 @@ use crate::db::entity::{
     sandbox_rootfs as sandbox_rootfs_entity,
 };
 use crate::runtime::handle::StartupProcess;
-use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
@@ -358,7 +357,7 @@ impl LocalContext {
         let db = self.db().await?;
         // Runtime compatibility is independent of the upgraded catalog. Keep
         // unsupported requests from deleting a replace target before launch.
-        launch_contract::validate_runtime_config(&config, self.config()).await?;
+        self.validate_runtime_config(&config).await?;
         let sandbox_dir = self.sandboxes_dir().join(&config.spec.name);
         // Installed sources and archives have separate materialization paths.
         let mut installed_checkpoint_restore = config.checkpoint_restore.take();
@@ -411,7 +410,7 @@ impl LocalContext {
 
                 validate_volume_mounts(&mut config.spec.mounts)?;
                 // Extracted checkpoint paths may introduce additional runtime requirements.
-                launch_contract::validate_runtime_config(&config, self.config()).await?;
+                self.validate_runtime_config(&config).await?;
 
                 config.snapshot_archive_source = None;
                 config.snapshot_base = None;
@@ -680,7 +679,7 @@ impl LocalContext {
                         config.spec.network.tcp_nagle = tcp_nagle;
                     }
                     self.resolve_tcp_config(&mut config);
-                    launch_contract::validate_runtime_config(&config, self.config()).await?;
+                    self.validate_runtime_config(&config).await?;
 
                     Some(pin)
                 } else {
@@ -1333,10 +1332,7 @@ impl LocalContext {
         if let Err(err) = Self::update_sandbox_active_config(
             write_db,
             sandbox_id,
-            &sandbox
-                .prepared_runtime()?
-                .config
-                .clone_for_active_persistence(),
+            &self.active_launch_config(&sandbox.prepared_runtime()?.config),
         )
         .await
         {
@@ -2019,6 +2015,10 @@ impl LocalContext {
                     .auth(config.auth)
                     .extra_ca_certs(config.ca_certs)
                     .add_insecure_registries(config.insecure_registries)
+                    .trusted_token_origins(
+                        pinned_ref.resolve_registry(),
+                        config.trusted_token_origins,
+                    )
                     .build()?;
             let (pull_result, metadata) = registry
                 .pull_snapshot_metadata_with_metadata(&pinned_ref)
@@ -2157,6 +2157,7 @@ impl LocalContext {
             .auth(config.auth)
             .extra_ca_certs(config.ca_certs)
             .add_insecure_registries(config.insecure_registries)
+            .trusted_token_origins(image_ref.resolve_registry(), config.trusted_token_origins)
             .build()?;
 
         Ok(registry
@@ -2600,7 +2601,7 @@ impl LocalContext {
         id: i32,
         config: &SandboxConfig,
     ) -> MicrosandboxResult<()> {
-        launch_contract::validate_runtime_config(config, self.config()).await?;
+        self.validate_runtime_config(config).await?;
         let config_json = serde_json::to_string(config)?;
         let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
         db.transaction(|txn| {
@@ -2690,13 +2691,11 @@ impl LocalContext {
     async fn insert_starting_sandbox_record(
         db: &DbWriteConnection,
         config: &SandboxConfig,
-        runtime: Option<&crate::config::GlobalConfig>,
+        runtime: Option<&LocalContext>,
     ) -> MicrosandboxResult<i32> {
-        // Image defaults and restore preparation can enrich the initial request.
-        // Recheck at create admission, not in shared configuration persistence:
-        // editing a stopped sandbox must not require an installed runtime.
+        // Desired state can be persisted separately from runtime admission.
         if let Some(runtime) = runtime {
-            launch_contract::validate_runtime_config(config, runtime).await?;
+            runtime.validate_runtime_config(config).await?;
         }
         Self::insert_sandbox_record_with_status(db, config, SandboxStatus::Starting).await
     }
@@ -5633,8 +5632,8 @@ esac
             .unwrap();
         assert_eq!(rows.len(), 1);
         let saved = SandboxConfig::from_stored(
-            &rows[0].0.config,
-            rows[0].0.caller_config_overrides.as_deref(),
+            &rows[0].model.config,
+            rows[0].model.caller_config_overrides.as_deref(),
         )
         .unwrap();
         assert_eq!(

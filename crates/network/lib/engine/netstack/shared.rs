@@ -24,6 +24,7 @@ use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
     render_http_deny_message,
 };
+use crate::engine::policy_event::PolicyEventPublisher;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -88,6 +89,9 @@ pub struct SharedState {
     /// Optional host-side termination hook used for fatal policy violations.
     termination_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 
+    /// Publisher for policy decisions and violations.
+    policy_events: PolicyEventPublisher,
+
     /// Resolved hostname index used to map destination IPs back to queried hostnames.
     resolved_hostnames: RwLock<TtlReverseIndex<ResolvedHostnameKey, IpAddr>>,
 
@@ -136,6 +140,7 @@ pub struct SharedState {
 
 /// Builder for [`SharedState`].
 pub struct SharedStateBuilder {
+    policy_events: PolicyEventPublisher,
     queue_capacity: usize,
     revalidation_grace: Duration,
     tcp_nagle: bool,
@@ -180,6 +185,7 @@ impl SharedState {
     /// Create a builder for shared state with the given queue capacity.
     pub fn builder(queue_capacity: usize) -> SharedStateBuilder {
         SharedStateBuilder {
+            policy_events: PolicyEventPublisher::default(),
             queue_capacity,
             revalidation_grace: REVALIDATION_GRACE,
             tcp_nagle: false,
@@ -301,6 +307,11 @@ impl SharedState {
     /// NAT64 prefixes used by policy classification.
     pub fn nat64_prefixes(&self) -> &[Ipv6Network] {
         self.nat64_prefixes.get().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Borrow the decision publisher configured for this VM.
+    pub(in crate::engine) fn policy_events(&self) -> &PolicyEventPublisher {
+        &self.policy_events
     }
 
     /// Install a host-side termination hook.
@@ -576,6 +587,11 @@ impl SharedStateBuilder {
         self
     }
 
+    pub(in crate::engine) fn policy_events(mut self, publisher: PolicyEventPublisher) -> Self {
+        self.policy_events = publisher;
+        self
+    }
+
     /// Enable or disable Nagle batching on guest-facing TCP relay sockets.
     pub fn tcp_nagle(mut self, enabled: bool) -> Self {
         self.tcp_nagle = enabled;
@@ -591,6 +607,7 @@ impl SharedStateBuilder {
             tx_wake: WakePipe::new(),
             proxy_wake: WakePipe::new(),
             termination_hook: Mutex::new(None),
+            policy_events: self.policy_events,
             resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
             recent_hostnames: RwLock::new(TtlReverseIndex::default()),
             revalidation_grace: self.revalidation_grace,

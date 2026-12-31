@@ -1,17 +1,20 @@
-//! Host-owned network policy journals and their replay format.
+//! Host-owned network event stores and their replay format.
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use cap_primitives::fs::{self as cap_fs, DirBuilderExt, OpenOptionsExt};
 use chrono::Utc;
+use microsandbox_types::events::EventRetention;
 use microsandbox_types::network_event::{NetworkEventOutcome, NetworkEventRecord};
-use microsandbox_utils::event_retention::EventRetention;
-use microsandbox_utils::{private_file, process_lock};
+use microsandbox_utils::{EVENTS_SUBDIR, private_file, process_lock};
 use serde::{Deserialize, Serialize};
+
+use crate::logging::jsonl::{self, Data, LabelSnapshot, Record, StoredRecord};
 
 mod retention;
 
@@ -19,10 +22,9 @@ mod retention;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const DIRECTORY: &str = "events";
 const METADATA: &str = "metadata.json";
 const LEASE: &str = "writer.lock";
-const SCHEMA: u8 = 1;
+const SCHEMA: u8 = 2;
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const SEGMENT_BYTES: u64 = 10 * 1024 * 1024;
@@ -33,7 +35,7 @@ const BATCH_SIZE: usize = 64;
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Ownership and label snapshot retained independently of the catalog.
+/// Sandbox and run identity retained independently of the catalog.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RunMetadata {
     schema: u8,
@@ -45,22 +47,30 @@ pub struct RunMetadata {
     pub run_id: i32,
     /// Unique runtime boot identity, also used to scope replay cursors.
     pub boot_id: String,
-    /// Time the journal was opened.
+    /// Time the run was published.
     pub started_at_ms: i64,
-    /// Organization stamped by a managed multi-tenant launcher.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org_id: Option<String>,
-    /// The run's user labels.
-    pub labels: BTreeMap<String, String>,
 }
 
-/// One complete line in a run's journal.
+/// One recorded event in a run.
 #[derive(Deserialize, Serialize)]
 pub struct Entry {
     /// Host timestamp in Unix milliseconds.
     pub timestamp_ms: i64,
     /// Versioned network decision.
     pub event: NetworkEventRecord,
+}
+
+/// One replayed policy event with the labels active when it was captured.
+pub struct LabeledEntry {
+    /// The policy event and its timestamp.
+    pub entry: Entry,
+    /// Retained labels, or no value when the snapshot could not be recorded.
+    pub labels: Option<Arc<BTreeMap<String, String>>>,
+}
+
+struct SegmentLabels {
+    offset: u64,
+    labels: Arc<BTreeMap<String, String>>,
 }
 
 /// A discoverable run with a finite replay boundary.
@@ -72,20 +82,20 @@ pub struct Run {
 }
 
 /// A bounded reader that can finish a replay batch after the file is unlinked.
-pub struct SegmentReader {
-    file: File,
+pub struct RunReader {
+    reader: jsonl::SegmentReader,
     run_id: i32,
     length: u64,
 }
 
-/// The event journal directory for a local Microsandbox home.
-pub struct Journal {
+/// The event store for a local Microsandbox home.
+pub struct EventStore {
     root: File,
 }
 
 /// The writer for a single VM run.
 pub struct Writer {
-    journal: Journal,
+    store: EventStore,
     directory: File,
     _lease: File,
     file: Option<File>,
@@ -94,6 +104,7 @@ pub struct Writer {
     segment: u64,
     segment_bytes: u64,
     offset: u64,
+    labels: Option<SegmentLabels>,
     failed: bool,
     retention: EventRetention,
 }
@@ -103,15 +114,8 @@ pub struct Writer {
 //--------------------------------------------------------------------------------------------------
 
 impl RunMetadata {
-    /// Snapshot the identity and labels for a new journal.
-    pub fn new(
-        sandbox: String,
-        sandbox_id: i32,
-        run_id: i32,
-        boot_id: String,
-        org_id: Option<String>,
-        labels: BTreeMap<String, String>,
-    ) -> Self {
+    /// Capture the identity of a new run.
+    pub fn new(sandbox: String, sandbox_id: i32, run_id: i32, boot_id: String) -> Self {
         Self {
             schema: SCHEMA,
             sandbox,
@@ -119,8 +123,6 @@ impl RunMetadata {
             run_id,
             boot_id,
             started_at_ms: Utc::now().timestamp_millis(),
-            org_id,
-            labels,
         }
     }
 
@@ -137,95 +139,114 @@ impl Run {
     }
 
     /// Open a segment at the length captured during discovery.
-    pub fn open_segment(&self, home: &Path, segment: u64) -> io::Result<SegmentReader> {
+    pub fn open_segment(&self, home: &Path, segment: u64) -> io::Result<RunReader> {
         let length = self
             .segments
             .get(&segment)
             .copied()
-            .ok_or_else(|| invalid("policy journal segment was not retained"))?;
+            .ok_or_else(|| invalid("event store segment was not retained"))?;
         let root = open_root(home)?;
         let parent = directory(&root, &self.metadata.sandbox_id.to_string(), false)?;
         let run = directory(&parent, &self.metadata.directory(), false)?;
         let file = open_file(&run, &segment_filename(segment), false)?;
-        Ok(SegmentReader {
-            file,
+        Ok(RunReader {
+            reader: jsonl::SegmentReader::from_file(file, MAX_RECORD_BYTES as usize),
             length,
             run_id: self.metadata.run_id,
         })
     }
 }
 
-impl SegmentReader {
-    /// Read at most one batch of complete records within the snapshot.
-    pub fn read(&mut self, offset: u64) -> io::Result<Vec<(u64, Entry)>> {
-        let length = self.length;
-        if offset > length {
-            return Err(invalid("policy event cursor is beyond the journal"));
-        }
-        let file = &mut self.file;
-        if offset > 0 {
-            file.seek(SeekFrom::Start(offset - 1))?;
-            let mut delimiter = [0];
-            file.read_exact(&mut delimiter)?;
-            if delimiter[0] != b'\n' {
-                return Err(invalid("policy event cursor is not at a record boundary"));
-            }
-        } else {
-            file.seek(SeekFrom::Start(0))?;
-        }
-        let mut reader = BufReader::new(file.take(length - offset));
-        let mut position = offset;
-        let mut entries = Vec::new();
-        let mut line = Vec::new();
-        while entries.len() < BATCH_SIZE {
-            line.clear();
-            let read = reader
-                .by_ref()
-                .take(MAX_RECORD_BYTES + 1)
-                .read_until(b'\n', &mut line)?;
-            if read as u64 > MAX_RECORD_BYTES {
-                return Err(invalid("policy event record exceeds the size limit"));
-            }
-            if line.last() != Some(&b'\n') {
-                // A writer can still be finishing this line. Advance only over complete records.
+impl RunReader {
+    /// Replay at most one batch using the shared structured log schema.
+    pub fn read_structured(&mut self, mut offset: u64) -> io::Result<Vec<(u64, Record)>> {
+        let mut records = Vec::new();
+        while records.len() < BATCH_SIZE {
+            let Some((end, record)) = self.reader.read_to(offset, self.length)? else {
                 break;
-            }
-            let entry: Entry = serde_json::from_slice(&line)?;
-            if entry.event.run_id != Some(self.run_id) {
-                return Err(invalid("policy event does not belong to its run"));
-            }
-            position += read as u64;
-            entries.push((position, entry));
+            };
+            self.validate(&record)?;
+            records.push((end, record));
+            offset = end;
         }
-        Ok(entries)
+        Ok(records)
     }
 
-    /// Timestamp of the event ending at an exact cursor boundary.
-    pub fn cursor_timestamp(&mut self, offset: u64) -> io::Result<i64> {
-        if offset == 0 || offset > self.length {
-            return Err(invalid("policy event cursor is beyond the journal"));
+    /// Read policy events together with their capture-time label snapshots.
+    pub fn read_labeled(&mut self, offset: u64) -> io::Result<Vec<(u64, LabeledEntry)>> {
+        Ok(self
+            .read_structured(offset)?
+            .into_iter()
+            .map(|(end, record)| {
+                let Data::Policy(event) = record.data else {
+                    unreachable!("event store records were validated");
+                };
+                (
+                    end,
+                    LabeledEntry {
+                        entry: Entry {
+                            timestamp_ms: record.timestamp.timestamp_millis(),
+                            event: *event,
+                        },
+                        labels: record.labels,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Read at most one batch of complete policy events within the snapshot.
+    pub fn read(&mut self, offset: u64) -> io::Result<Vec<(u64, Entry)>> {
+        Ok(self
+            .read_labeled(offset)?
+            .into_iter()
+            .map(|(end, row)| (end, row.entry))
+            .collect())
+    }
+
+    /// Verify that the cursor follows a valid entry for this run.
+    pub fn validate_cursor(&mut self, offset: u64) -> io::Result<()> {
+        let record = self.reader.previous(offset, self.length)?;
+        self.validate(&record)
+    }
+
+    fn validate(&self, record: &Record) -> io::Result<()> {
+        match &record.data {
+            Data::Policy(event) if event.run_id == Some(self.run_id) => Ok(()),
+            _ => Err(invalid("policy event does not belong to its run")),
         }
-        let begin = offset.saturating_sub(MAX_RECORD_BYTES + 1);
-        self.file.seek(SeekFrom::Start(begin))?;
-        let mut bytes = vec![0; (offset - begin) as usize];
-        self.file.read_exact(&mut bytes)?;
-        let Some(line) = bytes.strip_suffix(b"\n") else {
-            return Err(invalid("policy event cursor is not at a record boundary"));
-        };
-        let start = line
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |pos| pos + 1);
-        let entry: Entry = serde_json::from_slice(&line[start..])?;
-        if entry.event.run_id != Some(self.run_id) {
-            return Err(invalid("policy event does not belong to its run"));
-        }
-        Ok(entry.timestamp_ms)
     }
 }
 
-impl Journal {
-    /// Open the event journal directory, if one has been created in this home.
+impl Entry {
+    fn encode(
+        &self,
+        labels: Option<LabelSnapshot<&BTreeMap<String, String>>>,
+    ) -> io::Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Policy<'a> {
+            source: &'static str,
+            data: &'a NetworkEventRecord,
+        }
+
+        let timestamp = chrono::DateTime::from_timestamp_millis(self.timestamp_ms)
+            .ok_or_else(|| invalid("invalid policy event timestamp"))?;
+        let mut bytes = serde_json::to_vec(&StoredRecord {
+            v: jsonl::VERSION,
+            ts: timestamp,
+            data: Policy {
+                source: "policy",
+                data: &self.event,
+            },
+            label_snapshot: labels,
+        })?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+impl EventStore {
+    /// Open the event store, if one has been created in this home.
     pub fn open(home: &Path) -> io::Result<Option<Self>> {
         match open_root(home) {
             Ok(root) => Ok(Some(Self { root })),
@@ -238,7 +259,7 @@ impl Journal {
         retention::RetentionGuard::lock(&self.root)
     }
 
-    /// Find published run journals without consulting the sandbox catalog.
+    /// Find published runs without consulting the sandbox catalog.
     pub fn discover(
         &self,
         sandbox_name: Option<&str>,
@@ -264,23 +285,39 @@ impl Journal {
 }
 
 impl Writer {
-    /// Publish an owner-private journal before any policy events can be emitted.
+    /// Publish a private event log for a run before any policy events can be emitted.
     pub fn create(
         home: &Path,
         metadata: RunMetadata,
         configured: Option<EventRetention>,
     ) -> io::Result<Self> {
-        if !home.is_absolute()
+        Self::create_at(&home.join(EVENTS_SUBDIR), metadata, configured)
+    }
+
+    /// Create a run in the explicit event store supplied by the host launcher.
+    pub fn create_at(
+        path: &Path,
+        metadata: RunMetadata,
+        configured: Option<EventRetention>,
+    ) -> io::Result<Self> {
+        if !path.is_absolute()
             || metadata.sandbox_id <= 0
             || !is_run_directory(&metadata.directory())
         {
-            return Err(invalid("invalid policy journal owner"));
+            return Err(invalid("invalid event store owner"));
         }
-        let home = cap_fs::open_ambient_dir(home, cap_primitives::ambient_authority())?;
-        let journal = Journal {
-            root: directory(&home, DIRECTORY, true)?,
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("missing event store parent"))?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid event store directory name"))?;
+        let parent = cap_fs::open_ambient_dir(parent, cap_primitives::ambient_authority())?;
+        let store = EventStore {
+            root: directory(&parent, name, true)?,
         };
-        let mut guard = journal.lock_retention()?;
+        let mut guard = store.lock_retention()?;
         let bytes = serde_json::to_vec(&metadata)?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
             return Err(invalid("policy event metadata exceeds the size limit"));
@@ -301,7 +338,7 @@ impl Writer {
             )),
         )?;
         let sandbox_name = metadata.sandbox_id.to_string();
-        let sandbox = directory(&journal.root, &sandbox_name, true)?;
+        let sandbox = directory(&store.root, &sandbox_name, true)?;
 
         let run_directory = metadata.directory();
         let pending_name = format!(".pending-{}", metadata.boot_id);
@@ -313,7 +350,7 @@ impl Writer {
 
             let mut lease = open_file(&pending, LEASE, true)?;
             if !process_lock::try_lock_exclusive(&lease)? {
-                return Err(io::Error::other("policy journal is already owned"));
+                return Err(io::Error::other("event store is already owned"));
             }
             lease.write_all(&retention.max_bytes.get().to_le_bytes())?;
             lease.write_all(&segment_bytes.to_le_bytes())?;
@@ -328,14 +365,14 @@ impl Writer {
                 Path::new(&run_directory),
             )?;
             sandbox.sync_all()?;
-            journal.root.sync_all()?;
+            store.root.sync_all()?;
             // On Unix the ambient cap handle can be O_PATH. Open "." for the directory sync.
             let mut options = cap_fs::OpenOptions::new();
             options.read(true).custom_flags(libc::O_DIRECTORY);
-            cap_fs::open(&home, Path::new("."), &options)?.sync_all()?;
+            cap_fs::open(&parent, Path::new("."), &options)?.sync_all()?;
             Ok(Self {
-                journal: Journal {
-                    root: journal.root.try_clone()?,
+                store: EventStore {
+                    root: store.root.try_clone()?,
                 },
                 directory: pending.try_clone()?,
                 _lease: lease,
@@ -345,6 +382,7 @@ impl Writer {
                 segment: 1,
                 segment_bytes,
                 offset: 0,
+                labels: None,
                 failed: false,
                 retention,
             })
@@ -352,13 +390,12 @@ impl Writer {
         let result = publish();
         if result.is_err() {
             let _ = cap_fs::remove_dir_all(&sandbox, Path::new(&pending_name));
-            let _ = cap_fs::remove_dir(&journal.root, Path::new(&sandbox_name));
+            let _ = cap_fs::remove_dir(&store.root, Path::new(&sandbox_name));
         }
         result
     }
 
-    /// Append a complete record. Sync a terminating violation before the
-    /// networking engine can continue into teardown.
+    /// Append a complete record and sync it if the violation triggered termination.
     pub fn append(&mut self, event: &NetworkEventRecord) -> io::Result<()> {
         self.append_entry(&Entry {
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -367,18 +404,27 @@ impl Writer {
     }
 
     pub(crate) fn append_entry(&mut self, entry: &Entry) -> io::Result<()> {
+        self.append_labeled(entry, None)
+    }
+
+    /// Append a decision and its capture-time labels.
+    pub fn append_labeled(
+        &mut self,
+        entry: &Entry,
+        labels: Option<Arc<BTreeMap<String, String>>>,
+    ) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
-                "policy journal failed during an earlier write",
+                "event store failed during an earlier write",
             ));
         }
-        let mut bytes = serde_json::to_vec(entry)?;
-        bytes.push(b'\n');
+        let (mut bytes, mut saves_labels) = self.encode_entry(entry, labels.as_ref())?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(invalid("policy event record exceeds the size limit"));
         }
         if self.file.is_none() || self.offset + bytes.len() as u64 > self.segment_bytes {
             self.rotate()?;
+            (bytes, saves_labels) = self.encode_entry(entry, labels.as_ref())?;
         }
 
         let file = self.file.as_mut().expect("rotation opened the new segment");
@@ -394,12 +440,41 @@ impl Writer {
             self.failed = file.set_len(self.offset).is_err();
             return Err(error);
         }
+        if saves_labels {
+            self.labels = labels.map(|labels| SegmentLabels {
+                offset: self.offset,
+                labels,
+            });
+        }
         self.offset += bytes.len() as u64;
         Ok(())
     }
 
+    fn encode_entry(
+        &self,
+        entry: &Entry,
+        labels: Option<&Arc<BTreeMap<String, String>>>,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let Some(labels) = labels else {
+            return Ok((entry.encode(None)?, false));
+        };
+        let existing = self
+            .labels
+            .as_ref()
+            .filter(|saved| Arc::ptr_eq(&saved.labels, labels));
+        let snapshot = existing.map_or(LabelSnapshot::Labels(labels.as_ref()), |saved| {
+            LabelSnapshot::Offset(saved.offset)
+        });
+        let bytes = entry.encode(Some(snapshot))?;
+        if bytes.len() as u64 <= MAX_RECORD_BYTES {
+            return Ok((bytes, existing.is_none()));
+        }
+        // Metadata must not make an otherwise valid event too large to retain.
+        Ok((entry.encode(None)?, false))
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
-        let mut guard = self.journal.lock_retention()?;
+        let mut guard = self.store.lock_retention()?;
         let retention = guard.read_policy()?.unwrap_or(self.retention);
         if let Some(file) = &self.file {
             file.sync_data()?;
@@ -428,6 +503,7 @@ impl Writer {
         self.file = Some(file);
         self.segment = segment;
         self.offset = 0;
+        self.labels = None;
         self.directory.sync_all()
     }
 }
@@ -468,7 +544,7 @@ fn discover_runs(
             Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(sandbox_id, run = name, %error, "could not read policy event journal");
+                tracing::warn!(sandbox_id, run = name, %error, "could not read recorded events");
             }
         }
     }
@@ -485,12 +561,10 @@ fn read_metadata(run: &File, sandbox_id: i32, name: &str) -> io::Result<RunMetad
     }
     let metadata: RunMetadata = serde_json::from_slice(&bytes)?;
     if metadata.schema != SCHEMA {
-        return Err(invalid("unsupported policy journal metadata schema"));
+        return Err(invalid("unsupported event store metadata schema"));
     }
     if metadata.sandbox_id != sandbox_id || metadata.directory() != name {
-        return Err(invalid(
-            "policy journal metadata does not match its directory",
-        ));
+        return Err(invalid("event store metadata does not match its directory"));
     }
     Ok(metadata)
 }
@@ -556,7 +630,7 @@ fn is_run_directory(name: &str) -> bool {
 
 fn open_root(home: &Path) -> io::Result<File> {
     let home = cap_fs::open_ambient_dir(home, cap_primitives::ambient_authority())?;
-    directory(&home, DIRECTORY, false)
+    directory(&home, EVENTS_SUBDIR, false)
 }
 
 fn directory(parent: &File, name: &str, create: bool) -> io::Result<File> {
@@ -607,7 +681,7 @@ fn open_file(parent: &File, name: &str, create: bool) -> io::Result<File> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(invalid(
-            "policy journal entry is not a single-link regular file",
+            "event store entry is not a single-link regular file",
         ));
     }
     if create {
@@ -639,14 +713,7 @@ mod tests {
     use super::*;
 
     fn owner_for(id: i32) -> RunMetadata {
-        RunMetadata::new(
-            "web".into(),
-            id,
-            id + 1,
-            format!("boot_{id:032x}"),
-            None,
-            BTreeMap::from([("team".into(), "payments".into())]),
-        )
+        RunMetadata::new("web".into(), id, id + 1, format!("boot_{id:032x}"))
     }
 
     fn owner() -> RunMetadata {
@@ -666,7 +733,118 @@ mod tests {
     }
 
     #[test]
-    fn rotated_journal_keeps_its_newest_entries_and_rejects_expired_segments() {
+    fn structured_records_replay_large_events_and_label_snapshots() {
+        let home = tempfile::tempdir().unwrap();
+        let mut legacy = Writer::create(home.path(), owner(), None).unwrap();
+        let event = event();
+        legacy.append(&event).unwrap();
+        drop(legacy);
+
+        let metadata = owner_for(2);
+        let mut current = Writer::create(home.path(), metadata.clone(), None).unwrap();
+        let mut entry = Entry {
+            timestamp_ms: 1,
+            event,
+        };
+        entry.event.run_id = Some(metadata.run_id);
+        let labels = Arc::new(BTreeMap::from([("team".into(), "platform".into())]));
+        current
+            .append_labeled(&entry, Some(Arc::clone(&labels)))
+            .unwrap();
+        entry.event.destination = "example.com".into();
+        current
+            .append_labeled(&entry, Some(Arc::clone(&labels)))
+            .unwrap();
+        drop(current);
+
+        let store = EventStore::open(home.path()).unwrap().unwrap();
+        for run in store.discover(None, None).unwrap() {
+            let mut reader = run.open_segment(home.path(), 1).unwrap();
+            let ordinary = reader.read(0).unwrap();
+            let structured = reader.read_structured(0).unwrap();
+            assert_eq!(ordinary.len(), structured.len());
+            for ((ordinary_end, old), (end, record)) in ordinary.into_iter().zip(&structured) {
+                let Data::Policy(new) = &record.data else {
+                    panic!("expected policy event");
+                };
+                assert_eq!(old.event.destination, new.destination);
+                assert_eq!(old.timestamp_ms, record.timestamp.timestamp_millis());
+                assert_eq!(ordinary_end, *end);
+            }
+
+            if run.metadata.run_id == metadata.run_id {
+                let (end, record) = &structured[0];
+                assert_eq!(structured.len(), 2);
+                assert!(*end < MAX_RECORD_BYTES);
+                assert_eq!(record.labels.as_ref(), Some(&labels));
+
+                let segment = home
+                    .path()
+                    .join(EVENTS_SUBDIR)
+                    .join(metadata.sandbox_id.to_string())
+                    .join(metadata.directory())
+                    .join(segment_filename(1));
+                for row in fs::read_to_string(segment).unwrap().lines() {
+                    let row: serde_json::Value = serde_json::from_str(row).unwrap();
+                    assert_eq!(row["v"], jsonl::VERSION);
+                    assert_eq!(row["source"], "policy");
+                    assert!(row["data"].is_object());
+                    assert!(row.get("event").is_none());
+                }
+                let mut resumed = run.open_segment(home.path(), 1).unwrap();
+                let resumed = resumed.read_structured(*end).unwrap();
+                assert_eq!(resumed.len(), 1);
+                assert_eq!(resumed[0].1.labels.as_ref(), Some(&labels));
+            } else {
+                assert!(structured[0].1.labels.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn labeled_replay_distinguishes_missing_and_empty_snapshots() {
+        let home = tempfile::tempdir().unwrap();
+        let mut legacy = Writer::create(home.path(), owner(), None).unwrap();
+        legacy.append(&event()).unwrap();
+        drop(legacy);
+
+        let mut changed = Writer::create(home.path(), owner_for(2), None).unwrap();
+        let mut entry = Entry {
+            timestamp_ms: 1,
+            event: event(),
+        };
+        entry.event.run_id = Some(3);
+        let oversized = Arc::new(BTreeMap::from([(
+            "team".into(),
+            "x".repeat(MAX_RECORD_BYTES as usize),
+        )]));
+        changed.append_labeled(&entry, Some(oversized)).unwrap();
+        let empty = Arc::new(BTreeMap::new());
+        changed.append_labeled(&entry, Some(empty)).unwrap();
+        drop(changed);
+
+        let store = EventStore::open(home.path()).unwrap().unwrap();
+        let legacy = store.discover(None, Some(1)).unwrap().pop().unwrap();
+        let rows = legacy
+            .open_segment(home.path(), 1)
+            .unwrap()
+            .read_labeled(0)
+            .unwrap();
+        assert!(rows[0].1.labels.is_none());
+
+        let changed = store.discover(None, Some(2)).unwrap().pop().unwrap();
+        let rows = changed
+            .open_segment(home.path(), 1)
+            .unwrap()
+            .read_labeled(0)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].1.labels.is_none());
+        assert!(rows[1].1.labels.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rotation_keeps_the_newest_events_and_rejects_expired_segments() {
         let home = tempfile::tempdir().unwrap();
         let mut writer =
             Writer::create(home.path(), owner(), Some(EventRetention::default())).unwrap();
@@ -682,7 +860,7 @@ mod tests {
         }
         drop(writer);
 
-        let mut runs = Journal::open(home.path())
+        let mut runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(Some("web"), None)
@@ -704,13 +882,13 @@ mod tests {
     }
 
     #[test]
-    fn journal_refuses_a_linked_storage_root() {
+    fn event_store_refuses_a_linked_root() {
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        symlink(outside.path(), home.path().join(DIRECTORY)).unwrap();
+        symlink(outside.path(), home.path().join(EVENTS_SUBDIR)).unwrap();
 
         assert!(Writer::create(home.path(), owner(), Some(EventRetention::default())).is_err());
-        assert!(Journal::open(home.path()).is_err());
+        assert!(EventStore::open(home.path()).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -724,7 +902,7 @@ mod tests {
         let metadata = owner();
         let path = home
             .path()
-            .join(DIRECTORY)
+            .join(EVENTS_SUBDIR)
             .join("1")
             .join(metadata.directory());
         let mut writer = Writer::create(home.path(), metadata, Some(limits)).unwrap();
@@ -767,14 +945,13 @@ mod tests {
 
         let _second = Writer::create(home.path(), owner_for(2), Some(limits)).unwrap();
         let _third = Writer::create(home.path(), owner_for(3), Some(limits)).unwrap();
-        let runs = Journal::open(home.path())
+        let runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(None, None)
             .unwrap();
         let first = &runs[0];
         assert_eq!(first.segments.keys().copied().collect::<Vec<_>>(), [2, 3]);
-        assert_eq!(first.metadata.labels.get("team").unwrap(), "payments");
         assert_eq!(first.read(home.path(), 2, 0).unwrap()[0].1.event, event);
     }
 
@@ -808,7 +985,7 @@ mod tests {
                 assert!(error.to_string().contains("has reached its"));
             }
             assert_eq!(
-                Journal::open(home.path())
+                EventStore::open(home.path())
                     .unwrap()
                     .unwrap()
                     .discover(None, None)
@@ -836,7 +1013,7 @@ mod tests {
         first.append(&event).unwrap();
         first.append(&event).unwrap();
 
-        let runs = Journal::open(home.path())
+        let runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(Some("web"), None)
@@ -859,7 +1036,7 @@ mod tests {
         let event = event();
         old.append(&event).unwrap();
         old.append(&event).unwrap();
-        let runs = Journal::open(home.path())
+        let runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(None, Some(1))
@@ -869,7 +1046,7 @@ mod tests {
         assert!(Writer::create(home.path(), owner_for(3), Some(small)).is_err());
         assert!(Writer::create(home.path(), owner_for(4), None).is_err());
         old.append(&event).unwrap();
-        let runs = Journal::open(home.path())
+        let runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(None, Some(1))
@@ -879,12 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_journal_schema_is_preserved_without_hiding_other_runs() {
+    fn unknown_run_schema_is_preserved_without_hiding_other_runs() {
         let home = tempfile::tempdir().unwrap();
         let original = owner();
         let metadata = home
             .path()
-            .join(DIRECTORY)
+            .join(EVENTS_SUBDIR)
             .join("1")
             .join(original.directory())
             .join(METADATA);
@@ -894,7 +1071,7 @@ mod tests {
         drop(writer);
         let mut document: serde_json::Value =
             serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
-        document["schema"] = serde_json::json!(2);
+        document["schema"] = serde_json::json!(SCHEMA + 1);
         fs::write(&metadata, serde_json::to_vec(&document).unwrap()).unwrap();
         let unknown = metadata.parent().unwrap();
         fs::remove_file(unknown.join(LEASE)).unwrap();
@@ -923,7 +1100,7 @@ mod tests {
         record.run_id = Some(3);
         valid.append(&record).unwrap();
         valid.append(&record).unwrap();
-        let runs = Journal::open(home.path())
+        let runs = EventStore::open(home.path())
             .unwrap()
             .unwrap()
             .discover(None, None)

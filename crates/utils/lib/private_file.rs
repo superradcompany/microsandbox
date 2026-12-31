@@ -32,6 +32,13 @@ pub fn create_new_append(path: &Path) -> io::Result<File> {
     create_new_with_access(path, false, true)
 }
 
+/// Create a new file with a protected DACL granting access to the current
+/// account and SYSTEM. The caller must establish authority over the parent.
+#[cfg(windows)]
+pub fn create_new_private(path: &Path) -> io::Result<File> {
+    windows::create_new_private(path)
+}
+
 /// Create missing directories with owner-only access, leaving existing directories unchanged.
 ///
 /// Callers remain responsible for verifying the authority and intended sharing policy of
@@ -126,19 +133,14 @@ pub fn harden_existing_directory(path: &Path) -> io::Result<()> {
 /// Tighten an existing single-link regular file after its namespace has been authorized.
 #[cfg(unix)]
 pub fn harden_existing_file(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = OpenOptions::new();
     options
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(io::Error::other(
-            "private storage must be a single-link regular file",
-        ));
-    }
+    verify_regular_file(&file, &file.metadata()?)?;
     harden(&file, false)
 }
 
@@ -255,6 +257,35 @@ mod linux_acl {
 
         Ok(())
     }
+}
+
+/// Verify a single-link regular file, rejecting Windows reparse points.
+pub fn verify_regular_file(file: &File, metadata: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    let linked = {
+        let _ = file;
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() != 1
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1
+    };
+    if linked || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage must be a single-link regular file",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify one object's ownership and access policy without changing permissions or contents.
@@ -410,28 +441,35 @@ mod windows {
     use std::fmt::Write as _;
     use std::fs::File;
     use std::io;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use std::path::{Component, Path, Prefix};
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree,
+        CloseHandle, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
-        GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
+        SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
         GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
         GetTokenInformation, InitializeAcl, IsValidSid, IsWellKnownSid, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
-        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
         WinCreatorOwnerSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFinalPathNameByHandleW,
-        GetVolumeInformationByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
+        CREATE_NEW, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+        FILE_DELETE_CHILD, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, VOLUME_NAME_DOS,
+        VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -768,6 +806,94 @@ mod windows {
         }
         Ok(())
     }
+
+    fn file_api_path(path: &Path) -> io::Result<Vec<u16>> {
+        const LEGACY_PATH_LIMIT: usize = 248;
+        const SEP: u16 = b'\\' as u16;
+        const QUESTION: u16 = b'?' as u16;
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file path contains a NUL",
+            ));
+        }
+        let is_verbatim = matches!(
+            wide.as_slice(),
+            [SEP, SEP, QUESTION, SEP, ..] | [SEP, QUESTION, QUESTION, SEP, ..]
+        );
+        if !wide.is_empty()
+            && !is_verbatim
+            && (wide.len() + 1 >= LEGACY_PATH_LIMIT || !path.is_absolute())
+        {
+            // Like std::fs, apply Win32's lexical normalization before adding
+            // a verbatim prefix. This does not open or resolve filesystem links.
+            let absolute = std::path::absolute(path)?;
+            let (prefix, skip) = match absolute.components().next() {
+                Some(Component::Prefix(component)) => match component.kind() {
+                    Prefix::Disk(_) => (r"\\?\", 0),
+                    Prefix::DeviceNS(_) => (r"\\?\", 4),
+                    Prefix::UNC(_, _) => (r"\\?\UNC\", 2),
+                    _ => ("", 0),
+                },
+                _ => ("", 0),
+            };
+            wide.clear();
+            wide.extend(prefix.encode_utf16());
+            wide.extend(absolute.as_os_str().encode_wide().skip(skip));
+        }
+        wide.push(0);
+
+        Ok(wide)
+    }
+
+    pub(super) fn create_new_private(path: &Path) -> io::Result<File> {
+        let path = file_api_path(path)?;
+
+        // Grant the account itself access even when an elevated token creates
+        // a file owned by the Administrators group. Protect the file from
+        // inherited grants before publishing its name.
+        let account = Token::current()?;
+        let sid = format_sid(account.sid);
+        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)\0")
+            .encode_utf16()
+            .collect();
+        let mut descriptor = Descriptor(null_mut());
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor.0,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &security,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
     pub(super) fn harden(file: &File, directory: bool) -> io::Result<()> {
         let token = Token::current()?;
         let (_descriptor, owner, _) = security(file)?;
@@ -815,6 +941,148 @@ mod windows {
         use super::*;
         use std::os::windows::fs::OpenOptionsExt;
         use std::path::Path;
+
+        #[test]
+        fn new_private_file_grants_access_to_the_account_sid() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("telemetry.jsonl");
+            let file = create_new_private(&path).unwrap();
+            verify_policy(&file, Policy::Private).unwrap();
+            drop(file);
+
+            let reader = File::open(&path).unwrap();
+            let (_descriptor, _, acl) = security(&reader).unwrap();
+            let account = Token::current().unwrap();
+            let explicit_grant = (0..unsafe { (*acl).AceCount }).any(|index| {
+                let mut ace = null_mut();
+                assert_ne!(unsafe { GetAce(acl, u32::from(index), &mut ace) }, 0);
+                let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = unsafe { (&raw const (*entry).SidStart).cast_mut().cast() };
+                (unsafe { EqualSid(sid, account.sid) }) != 0
+            });
+            assert!(explicit_grant);
+        }
+
+        #[test]
+        fn long_file_api_paths_preserve_windows_namespaces() {
+            let nested = "é".repeat(100);
+            let drive = format!("C:/{nested}/{nested}/parent/../{nested}/exec.v1.jsonl");
+            let device = format!(r"\\.\C:\{nested}\{nested}\{nested}\exec.v1.jsonl");
+            let device_with_slashes = format!("//./C:/{nested}/{nested}/{nested}/exec.v1.jsonl");
+            let verbatim_drive = format!(r"\\?\C:\{nested}\{nested}\{nested}\exec.v1.jsonl");
+            let unc = format!(r"\\server\share\{nested}\{nested}\{nested}\exec.v1.jsonl");
+            let verbatim =
+                format!(r"\\?\UNC\server\share\{nested}\{nested}\{nested}\exec.v1.jsonl");
+            for (input, expected) in [
+                (drive, verbatim_drive.clone()),
+                (device, verbatim_drive.clone()),
+                (device_with_slashes, verbatim_drive.clone()),
+                (verbatim_drive.clone(), verbatim_drive),
+                (unc, verbatim.clone()),
+                (verbatim.clone(), verbatim),
+            ] {
+                let expected: Vec<u16> = expected.encode_utf16().chain([0]).collect();
+                assert_eq!(file_api_path(Path::new(&input)).unwrap(), expected);
+            }
+            assert_eq!(
+                file_api_path(Path::new("C:\\bad\0name"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+            );
+        }
+
+        #[test]
+        fn new_private_file_opens_a_long_device_namespace_path() {
+            use std::ffi::OsString;
+            use std::io::Write;
+            use std::os::windows::ffi::OsStringExt;
+
+            let root = tempfile::tempdir().unwrap();
+            let name = "d".repeat(100);
+            let directory = root.path().join(&name).join(&name).join(&name);
+            std::fs::create_dir_all(&directory).unwrap();
+
+            let ordinary = directory.join("exec.v1.jsonl");
+            let full: Vec<u16> = ordinary.as_os_str().encode_wide().collect();
+            let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+            let drive_path = full.strip_prefix(verbatim.as_slice()).unwrap_or(&full);
+            assert!(drive_path.len() > 260);
+
+            let device: Vec<u16> = r"\\.\"
+                .encode_utf16()
+                .chain(drive_path.iter().copied())
+                .collect();
+            let device = OsString::from_wide(&device);
+            let mut file = create_new_private(Path::new(&device)).unwrap();
+            file.write_all(b"private").unwrap();
+            verify_policy(&file, Policy::Private).unwrap();
+            assert_eq!(std::fs::read(ordinary).unwrap(), b"private");
+        }
+
+        #[test]
+        fn new_private_file_resolves_relative_paths_from_a_deep_working_directory() {
+            let root = tempfile::tempdir().unwrap();
+            let root_length = root.path().as_os_str().encode_wide().count();
+            // Keep the working directory itself short enough for CreateProcessW.
+            let padding = 239usize.saturating_sub(root_length);
+            let directory = root.path().join("d".repeat(padding));
+            std::fs::create_dir_all(&directory).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&directory)
+                .args([
+                    "--exact",
+                    "private_file::windows::tests::private_relative_path_child",
+                    "--nocapture",
+                ])
+                .env("MSB_PRIVATE_RELATIVE_PATH_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+
+            for name in [RELATIVE_FILE_NAME, DRIVE_RELATIVE_FILE_NAME] {
+                let path = directory.join(name);
+                assert!(path.as_os_str().encode_wide().count() > 260);
+                assert_eq!(std::fs::read(path).unwrap(), b"private");
+            }
+        }
+
+        const RELATIVE_FILE_NAME: &str = "private-telemetry-relative-segment.jsonl";
+        const DRIVE_RELATIVE_FILE_NAME: &str = "private-telemetry-drive-relative-segment.jsonl";
+
+        #[test]
+        fn private_relative_path_child() {
+            use std::io::Write;
+
+            if std::env::var_os("MSB_PRIVATE_RELATIVE_PATH_CHILD").is_none() {
+                return;
+            }
+
+            let current = std::env::current_dir().unwrap();
+            let Some(Component::Prefix(prefix)) = current.components().next() else {
+                panic!("expected a Windows drive path");
+            };
+            let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+                panic!("expected a local drive path");
+            };
+            let drive_relative = format!("{}:{DRIVE_RELATIVE_FILE_NAME}", char::from(drive));
+
+            for path in [Path::new(RELATIVE_FILE_NAME), Path::new(&drive_relative)] {
+                let mut file = create_new_private(path).unwrap();
+                file.write_all(b"private").unwrap();
+                verify_policy(&file, Policy::Private).unwrap();
+                assert_eq!(
+                    create_new_private(path).unwrap_err().kind(),
+                    io::ErrorKind::AlreadyExists
+                );
+            }
+        }
 
         #[test]
         fn modify_grant_on_ntfs_volume_root_is_limited_to_existing_ancestry() {

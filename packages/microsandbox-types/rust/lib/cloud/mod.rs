@@ -612,6 +612,7 @@ impl CloudSandboxSpec {
             security_profile: self.security_profile,
             deployment_profile: DeploymentProfile::default(),
             lifecycle: self.lifecycle,
+            events: Default::default(),
         })
     }
 }

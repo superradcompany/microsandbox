@@ -100,9 +100,21 @@ PTY completion follows the tracked process's exit rather than waiting for every 
 
 No wire fields, protocol versions, SDK signatures, or persisted layouts change. Older SDKs can observe the corrected completion through the existing event; newer SDKs still encounter the bug when the running guest uses an unpatched agent. Deploying the corrected guest agent requires a new guest boot; replacing the SDK alone or restoring a memory snapshot containing the old agent does not apply the fix. Validation includes the released 0.7.15 SDK/runtime with the patched agent and the revamp SDK with that runtime, plus legacy and flow-controlled agent tests. `scripts/smoke/managed-job-pty-exit.mjs` verifies normal exit, explicit kill, repeatable waits, exact final output, and descendant survival in a disposable local home.
 
+### Filesystem metadata in generation 15
+
+Generation 15 identifies three guest filesystem fixes through the existing `core.ready` envelope generation. Path `SetStat` resizes with `follow_symlink = false` use `O_NOFOLLOW`. Directory handles report metadata through the opened directory, and handle timestamp updates use the file descriptor and preserve omitted times. The v0.8.7 relay forwards the guest generation, including when relaying a patched guest. `Ready` and the filesystem payloads retain their existing shapes.
+
+As an approved compatibility exception, the Rust SDK refuses path resizes with `follow_symlink = false` before dispatch on guests below generation 15, including regular files. Older guests cannot enforce that option atomically during resize. Other path attributes and following resizes continue to work. The new Go `OpenDir` and handle timestamp updates require generation 15, while file handles, ordinary listing, and non-timestamp handle updates remain available on supported older guests. Released Rust directory and handle timestamp APIs keep their existing admission behavior. Upgrade the runtime and restart the sandbox to use the corrected guest behaviors. Restoring memory captured with an older agent retains that agent's generation.
+
+Full-memory checkpoints captured with a generation-15 guest require a runtime that can resume generation 15. Older runtimes refuse full-memory restore before resuming the guest. Disk-only restore boots a fresh guest with the selected runtime.
+
 ### Inline small-file filesystem RPCs
 
 Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSION_START`. Both reply with `core.fs.response` carrying `FsResponseData::Data` or `FsResponseData::TooLarge`, and generation-2 `FsOp` does not change. `agentd` advertises its 256 KiB byte cap in the optional `Ready.fs_inline_max_bytes` field. Clients send inline requests only when the negotiated generation is at least 12 and `fs_inline_max_bytes` is nonzero. Older guests and relays cause newer SDKs to fall back to handle-based streaming. Older SDKs ignore the optional `Ready` field and keep using handle-based streaming against newer guests. `core.fs.write_file` charges workload bulk credit instead of control credit so queued writes cannot block control-lane commands. While a sandbox is paused, the relay rejects `core.fs.read_file` and `core.fs.write_file` with `CoreError` without forwarding them to the guest. Oversized inline writes return an error without touching the target file. Disk and catalog formats do not change. Full-memory restores keep the captured `Ready` payload verbatim so restored older guests stay on handle-based streaming.
+
+### Negotiated filesystem bulk read window
+
+Generation 14 adds the optional `Ready.fs_stream_buffer_bytes` field so `agentd` can advertise its per-flow receive buffer (`16 MiB`) for filesystem bulk streams. Newer SDKs offer up to `min(Ready.fs_stream_buffer_bytes, DEFAULT_FILESYSTEM_BULK_WINDOW)` on filesystem bulk reads and fall back to `DEFAULT_BULK_WINDOW` (`8 MiB`) when talking to older guests or restored older full-memory snapshots where `fs_stream_buffer_bytes` is absent. Older SDKs ignore the optional `Ready` field and continue requesting `8 MiB` reads while accepting `16 MiB` write grants within generation-8 `MAX_BULK_WINDOW` (`32 MiB`).
 
 ## 2. Bootstrap, Init, and Guest Runtime Contract
 
@@ -199,6 +211,8 @@ Starting a sandbox crosses a private process boundary. On Unix, launch JSON is p
 Compatibility-sensitive elements include descriptor numbers, ownership and close-on-exec behavior, launch JSON field names and defaults, startup response shape, watchdog EOF meaning, signal meaning, detach acknowledgement, secret transport, and parent/child cleanup ordering.
 
 Windows runtimes before v0.6.16 do not hold the current lifecycle lock. For SDK-launched processes, the SDK atomically records the exact Windows process creation token, PID, sandbox/run IDs, and ownership mode in `<sandbox>/runtime/sdk-process.json` after guest readiness. Old runtimes and SDKs ignore this file; SQLite schemas and configuration payloads are unchanged. Legacy graceful stop verifies the named-pipe server against a retained process handle and waits for that same process object to exit. A terminal database row or an unused lifecycle lock alone cannot complete stop. The same record protects recovery and restart from recycled PIDs. Missing ownership evidence for a live legacy process produces an error instead of false success; a malformed record is not silently ignored. These checks never grant permission to force-kill a runtime.
+
+When Windows denies access to a wait handle, a query-only handle can still prove PID reuse through a different process creation token. If ownership remains uncertain, list and lookup return the catalog status without a PID. Lifecycle operations still require ownership or exit evidence. Existing ownership records retain their format and meaning.
 
 Released Windows v0.6.10–v0.6.13 use libkrun v0.1.31, whose console can deliver bootstrap data before guest userspace opens its port. The libkrun fix is [`933467c`](https://github.com/superradcompany/libkrun/commit/933467c0320f72b69b40fd169a1f59f887f797f4), shipped in v0.1.32 and consumed by microsandbox v0.6.14. Native qualification reproduced the v0.6.10 startup failure with both the current SDK and its matching released SDK. An SDK launch adapter does not repair this defect inside the released executable; qualifying those exact binaries remains blocked.
 
@@ -357,6 +371,14 @@ When a custom Windows home cannot protect a new managed TLS credential, the loca
 Unix FUSE initialization preserves the runtime process umask. Guest creation modes still use the guest request and mask; new host-managed files and directories request `0600` and `0700` and clear inherited ACLs. Explicit repair of stopped, protected sandboxes tightens recognized host state and clears its ACLs, including intentional sharing on that state; guest-state and directory-volume contents, external mounts, shared caches, and unknown paths remain excluded. Repair leaves already-private snapshot hardlinks unchanged and refuses non-private links outside the recognized set or objects replaced since inspection. No catalog, journal, launch, or guest-protocol format changes; Windows ready-storage repair remains a no-op.
 
 The optional SDK setting `snapshots.copy_files` (also enabled automatically when `deployment_profile` is `"multi-tenant"`) changes host materialization only: files that new capture, restore, and local-branch results keep receive independent inodes, with copies requested by this setting made owner-only on Unix. Transient local-branch handoff closures stay hardlinked because runtime disk receipts bind exact inodes, and files already private to a restoring child are not copied again. The default keeps hardlinks. Reflinks may still share copy-on-write extents. Descriptors, payload bytes, launch requests, and runtime/guest protocols are unchanged; existing stored artifacts are not rewritten. Downgrade aliases within one artifact retain their existing behavior.
+
+### Registry token origins
+
+In configuration schema version 1, `config.json` and `managed.json` accept an optional `registries.hosts.<host>.trusted_token_origins` list for local OCI pulls. A user list replaces the Microsandbox default for its registry, and a managed list takes precedence over both. An explicit empty list clears the Microsandbox approval. The official HTTPS GitLab registry has a built-in approval for `https://gitlab.com`. Docker Hub uses the approval supplied by `oci-client`.
+
+Older CLIs and SDKs ignore this field and can discard it when they rewrite `config.json`. That can remove a custom approval or restore the GitLab default on the next pull with a newer client. Rules in administrator-managed `managed.json` survive user-config rewrites and are applied by newer clients.
+
+Exhaustive Rust struct literals for `RegistryEntry` and `RegistryConfig` must supply the new field. Exhaustive matches on `ImageError` must account for `InvalidTokenOrigin`.
 
 ## 8. Disk and Filesystem Image Formats
 
@@ -576,98 +598,78 @@ Operational artifacts are consumed across process boundaries and can influence l
 
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
 
-Local network policy recording is an opt-in saved sandbox setting. Omission
-keeps recording off. Older SDKs can restart these sandboxes without recording,
-and a subsequent write of the saved configuration by an older SDK can drop
-the setting.
+Network policy recording is unreleased. This revision replaces the draft
+boolean, filtered-recording sidecar, runtime-log replay, and mixed-source
+cursor. `SandboxSpec.events.record` holds a typed category/filter list.
+Omission inherits configuration and an explicit empty list disables recording.
+Existing released configurations omit the entire `events` field. Cloud create
+and restore warn when they ignore an explicit `events.record` list, including
+an empty list. Local recording defaults do not apply to Cloud. Cloud modify
+still rejects explicit recording changes and Cloud event reads are unsupported.
 
-Public configuration accepts categories and recording filters through
-`events.record` in Sandboxfiles and `sandbox_defaults.events.record` in user
-and managed defaults. Earlier PR builds accepted the flat `record_events`
-key, which these config readers now reject. Each filter selects at most one
-`kind`. The `network`
-shorthand selects network denials and logged or terminating secret blocks.
-Silent secret blocks and observed passthrough require explicit outcomes. The SDK saves the
-resolved filter list in `network_event_recording`. It accepts the earlier PR
-build's saved boolean, with `true` retaining all outcomes and `false`
-disabling recording. Released older readers ignore the field and can restart
-without recording. Ordinary defaults apply at creation.
-Managed values also apply at start and restart without rewriting the sandbox's
-saved configuration. A supporting launcher checks the runtime before stopping
-a running sandbox for restart when recording is required.
+The SDK sends structured recording settings in the existing private
+`LaunchConfig` handoff. The optional `recording` object is omitted for ordinary
+launches. Requested event recording and structured label support must be
+advertised by the runtime. Legacy launch encoders reject explicit recording
+rather than dropping it. The guest, control, and supervisor message shapes
+are unaffected.
 
-The launcher requires the additive `network_policy_event_filters` capability
-before sending the filter list through `--network-policy-event-filters`.
-An earlier PR runtime can advertise recording without supporting filters, so
-the launcher refuses to start a sandbox that requests them. A newer runtime
-continues to accept the original recording flag alone from earlier launchers.
-The publisher filters the record before writing either output.
-New secret records use distinct `blocked`, `blocked_and_logged`,
-`blocked_and_terminated`, and `passthrough` outcomes. Old PR journals still
-replay with their original `denied` outcome and action in `reason`. Earlier
-pre-release PR readers do not recognize the new outcome values. No released
-SDK or runtime exposed this event contract.
+The earlier `network_policy_event_filters` capability and the hidden
+`--network-policy-events` and `--network-policy-event-filters` flags appeared
+after the v0.9.0-rc.2 tag. None of the upstream `v*` tags at the time of this
+change contain those flags or capabilities. A launcher requires both
+`network_policy_events` and `label_recording_policy` before sending network
+selectors in the structured `recording` handoff. If an older runtime advertises
+only the previous network capability, the launcher returns an upgrade-required
+error before starting it.
 
-Programmatic filters use the same selector schema in the language SDKs. The Go
-SDK sends the optional `record_event_filters` native JSON field only when
-requested and checks the native library for `msb_supports_event_recording_filters`
-before create or restore dispatch. Existing category-only calls retain the
-original `record_events` field and capability check.
+The active catalog and retained launch configuration include the effective
+managed recording selectors. A restart preserves the saved sandbox configuration.
 
-Network policy records use one dedicated tracing target and versioned JSON
-messages in the existing host runtime log. The generic log line and its
-rotation remain compatible with older readers. New runtimes also write a
-host-private, versioned per-run journal under the local home. A background
-writer appends accepted records before emitting their targeted log copies.
-Successfully journaled copies carry an optional
-`journaled` marker in the runtime log so new readers can suppress duplicates.
-Local reads still accept earlier runtime log records and their cursors. New
-journal cursors have an `event-v1:` prefix and identify a boot, segment, and
-offset. Named streams combining the journal and runtime log can emit
-`event-v2:` cursors with both positions and the original replay cutoff.
-Resuming from a single-source cursor carries its boundary into the other
-source, including events in the same millisecond when no offset is available.
-Followers merge retained entries before switching to live delivery
-with the same readers. The reader still accepts the single-source formats.
-The Rust SDK uses `EventCursor` and `EventStreamStart` for event replay.
-The string encoding of all three event cursor forms is unchanged.
-Previous readers reject the event prefixes. The public event JSON schema stays
-the same.
-Network policy records can include an optional `run_id` assigned by the
-producer. Readers can replay earlier records without a run ID. The CLI omits
-the JSON field for those records rather than inferring a run from the current
-sandbox state.
+Events live under the host home outside the guest export and survive sandbox
+deletion. Event log segments and opt-in ordinary log mirrors share the structured
+JSONL envelope. A label snapshot is either present on the record or refers to
+an earlier record in the same segment. Readers treat missing snapshots as
+unknown. Live edits update the snapshot used for future capture after the
+existing catalog transaction.
 
-Journal metadata captures the launch identity and labels independently of
-the sandbox catalog. The journal stays outside the guest export and survives
-sandbox deletion. The runtime reserves queue space for the first terminating
-violation and waits for its journal write and sync before requesting teardown.
-If a write fails, the runtime reports it and enforcement continues. When the
-queue fills, other events fall back to the runtime log. Once VM exit is
-underway, the exit observer bounds the drain of all queued events, including
-when an independent shutdown races a pending violation.
+Each VM owns its network event publisher. A worker performs event writes and
+retention work off the network loop. It reserves queue space for the first
+terminating violation and syncs that event before requesting teardown, or
+reports a storage error or a timeout after two seconds and proceeds with
+teardown. Queue overflow, write failure, or timeout can lose events.
+A runtime that cannot open the requested event store fails the launch. During
+independent shutdown the drain is bounded.
 
-The host journal applies `events.max_age` and `events.max_bytes` after layering
-local and managed configuration. The launcher passes the resolved values in
-host process environment variables. The next recording launch publishes those
-limits in the private home retention file under the allocation lock. A writer
-lease preserves the open file reservation across changes to the home budget.
-Expiry and quota eviction remove closed segments from the start of each run.
-A saved cursor into an evicted file expires while an existing follower can
-continue at the next retained segment. Sandbox labels are retained as context
-for collectors and do not establish organization ownership.
-Unrecognized run layouts are accounted for by current file sizes and are
-preserved without using their lease or segment formats.
-Older launchers omit the environment values. Current runtimes use the home's
-last applied limits, or the defaults for an unconfigured home. Older SDKs
-ignore the file settings and can drop them when saving user preferences.
-Current SDKs preserve the user's event settings.
+The host applies `events.max_age` and `events.max_bytes` after layering local
+and managed configuration. The next recording launch publishes the limits
+under the event store allocation lock. A writer lease preserves the open file
+reservation across budget changes. Expired and oversized histories are
+trimmed by removing closed segments. A cursor into an evicted segment expires.
+Existing followers can continue through eviction. Unrecognized run layouts
+are accounted for by file size and preserved. Labels are available to
+collectors and do not establish organization ownership.
+
+`logs.structured` enables the independently rotated `exec.v1.jsonl`,
+`runtime.v1.jsonl`, and `kernel.v1.jsonl` mirrors. Runtime and kernel mirrors
+use Unix capture paths. Legacy filenames, ordinary log cursors, and SDK entry
+points remain usable. Unix kernel console output falls back to the legacy
+file when the structured pipe cannot be installed and the file is safe.
+On Windows readers that share delete access can finish a rotated private
+segment after its name is reused. Private segment creation supports Win32
+long paths.
+
+Only managed configuration supplies explicit label selection. For multi-tenant
+runs without a managed exclusion list, structured recording retains only
+explicitly permitted platform keys. Current SDKs preserve settings using
+sparse patches. Rust callers using exhaustive literals for `GlobalConfig`,
+`SandboxDefaults`, or `SandboxSpec` need to include the new fields.
 
 `msb events --json` has its own output version. Its `category` and
 `kind` identify the event, and `details` contains their specific fields. CLI
 output versioning is independent of the runtime's stored record format.
 
-Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
+Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/logging/exec.rs`](crates/runtime/lib/logging/exec.rs).
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.
 

@@ -17,7 +17,6 @@ use smoltcp::wire::{
     Icmpv6Packet, Icmpv6Repr, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr,
 };
 
-use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::{poll::PollLoopConfig, shared::SharedState};
 use crate::policy::{NetworkPolicy, Protocol};
 
@@ -215,7 +214,9 @@ impl IcmpRelay {
                 .is_deny()
                 .then_some("egress_policy")
         };
-        POLICY_EVENTS.connection(SocketAddr::new(dst, 0), protocol, None, reason);
+        self.shared
+            .policy_events()
+            .connection(SocketAddr::new(dst, 0), protocol, None, reason);
         if reason.is_some() {
             tracing::debug!(dst = %dst_ip, "ICMP echo denied by policy");
             return true; // Consumed (silently dropped by policy).
@@ -318,7 +319,9 @@ impl IcmpRelay {
                 .is_deny()
                 .then_some("egress_policy")
         };
-        POLICY_EVENTS.connection(SocketAddr::new(dst, 0), protocol, None, reason);
+        self.shared
+            .policy_events()
+            .connection(SocketAddr::new(dst, 0), protocol, None, reason);
         if reason.is_some() {
             tracing::debug!(dst = %dst_ip, "ICMPv6 echo denied by policy");
             return true;

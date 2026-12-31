@@ -12,6 +12,7 @@ mod exec;
 
 #[doc(hidden)]
 pub mod compat;
+pub mod events;
 mod guest_flush;
 #[doc(hidden)]
 pub mod helpers;

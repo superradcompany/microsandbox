@@ -92,12 +92,23 @@ pub struct JsLogStream {
     rx: Arc<Mutex<tokio::sync::mpsc::Receiver<napi::Result<LogEntry>>>>,
 }
 
+/// Replay and follow controls for recorded events.
+#[napi(object)]
+pub struct JsEventStreamOptions {
+    pub since_ms: Option<f64>,
+    pub until_ms: Option<f64>,
+    pub from_cursor: Option<String>,
+    pub follow: Option<bool>,
+    pub categories: Option<Vec<String>>,
+}
+
 /// Recorded sandbox event with category-specific details.
 #[napi(object, object_from_js = false, js_name = "SandboxEvent")]
 pub struct JsSandboxEvent {
     pub version: u32,
     pub sandbox: String,
     pub run_id: Option<i32>,
+    pub labels: Option<std::collections::HashMap<String, String>>,
     pub category: String,
     pub kind: String,
     #[napi(
@@ -1104,53 +1115,58 @@ impl Sandbox {
 
     /// Stream structured policy events recorded by a local sandbox.
     #[napi]
-    pub async fn event_stream(
-        &self,
-        opts: Option<LogStreamOptions>,
-        categories: Option<Vec<String>>,
-    ) -> Result<JsEventStream> {
+    pub async fn event_stream(&self, opts: Option<JsEventStreamOptions>) -> Result<JsEventStream> {
         let sandbox = self.inner.get().await.ok_or_else(consumed_error)?;
-        let (start, until, follow) = match opts {
-            Some(opts) => {
-                if opts.since_ms.is_some() && opts.from_cursor.is_some() {
-                    return Err(napi::Error::from_reason(
-                        "sinceMs and fromCursor are mutually exclusive",
-                    ));
-                }
-                let start = if let Some(ms) = opts.since_ms {
-                    EventStreamStart::Since(ms_to_datetime(ms).ok_or_else(|| {
-                        napi::Error::from_reason(format!("invalid sinceMs value {ms}"))
-                    })?)
-                } else if let Some(cursor) = opts.from_cursor {
-                    EventStreamStart::From(cursor.parse().map_err(
-                        |error: EventCursorParseError| {
-                            napi::Error::from_reason(format!("invalid fromCursor: {error}"))
-                        },
-                    )?)
-                } else {
-                    EventStreamStart::Beginning
-                };
-                log_stream_sources(opts.sources).map_err(napi::Error::from_reason)?;
-                (
-                    start,
-                    opts.until_ms.and_then(ms_to_datetime),
-                    opts.follow.unwrap_or(false),
-                )
-            }
-            None => (EventStreamStart::Beginning, None, false),
-        };
-        let categories = categories
-            .unwrap_or_default()
-            .iter()
-            .map(|category| category.parse())
-            .collect::<microsandbox::MicrosandboxResult<Vec<_>>>()
-            .map_err(to_napi_error)?;
-        let opts = EventStreamOptions::new(start, until, follow).categories(categories);
+        let opts = event_options_from_js(opts)?;
         let stream = sandbox.event_stream(&opts).await.map_err(to_napi_error)?;
-        Ok(JsEventStream {
+        Ok(JsEventStream::new(stream))
+    }
+}
+
+pub(crate) fn event_options_from_js(
+    options: Option<JsEventStreamOptions>,
+) -> Result<EventStreamOptions> {
+    let Some(options) = options else {
+        return Ok(EventStreamOptions::default());
+    };
+    if options.since_ms.is_some() && options.from_cursor.is_some() {
+        return Err(napi::Error::from_reason(
+            "sinceMs and fromCursor are mutually exclusive",
+        ));
+    }
+    let parse_time = |value| {
+        ms_to_datetime(value).ok_or_else(|| napi::Error::from_reason("invalid event timestamp"))
+    };
+    let start = if let Some(ms) = options.since_ms {
+        EventStreamStart::Since(parse_time(ms)?)
+    } else if let Some(cursor) = options.from_cursor {
+        EventStreamStart::From(cursor.parse().map_err(|error: EventCursorParseError| {
+            napi::Error::from_reason(format!("invalid fromCursor: {error}"))
+        })?)
+    } else {
+        EventStreamStart::Beginning
+    };
+    let until = options.until_ms.map(parse_time).transpose()?;
+    let categories = options
+        .categories
+        .unwrap_or_default()
+        .iter()
+        .map(|category| category.parse())
+        .collect::<std::result::Result<Vec<_>, String>>()
+        .map_err(napi::Error::from_reason)?;
+
+    Ok(
+        EventStreamOptions::new(start, until, options.follow.unwrap_or(false))
+            .categories(categories),
+    )
+}
+
+impl JsEventStream {
+    pub(crate) fn new(stream: EventStream) -> Self {
+        Self {
             stream: Mutex::new(Some(stream)),
             closed: watch::Sender::new(false),
-        })
+        }
     }
 }
 
@@ -1177,6 +1193,10 @@ impl TryFrom<SandboxEvent> for JsSandboxEvent {
             outcome,
             sandbox: event.sandbox,
             run_id: event.run_id,
+            labels: event
+                .labels
+                .as_deref()
+                .map(|labels| labels.clone().into_iter().collect()),
             details: details.try_into()?,
             cursor: event.cursor.to_string(),
             timestamp_ms: event.timestamp_ms as f64,
@@ -1636,6 +1656,7 @@ pub(crate) fn configure_modify(
         secrets_remove: options.secrets_remove.clone().unwrap_or_default(),
         mounts,
         mounts_remove: options.mounts_remove.clone().unwrap_or_default(),
+        events: Default::default(),
         ports: options
             .ports
             .as_deref()

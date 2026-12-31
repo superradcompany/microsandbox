@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::Stream;
 use futures::stream;
-use futures::{Stream, StreamExt};
 use notify::Watcher;
 
 use crate::host_file::HostFilePolicy;
@@ -184,29 +184,6 @@ enum StepResult {
     Continue,
     Idle,
     Error(MicrosandboxError),
-}
-
-/// A source can signal its first EOF without giving up its reader or watcher.
-pub(super) enum SourceItem<T> {
-    Entry(T),
-    CaughtUp,
-}
-
-impl<T> SourceItem<T> {
-    #[cfg(all(unix, feature = "local"))]
-    pub(super) fn entry(&self) -> Option<&T> {
-        match self {
-            Self::Entry(entry) => Some(entry),
-            Self::CaughtUp => None,
-        }
-    }
-
-    pub(super) fn into_entry(self) -> Option<T> {
-        match self {
-            Self::Entry(entry) => Some(entry),
-            Self::CaughtUp => None,
-        }
-    }
 }
 
 /// One reader plus its most-recently-emitted [`FilePosition`]. The
@@ -428,14 +405,7 @@ impl LogEngine {
     pub(crate) fn into_stream(
         self,
     ) -> impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<> {
-        self.into_source()
-            .filter_map(|item| std::future::ready(item.into_entry()))
-    }
-
-    pub(super) fn into_source(
-        self,
-    ) -> impl Stream<Item = SourceItem<MicrosandboxResult<LogEntry>>> + Send + 'static + use<> {
-        stream::unfold((self, false), |(mut state, mut caught_up)| async move {
+        stream::unfold(self, |mut state| async move {
             loop {
                 if let Some(positioned) = state.pending.pop_front() {
                     if let Some(until) = state.until
@@ -443,7 +413,7 @@ impl LogEngine {
                     {
                         return None;
                     }
-                    return Some((SourceItem::Entry(Ok(positioned.entry)), (state, caught_up)));
+                    return Some((Ok(positioned.entry), state));
                 }
                 if state.finished {
                     return None;
@@ -451,10 +421,6 @@ impl LogEngine {
                 match state.step().await {
                     StepResult::Continue => continue,
                     StepResult::Idle if !state.follow.is_following() => return None,
-                    StepResult::Idle if !caught_up => {
-                        caught_up = true;
-                        return Some((SourceItem::CaughtUp, (state, caught_up)));
-                    }
                     StepResult::Idle => {
                         tokio::select! {
                             _ = state.follow.wait() => {}
@@ -463,7 +429,7 @@ impl LogEngine {
                     }
                     StepResult::Error(e) => {
                         state.finished = true;
-                        return Some((SourceItem::Entry(Err(e)), (state, caught_up)));
+                        return Some((Err(e), state));
                     }
                 }
             }

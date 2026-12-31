@@ -3439,6 +3439,8 @@ mod tests {
         truncate_first_manifest: bool,
         /// Status and number of failures to serve before issuing a token.
         token_failures: Option<(&'static str, usize)>,
+        /// Override the bearer token endpoint in the challenge.
+        token_realm: Option<&'static str>,
     }
 
     /// Reply with a throttling error in the OCI distribution error envelope.
@@ -3642,40 +3644,43 @@ mod tests {
                         }
                     }
 
-                    if let Some((failure_status, failures)) = options.token_failures {
-                        if path == "/v2/" {
-                            let challenge = format!(
-                                "HTTP/1.1 401 Unauthorized\r\n\
-                                 WWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"test-registry\"\r\n\
-                                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-                            );
-                            let _ = stream.write_all(challenge.as_bytes());
-                            continue;
-                        }
-                        if path.starts_with("/token?") {
-                            let attempt = thread_token_requests.fetch_add(1, Ordering::SeqCst);
-                            let (status, body) = if attempt < failures {
-                                (failure_status, "")
-                            } else {
-                                ("200 OK", r#"{"token":"test-token"}"#)
-                            };
-                            let response = format!(
-                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
-                                 Connection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                            continue;
-                        }
+                    if let Some((failure_status, failures)) = options.token_failures
+                        && path.starts_with("/token?")
+                    {
+                        let attempt = thread_token_requests.fetch_add(1, Ordering::SeqCst);
+                        let (status, body) = if attempt < failures {
+                            (failure_status, "")
+                        } else {
+                            ("200 OK", r#"{"token":"test-token"}"#)
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        continue;
                     }
 
-                    if let Some(expected_auth) = &required_auth
-                        && auth_header.as_deref() != Some(expected_auth.as_str())
-                    {
+                    let needs_auth = required_auth
+                        .as_deref()
+                        .is_some_and(|expected| auth_header.as_deref() != Some(expected));
+                    // The registry may advertise auth at /v2/ even when an image is public.
+                    let advertises_bearer = path == "/v2/" && options.token_failures.is_some();
+                    if needs_auth || advertises_bearer {
+                        let challenge = if let Some(realm) = options.token_realm {
+                            format!("Bearer realm=\"{realm}\",service=\"test-registry\"")
+                        } else if options.token_failures.is_some() {
+                            format!(
+                                "Bearer realm=\"http://{addr}/token\",service=\"test-registry\""
+                            )
+                        } else {
+                            "Basic realm=\"test-registry\"".to_string()
+                        };
                         let body = br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#;
                         let header = format!(
                             "HTTP/1.1 401 Unauthorized\r\n\
-                             WWW-Authenticate: Basic realm=\"test-registry\"\r\n\
+                             WWW-Authenticate: {challenge}\r\n\
                              Content-Type: application/json\r\n\
                              Content-Length: {}\r\n\
                              Connection: close\r\n\r\n",
@@ -3961,14 +3966,9 @@ mod tests {
     #[tokio::test]
     async fn test_pull_retries_transient_token_failures_and_preserves_anonymous_access() {
         for (status, failures, required_auth, expected_requests) in [
-            (
-                "503 Service Unavailable",
-                1,
-                Some("Bearer test-token"),
-                Some(2),
-            ),
-            ("401 Unauthorized", 1, Some("Bearer test-token"), Some(1)),
-            ("503 Service Unavailable", usize::MAX, None, None),
+            ("503 Service Unavailable", 1, Some("Bearer test-token"), 2),
+            ("401 Unauthorized", 1, Some("Bearer test-token"), 1),
+            ("503 Service Unavailable", usize::MAX, None, 0),
         ] {
             let server = MockOciRegistry::start_with_manifests(
                 required_auth,
@@ -3991,7 +3991,10 @@ mod tests {
                 assert!(matches!(
                     result,
                     Err(ImageError::Registry(
-                        oci_client::errors::OciDistributionError::UnauthorizedError { .. }
+                        oci_client::errors::OciDistributionError::AuthenticationFailure {
+                            status: 401,
+                            ..
+                        }
                     ))
                 ));
             } else {
@@ -4003,15 +4006,46 @@ mod tests {
             let token_requests = server
                 .token_requests
                 .load(std::sync::atomic::Ordering::SeqCst);
-            if let Some(expected_requests) = expected_requests {
-                assert_eq!(
-                    token_requests, expected_requests,
-                    "{status}, {required_auth:?}"
-                );
-            } else {
-                assert!(token_requests > 0, "token service must be contacted");
-            }
+            assert_eq!(
+                token_requests, expected_requests,
+                "{status}, {required_auth:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn token_origin_approval_is_replaced_and_scoped_to_one_registry() {
+        let server = MockOciRegistry::start_with_manifests(
+            Some("Bearer test-token"),
+            MockManifestOptions {
+                token_realm: Some("https://auth.example.test/token"),
+                ..Default::default()
+            },
+        );
+        let reference = server.reference("library/image:latest");
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .trusted_token_origins(
+                &server.host(),
+                Some(vec!["https://auth.example.test".into()]),
+            )
+            .trusted_token_origins(
+                "other.example.test",
+                Some(vec!["https://auth.example.test".into()]),
+            )
+            .build()
+            .unwrap();
+
+        let result = registry.pull(&reference, &PullOptions::default()).await;
+
+        assert!(matches!(
+            result,
+            Err(ImageError::Registry(oci_client::errors::OciDistributionError::UntrustedTokenRealm {
+                registry,
+            })) if registry == server.host()
+        ));
     }
 
     #[tokio::test]
