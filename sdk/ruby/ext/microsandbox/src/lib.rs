@@ -607,19 +607,15 @@ fn required_keyword<T: TryConvert>(hash: RHash, name: &str, ruby: &Ruby) -> Resu
 // Network / secrets
 // -------------------------------------------------------------------------------------------------
 
-fn restricted_network_policy(ruby: &Ruby, value: Value) -> Result<NetworkPolicy, Error> {
+/// `keywords` are the keys the caller's path applies; any other key is refused.
+fn restricted_network_policy(
+    ruby: &Ruby,
+    value: Value,
+    keywords: &[&str],
+) -> Result<NetworkPolicy, Error> {
     let hash = RHash::try_convert(value)
         .map_err(|_| argument_error(ruby, "network must be :none or a Hash"))?;
-    reject_unknown_keywords(
-        ruby,
-        hash,
-        &[
-            "allowed_hosts",
-            "allowed_ports",
-            "strict",
-            "dns_expiry_grace_secs",
-        ],
-    )?;
+    reject_unknown_keywords(ruby, hash, keywords)?;
     let hosts: Vec<String> = required_keyword::<RArray>(hash, "allowed_hosts", ruby)?
         .to_vec::<String>()
         .map_err(|_| argument_error(ruby, "allowed_hosts must contain only Strings"))?;
@@ -986,7 +982,16 @@ fn apply_builder_options(
             }
             builder = builder.disable_network();
         } else {
-            let policy = restricted_network_policy(ruby, net)?;
+            let policy = restricted_network_policy(
+                ruby,
+                net,
+                &[
+                    "allowed_hosts",
+                    "allowed_ports",
+                    "strict",
+                    "dns_expiry_grace_secs",
+                ],
+            )?;
             let settings = RHash::try_convert(net)?;
             let strict = keyword::<bool>(settings, "strict")?;
             let grace = keyword::<u64>(settings, "dns_expiry_grace_secs")?;
