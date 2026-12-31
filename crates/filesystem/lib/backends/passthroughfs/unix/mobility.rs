@@ -572,10 +572,11 @@ fn capture_inodes(
     excluded: &BTreeSet<u64>,
     mut invalid_inodes: Option<&mut BTreeSet<u64>>,
 ) -> io::Result<Vec<InodeState>> {
-    if fs.anchor_mode() {
-        return capture_anchored_inodes(fs, excluded);
-    }
-    let root_path = fd_path(fs.root_fd.as_raw_fd())?;
+    let root_path = if fs.anchor_mode() {
+        None
+    } else {
+        Some(fd_path(fs.root_fd.as_raw_fd())?)
+    };
     let tracked = fs
         .inodes
         .read()
@@ -595,7 +596,7 @@ fn capture_inodes(
         }
         let components = if inode_id == 1 {
             Vec::new()
-        } else {
+        } else if let Some(root_path) = &root_path {
             let fd = match open_macos_inode_for_path(fs, inode_id) {
                 Ok(fd) => fd,
                 Err(err) => {
@@ -611,46 +612,25 @@ fn capture_inodes(
                 }
             };
             let path = fd_path(fd.as_raw_fd())?;
-            relative_components(&root_path, &path)?
+            relative_components(root_path, &path)?
+        } else {
+            if let Some(invalid) = invalid_inodes.as_deref_mut()
+                && let Err(err) = inode::anchor_parent_name_stat_macos(fs, inode_id)
+            {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+                invalid.insert(inode_id);
+                continue;
+            }
+            inode::build_anchor_components_locked(
+                &fs.inodes.read().unwrap(),
+                inode_id,
+                &mut HashSet::new(),
+            )?
         };
         states.push(InodeState {
             inode: inode_id,
-            components,
-            refcount: data.refcount.load(Ordering::Acquire),
-        });
-    }
-    Ok(states)
-}
-
-/// Capture a share without volfs from the anchors it already tracks.
-///
-/// The volfs capture asks the host for the current path of each inode through
-/// its `/.vol/` identity, which such a share cannot answer. Its anchors are
-/// the paths the backend itself reopens inodes by, so they are recorded as
-/// they are, the way the Linux capture does.
-#[cfg(target_os = "macos")]
-fn capture_anchored_inodes(
-    fs: &PassthroughFs,
-    excluded: &BTreeSet<u64>,
-) -> io::Result<Vec<InodeState>> {
-    let inodes = fs.inodes.read().unwrap();
-    let mut states = Vec::new();
-    for (inode_id, data) in inodes.iter() {
-        if excluded.contains(inode_id) {
-            continue;
-        }
-        if data.unlinked_fd.load(Ordering::Acquire) >= 0 {
-            return Err(invalid_state(
-                "open-unlinked passthrough objects are not checkpointable",
-            ));
-        }
-        let components = if *inode_id == 1 {
-            Vec::new()
-        } else {
-            inode::build_anchor_components_locked(&inodes, *inode_id, &mut HashSet::new())?
-        };
-        states.push(InodeState {
-            inode: *inode_id,
             components,
             refcount: data.refcount.load(Ordering::Acquire),
         });
@@ -1454,37 +1434,70 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn external_macos_backend(root: &std::path::Path, volfs: bool) -> PassthroughFs {
+        let fs = external_backend(root, false, false);
+        fs.volfs_supported.store(volfs, Ordering::Release);
+        fs
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
-    fn external_restore_marks_host_deleted_inode_stale() {
+    fn external_capture_repairs_missing_anchor_from_surviving_link() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = external_backend(root.path(), false, false);
+        let first = root.path().join("data");
+        std::fs::write(&first, b"content").unwrap();
+        std::fs::hard_link(&first, root.path().join("alias")).unwrap();
+        let source = external_macos_backend(root.path(), false);
         source.init(FsOptions::empty()).unwrap();
         let entry = source.lookup(context(), 1, c"data").unwrap();
-        std::fs::remove_file(root.path().join("data")).unwrap();
+        let alias = source.lookup(context(), 1, c"alias").unwrap();
+        assert_eq!(entry.inode, alias.inode);
+        std::fs::remove_file(first).unwrap();
 
         let encoded = capture(&source).unwrap();
-        let destination = external_backend(root.path(), false, false);
+        let destination = external_macos_backend(root.path(), false);
         restore(&destination, &encoded).unwrap();
-        assert_eq!(destination.request_error(entry.inode), Some(116));
+        assert_eq!(destination.request_error(entry.inode), None);
+        let restored = destination.lookup(context(), 1, c"alias").unwrap();
+        assert_eq!(restored.inode, entry.inode);
+    }
 
-        std::fs::write(root.path().join("data"), b"new").unwrap();
-        let fresh = destination.lookup(context(), 1, c"data").unwrap();
-        assert_ne!(fresh.inode, entry.inode);
-        assert_eq!(destination.request_error(fresh.inode), None);
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn external_restore_marks_host_deleted_inode_stale() {
+        for volfs in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("data"), b"old").unwrap();
+            let source = external_macos_backend(root.path(), volfs);
+            source.init(FsOptions::empty()).unwrap();
+            let entry = source.lookup(context(), 1, c"data").unwrap();
+            std::fs::remove_file(root.path().join("data")).unwrap();
+
+            let encoded = capture(&source).unwrap();
+            let destination = external_macos_backend(root.path(), volfs);
+            restore(&destination, &encoded).unwrap();
+            assert_eq!(destination.request_error(entry.inode), Some(116));
+
+            std::fs::write(root.path().join("data"), b"new").unwrap();
+            let fresh = destination.lookup(context(), 1, c"data").unwrap();
+            assert_ne!(fresh.inode, entry.inode);
+            assert_eq!(destination.request_error(fresh.inode), None);
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn external_capture_refuses_host_deleted_inode_with_open_handle() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = external_backend(root.path(), false, false);
-        source.init(FsOptions::empty()).unwrap();
-        let entry = source.lookup(context(), 1, c"data").unwrap();
-        source.open(context(), entry.inode, false, 0).unwrap();
-        std::fs::remove_file(root.path().join("data")).unwrap();
-        assert!(capture(&source).is_err());
+        for volfs in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("data"), b"old").unwrap();
+            let source = external_macos_backend(root.path(), volfs);
+            source.init(FsOptions::empty()).unwrap();
+            let entry = source.lookup(context(), 1, c"data").unwrap();
+            source.open(context(), entry.inode, false, 0).unwrap();
+            std::fs::remove_file(root.path().join("data")).unwrap();
+            assert!(capture(&source).is_err());
+        }
     }
 
     #[test]
