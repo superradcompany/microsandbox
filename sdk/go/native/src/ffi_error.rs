@@ -22,9 +22,29 @@ impl FfiError {
             verification: None,
             resize_status: None,
             resize_wait: None,
-            os_error: None,
-            volume_path: None,
+            volume_error: None,
         }
+    }
+
+    pub(super) fn set_os_error(&mut self, os_error: Option<i32>) {
+        if let Some(os_error) = os_error {
+            self.volume_details_mut().os_error = Some(os_error);
+        }
+    }
+
+    pub(super) fn set_volume_path(&mut self, volume_path: Option<String>) {
+        if let Some(volume_path) = volume_path {
+            self.volume_details_mut().volume_path = Some(volume_path);
+        }
+    }
+
+    fn volume_details_mut(&mut self) -> &mut crate::VolumeError {
+        self.volume_error.get_or_insert_with(|| {
+            Box::new(crate::VolumeError {
+                os_error: None,
+                volume_path: None,
+            })
+        })
     }
 
     pub(super) fn invalid_argument(message: impl Into<String>) -> Self {
@@ -69,11 +89,13 @@ impl FfiError {
         if let Some(service) = &self.service {
             payload["service"] = serde_json::json!(service);
         }
-        if let Some(os_error) = self.os_error {
-            payload["os_error"] = os_error.into();
-        }
-        if let Some(volume_path) = &self.volume_path {
-            payload["volume_path"] = volume_path.as_str().into();
+        if let Some(details) = &self.volume_error {
+            if let Some(os_error) = details.os_error {
+                payload["os_error"] = os_error.into();
+            }
+            if let Some(volume_path) = &details.volume_path {
+                payload["volume_path"] = volume_path.as_str().into();
+            }
         }
         if let Some(recovery) = &self.recovery
             && let Ok(recovery) = serde_json::to_value(recovery)

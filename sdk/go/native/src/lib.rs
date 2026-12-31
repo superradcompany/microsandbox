@@ -557,6 +557,11 @@ struct FfiError {
     resize_status: Option<Box<Vec<microsandbox::sandbox::ResourceResizeStatus>>>,
     resize_wait: Option<Box<microsandbox::ResizeWaitError>>,
     service: Option<Box<service::ServiceErrorDetails>>,
+    volume_error: Option<Box<VolumeError>>,
+}
+
+/// Optional host-OS details for confined local volume failures.
+struct VolumeError {
     os_error: Option<i32>,
     volume_path: Option<String>,
 }

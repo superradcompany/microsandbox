@@ -144,9 +144,7 @@ impl LocalOperationError {
 
     fn into_ffi(self) -> FfiError {
         let mut native = local_error(self.error);
-        if let Some(path) = self.volume_path {
-            native.volume_path = Some(path);
-        }
+        native.set_volume_path(self.volume_path);
         native
     }
 }
@@ -1186,7 +1184,7 @@ fn local_error(error: MicrosandboxError) -> FfiError {
             let mut native = FfiError::new(kind.unwrap_or("io"), error.to_string());
             // This library runs in the Go process on the same OS. Preserve the
             // numeric error so syscall.Errno and errors.Is retain their identity.
-            native.os_error = io.raw_os_error();
+            native.set_os_error(io.raw_os_error());
             return native;
         }
     }
