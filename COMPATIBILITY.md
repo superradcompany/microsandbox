@@ -566,6 +566,8 @@ Use standards-compliant clients in tests and exercise connections against older 
 
 The SDK-hosted SSH adapter maps negative agent exec codes, including `-1` for signal termination or a lost exit notification, to SSH exit status `1`. Nonnegative codes are preserved. SDK SSH clients map standard exit signals to `128 +` the Linux signal number and reject exec channels closed without a termination outcome. These corrections require no agent payload, version, or runtime capability change and apply to existing running guests. They do not identify an unknown signal or prove OOM, and the separately deployed cloud SSH gateway requires its own fix.
 
+The SDK-hosted SSH adapter reports a `direct-tcpip` open that the agent could not connect as `SSH_OPEN_CONNECT_FAILED`. This covers a `TcpFailed` reply, a stream that closes before the reply, and an unexpected reply. It previously reported `SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`, which now remains only for invalid destinations and for agents without `TcpConnect` support (before generation 4). The change is host-side: it requires no agent payload, version, or runtime capability change and applies to existing running guests.
+
 ## 15. Metrics Shared-Memory ABI
 
 Metrics use a binary shared-memory structure across independently executing processes. The header and slots have fixed sizes, magic, registry version, ABI, atomics, seqlock ordering, generation counters, lifecycle states, and reserved bytes.
