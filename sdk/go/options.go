@@ -1370,7 +1370,7 @@ type InterfaceOverrides struct {
 	// example "02:4d:53:42:00:01".
 	MAC *string
 
-	// MTU is 1 to 65535. Nil uses 1500.
+	// MTU is 68 to 65535. Nil uses 1500.
 	MTU *uint16
 
 	// IPv4Address pins the guest IPv4 address.

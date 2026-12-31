@@ -549,8 +549,8 @@ func validateNetworkInterface(network *NetworkConfig) error {
 			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
 		}
 	}
-	if iface.MTU != nil && *iface.MTU == 0 {
-		return &Error{Kind: ErrInvalidConfig, Message: "network.interface.mtu must be between 1 and 65535"}
+	if iface.MTU != nil && *iface.MTU < 68 {
+		return &Error{Kind: ErrInvalidConfig, Message: "network.interface.mtu must be between 68 and 65535"}
 	}
 	if iface.IPv4Address != nil {
 		value := *iface.IPv4Address

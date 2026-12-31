@@ -1075,7 +1075,7 @@ func TestValidateNetworkInterface(t *testing.T) {
 		{},
 		{Interface: &InterfaceOverrides{}},
 		{Interface: &InterfaceOverrides{
-			MAC: str("02:4d:53:42:00:01"), MTU: mtu(1),
+			MAC: str("02:4d:53:42:00:01"), MTU: mtu(68),
 			IPv4Address: str("10.88.0.2"), IPv6Address: str("fd42:6d73:62::2"),
 			IPv4Pool: str("10.88.0.0/16"), IPv6Pool: str("fd42:6d73:62::/48"),
 		}},
@@ -1103,6 +1103,8 @@ func TestValidateNetworkInterface(t *testing.T) {
 		{"nonhex mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:zz")}}, "network.interface.mac"},
 		{"short mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00")}}, "network.interface.mac"},
 		{"zero mtu", &NetworkConfig{Interface: &InterfaceOverrides{MTU: mtu(0)}}, "network.interface.mtu"},
+		{"one mtu", &NetworkConfig{Interface: &InterfaceOverrides{MTU: mtu(1)}}, "network.interface.mtu"},
+		{"below minimum mtu", &NetworkConfig{Interface: &InterfaceOverrides{MTU: mtu(67)}}, "network.interface.mtu"},
 		{"v4 wrong family", &NetworkConfig{Interface: &InterfaceOverrides{IPv4Address: str("fd42::1")}}, "network.interface.ipv4_address"},
 		{"v4 mapped", &NetworkConfig{Interface: &InterfaceOverrides{IPv4Address: str("::ffff:172.16.0.1")}}, "network.interface.ipv4_address"},
 		{"v6 plain v4", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Address: str("172.16.0.5")}}, "network.interface.ipv6_address"},

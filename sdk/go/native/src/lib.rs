@@ -1604,9 +1604,9 @@ fn interface_identity_overrides(
         .map(parse_interface_mac)
         .transpose()?;
 
-    if interface.mtu == Some(0) {
+    if interface.mtu.is_some_and(|mtu| mtu < 68) {
         return Err(FfiError::invalid_argument(
-            "network.interface.mtu must be between 1 and 65535",
+            "network.interface.mtu must be between 68 and 65535",
         ));
     }
     let mtu = interface.mtu;
@@ -8653,6 +8653,17 @@ mod tests {
     }
 
     #[test]
+    fn interface_identity_overrides_accepts_ethernet_mtu_bounds() {
+        for mtu in [68, 65535] {
+            let overrides = super::interface_identity_overrides(&interface_opts(
+                serde_json::json!({"mtu": mtu}),
+            ))
+            .expect("valid MTU");
+            assert_eq!(overrides.mtu, Some(mtu));
+        }
+    }
+
+    #[test]
     fn interface_identity_overrides_reject_invalid_fields() {
         for (field, value, needle) in [
             (
@@ -8686,6 +8697,8 @@ mod tests {
                 "network.interface.mac",
             ),
             ("mtu", serde_json::json!(0), "network.interface.mtu"),
+            ("mtu", serde_json::json!(1), "network.interface.mtu"),
+            ("mtu", serde_json::json!(67), "network.interface.mtu"),
             (
                 "ipv4_address",
                 serde_json::json!("fd42::1"),
