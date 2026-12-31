@@ -426,6 +426,15 @@ func TestVolumeFsListStatCopyRenameNative(t *testing.T) {
 	if err := fs.Copy(ctx, "dir", "copied-dir"); err == nil {
 		t.Fatal("Copy of a directory succeeded")
 	}
+	if exists, err := fs.Exists(ctx, "copied-dir"); err != nil || exists {
+		t.Fatalf("failed directory copy created destination: %v, %v", exists, err)
+	}
+	if stat, err := fs.Stat(ctx, "dir"); err != nil || !stat.IsDir {
+		t.Fatalf("failed directory copy changed source dir: %+v, %v", stat, err)
+	}
+	if got, err := fs.ReadString(ctx, "dir/file.txt"); err != nil || got != "hello" {
+		t.Fatalf("failed directory copy changed source content: %q, %v", got, err)
+	}
 	if err := fs.Copy(ctx, "missing.txt", "dest-missing.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Copy(missing) = %v, want not exist", err)
 	} else {
@@ -678,6 +687,57 @@ func TestVolumeFsRetainedCopyRenamePathError(t *testing.T) {
 				t.Fatalf("Path = %q, want %q (err: %v)", pathErr.Path, tc.wantPath, err)
 			}
 		})
+	}
+}
+
+func TestVolumeFsRetainedListStat(t *testing.T) {
+	setupNative(t)
+	selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewLocalContext: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := selected.Volumes().Create(ctx, "retained-metadata")
+	if err != nil {
+		t.Fatalf("Create volume: %v", err)
+	}
+	fs := volume.FS()
+	if err := fs.Mkdir(ctx, "dir/sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteString(ctx, "dir/file.txt", "hello"); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := fs.List(ctx, "dir")
+	if err != nil {
+		t.Fatalf("List(dir): %v", err)
+	}
+	byPath := make(map[string]FsEntry, len(entries))
+	for _, entry := range entries {
+		byPath[entry.Path] = entry
+	}
+	sub, ok := byPath["/dir/sub"]
+	if !ok {
+		t.Fatalf("List(dir) missing /dir/sub: %+v", entries)
+	}
+	if sub.Kind != FsEntryKindDirectory || sub.Mode == 0 || sub.ModTime.IsZero() {
+		t.Fatalf("subdirectory entry metadata = %+v", sub)
+	}
+	file, ok := byPath["/dir/file.txt"]
+	if !ok {
+		t.Fatalf("List(dir) missing /dir/file.txt: %+v", entries)
+	}
+	if file.Kind != FsEntryKindFile || file.Size != 5 || file.Mode == 0 || file.ModTime.IsZero() {
+		t.Fatalf("file entry metadata = %+v", file)
+	}
+
+	stat, err := fs.Stat(ctx, "dir/sub")
+	if err != nil {
+		t.Fatalf("Stat(dir/sub): %v", err)
+	}
+	if stat.Path != "dir/sub" || stat.Kind != FsEntryKindDirectory || !stat.IsDir {
+		t.Fatalf("subdirectory stat = %+v", stat)
 	}
 }
 

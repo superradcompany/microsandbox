@@ -677,6 +677,25 @@ An open streaming read from a volume file obtained from `VolumeFs.ReadStream`. M
 func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error)
 ```
 
+<Accordion title="Example">
+
+```go
+for {
+    chunk, err := stream.Recv(ctx)
+    if err != nil {
+        return err
+    }
+    if chunk == nil {
+        break // EOF
+    }
+    if _, err := os.Stdout.Write(chunk); err != nil {
+        return err
+    }
+}
+```
+
+</Accordion>
+
 Receive the next chunk of data. `ctx` cancels the receive.
 
 <p className="msb-label">Returns</p>
@@ -693,6 +712,18 @@ Receive the next chunk of data. `ctx` cancels the receive.
 ```go
 func (s *VolumeFsReadStream) WriteTo(w io.Writer) (int64, error)
 ```
+
+<Accordion title="Example">
+
+```go
+n, err := stream.WriteTo(os.Stdout)
+if err != nil {
+    return err
+}
+fmt.Printf("copied %d bytes\n", n)
+```
+
+</Accordion>
 
 Implement `io.WriterTo`: drain the stream into `w` using `context.Background()` and return the total bytes written. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open so you can recover or release it explicitly.
 
@@ -711,6 +742,18 @@ Implement `io.WriterTo`: drain the stream into `w` using `context.Background()` 
 func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, error)
 ```
 
+<Accordion title="Example">
+
+```go
+n, err := stream.CopyTo(ctx, os.Stdout)
+if err != nil {
+    return err
+}
+fmt.Printf("copied %d bytes\n", n)
+```
+
+</Accordion>
+
 Drain the stream into `w`, honoring `ctx` for per-chunk cancellation. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open.
 
 <p className="msb-label">Returns</p>
@@ -728,6 +771,16 @@ Drain the stream into `w`, honoring `ctx` for per-chunk cancellation. The caller
 func (s *VolumeFsReadStream) Close() error
 ```
 
+<Accordion title="Example">
+
+```go
+if err := stream.Close(); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
 Release the read stream handle. A second call is a no-op. Closing before EOF releases the handle without reading the rest of the file.
 
 ## VolumeFsWriteSink
@@ -739,6 +792,18 @@ An open streaming write to a volume file obtained from `VolumeFs.WriteStream`. M
 ```go
 func (s *VolumeFsWriteSink) Write(p []byte) (int, error)
 ```
+
+<Accordion title="Example">
+
+```go
+n, err := sink.Write([]byte("chunk"))
+if err != nil {
+    return err
+}
+fmt.Printf("wrote %d bytes\n", n)
+```
+
+</Accordion>
 
 Send a chunk of data, implementing `io.Writer` with `context.Background()`.
 
@@ -757,6 +822,16 @@ Send a chunk of data, implementing `io.Writer` with `context.Background()`.
 func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error
 ```
 
+<Accordion title="Example">
+
+```go
+if err := sink.WriteCtx(ctx, []byte("chunk")); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
 Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHandle` after a successful close, or the first close error if closing failed.
 
 #### <span className="msb-recv">sink.</span><span className="msb-hn">Close()</span>
@@ -764,6 +839,16 @@ Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHand
 ```go
 func (s *VolumeFsWriteSink) Close(ctx context.Context) error
 ```
+
+<Accordion title="Example">
+
+```go
+if err := sink.Close(ctx); err != nil {
+    return err
+}
+```
+
+</Accordion>
 
 Finalize the write and wait for confirmation. On local volumes this flushes and closes the file; on cloud volumes it waits for the upload to complete. A second call returns the first call's result without dispatching again.
 

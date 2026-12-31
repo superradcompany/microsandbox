@@ -5952,7 +5952,7 @@ func VolumeFsOp(ctx context.Context, name, op string, args any, result any) erro
 
 // VolumeFsOpOwned dispatches a volume filesystem operation that returns an
 // exact-size response. A retained resource targets its captured volume; a nil
-// resource uses the default library with a bare target handle.
+// resource uses the default library with handle 0 (bare target).
 func VolumeFsOpOwned(ctx context.Context, resource *PersistentResource, name, op string, args any, result any) error {
 	if resource == nil {
 		return defaultLibrary().volumeFsOpOwned(ctx, 0, name, op, args, result)
@@ -6045,7 +6045,7 @@ func (h *VolumeFsWriteStreamHandle) Close(ctx context.Context) error {
 
 // OpenVolumeFsReadStream opens a streaming read from a volume file. A retained
 // resource targets its captured volume; a nil resource uses the default
-// library with a bare target handle.
+// library with handle 0 (bare target).
 func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, name, path string) (*VolumeFsReadStreamHandle, error) {
 	if resource == nil {
 		return defaultLibrary().volumeFsReadStream(ctx, 0, name, path)
@@ -6057,7 +6057,7 @@ func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, n
 
 // OpenVolumeFsWriteStream opens a streaming write to a volume file. A retained
 // resource targets its captured volume; a nil resource uses the default
-// library with a bare target handle.
+// library with handle 0 (bare target).
 func OpenVolumeFsWriteStream(ctx context.Context, resource *PersistentResource, name, path string) (*VolumeFsWriteStreamHandle, error) {
 	if resource == nil {
 		return defaultLibrary().volumeFsWriteStream(ctx, 0, name, path)
