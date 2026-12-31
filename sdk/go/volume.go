@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
@@ -317,6 +319,9 @@ func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsRe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := validateVolumeUTF8Path(relPath); err != nil {
+		return nil, err
+	}
 	target := fs.target
 	cleanPath := ""
 	if fs.root != "" {
@@ -342,6 +347,9 @@ func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsW
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := validateVolumeUTF8Path(relPath); err != nil {
+		return nil, err
+	}
 	target := fs.target
 	cleanPath := ""
 	if fs.root != "" {
@@ -364,16 +372,40 @@ func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsW
 // VolumeFsReadStream is an open streaming read from a volume file. Obtain via
 // VolumeFs.ReadStream. Must be closed with Close when done.
 type VolumeFsReadStream struct {
-	inner *ffi.VolumeFsReadStreamHandle
-	local bool
-	path  string
+	inner     *ffi.VolumeFsReadStreamHandle
+	local     bool
+	path      string
+	mu        sync.Mutex
+	uncertain bool
 }
 
 // Recv returns the next chunk of data. Returns nil, nil at EOF.
+//
+// If ctx cancels while a native read is in flight, the stream offset may have
+// already advanced; Recv marks the stream uncertain so subsequent calls refuse
+// rather than silently skipping bytes. Close and reopen the stream to retry.
 func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error) {
+	s.mu.Lock()
+	uncertain := s.uncertain
+	s.mu.Unlock()
+	if uncertain {
+		return nil, &Error{
+			Kind:    ErrFilesystem,
+			Message: "volume read stream state is uncertain after cancellation; close and reopen the stream",
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrapVolumeStreamError(err, s.local, "read", s.path)
+	}
 	chunk, err := s.inner.Recv(ctx)
 	if err != nil {
-		return nil, wrapVolumeStreamError(err, s.local, "read", s.path)
+		wrapped := wrapVolumeStreamError(err, s.local, "read", s.path)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsKind(wrapped, ErrCancelled) {
+			s.mu.Lock()
+			s.uncertain = true
+			s.mu.Unlock()
+		}
+		return nil, wrapped
 	}
 	return chunk, nil
 }
@@ -407,6 +439,9 @@ func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, er
 		if err != nil {
 			return total, err
 		}
+		if n != len(chunk) {
+			return total, io.ErrShortWrite
+		}
 	}
 }
 
@@ -416,42 +451,117 @@ func (s *VolumeFsReadStream) Close() error {
 }
 
 // VolumeFsWriteSink is an open streaming write to a volume file. Obtain via
-// VolumeFs.WriteStream. Must be closed with Close to finalize the write.
+// VolumeFs.WriteStream. Must be closed with Close to finalize the write, or
+// released with Abort to discard an unfinalized write without committing a
+// partial cloud upload.
 type VolumeFsWriteSink struct {
-	inner    *ffi.VolumeFsWriteStreamHandle
-	local    bool
-	path     string
-	closed   bool
-	closeErr error
+	inner          *ffi.VolumeFsWriteStreamHandle
+	local          bool
+	path           string
+	mu             sync.Mutex
+	closed         bool
+	aborted        bool
+	writeUncertain bool
+	closeDone      chan struct{}
+	closeErr       error
 }
 
 // Write sends a chunk of data to the volume file. Implements io.Writer.
+// On local write errors after a partial write, returns the exact number of
+// bytes written before the error.
 func (s *VolumeFsWriteSink) Write(p []byte) (int, error) {
-	if err := s.WriteCtx(context.Background(), p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return s.writeChunk(context.Background(), p)
 }
 
 // WriteCtx sends a chunk of data with explicit context control.
 func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error {
-	if err := s.closedError(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return wrapVolumeStreamError(err, s.local, "write", s.path)
-	}
-	if err := s.inner.Write(ctx, data); err != nil {
-		return wrapVolumeStreamError(err, s.local, "write", s.path)
-	}
-	return nil
+	_, err := s.writeChunk(ctx, data)
+	return err
 }
 
-// closedError reports a failed close or ErrInvalidHandle after a successful
-// close, matching the sandbox stream idempotence contract.
-func (s *VolumeFsWriteSink) closedError() error {
+func (s *VolumeFsWriteSink) writeChunk(ctx context.Context, data []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed {
+		err := s.closedErrorLocked()
+		s.mu.Unlock()
+		return 0, err
+	}
+	if s.closeDone != nil {
+		done := s.closeDone
+		s.mu.Unlock()
+		select {
+		case <-done:
+			s.mu.Lock()
+			err := s.closedErrorLocked()
+			s.mu.Unlock()
+			return 0, err
+		case <-ctx.Done():
+			return 0, wrapVolumeStreamError(ctx.Err(), s.local, "write", s.path)
+		}
+	}
+	if s.writeUncertain {
+		s.mu.Unlock()
+		return 0, &Error{
+			Kind:    ErrFilesystem,
+			Message: "volume write stream state is uncertain after cancellation; close or abort the stream",
+		}
+	}
+	s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, wrapVolumeStreamError(err, s.local, "write", s.path)
+	}
+	if err := s.inner.Write(ctx, data); err != nil {
+		written := 0
+		var native *ffi.Error
+		if errors.As(err, &native) && native.BytesWritten != nil {
+			written = int(*native.BytesWritten)
+		}
+		wrapped := wrapVolumeStreamError(err, s.local, "write", s.path)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsKind(wrapped, ErrCancelled) {
+			s.mu.Lock()
+			s.writeUncertain = true
+			s.mu.Unlock()
+		}
+		if IsKind(wrapped, ErrInvalidHandle) {
+			// A concurrent Close may have removed the native handle between
+			// releasing s.mu above and dispatching Write. Wait for any in-flight
+			// Close so a failing upload surfaces its close error rather than
+			// ErrInvalidHandle.
+			s.mu.Lock()
+			if s.closed {
+				closedErr := s.closedErrorLocked()
+				s.mu.Unlock()
+				return written, closedErr
+			}
+			if s.closeDone != nil {
+				done := s.closeDone
+				s.mu.Unlock()
+				select {
+				case <-done:
+					s.mu.Lock()
+					closedErr := s.closedErrorLocked()
+					s.mu.Unlock()
+					return written, closedErr
+				case <-ctx.Done():
+					return written, wrapVolumeStreamError(ctx.Err(), s.local, "write", s.path)
+				}
+			}
+			s.mu.Unlock()
+		}
+		return written, wrapped
+	}
+	return len(data), nil
+}
+
+// closedErrorLocked reports a failed close or ErrInvalidHandle after a
+// successful close or abort. Caller must hold s.mu.
+func (s *VolumeFsWriteSink) closedErrorLocked() error {
 	if s.closeErr != nil {
 		return s.closeErr
+	}
+	if s.aborted {
+		return &Error{Kind: ErrInvalidHandle, Message: "volume write stream aborted"}
 	}
 	if s.closed {
 		return &Error{Kind: ErrInvalidHandle, Message: "volume write stream already closed"}
@@ -459,20 +569,67 @@ func (s *VolumeFsWriteSink) closedError() error {
 	return nil
 }
 
-// Close finalises the write and waits for confirmation. A second call returns
-// the first close's result without dispatching again.
+// Close finalises the write and waits for confirmation. Concurrent or repeated
+// calls wait for the first close to finish and return its result without
+// dispatching again.
 func (s *VolumeFsWriteSink) Close(ctx context.Context) error {
+	s.mu.Lock()
 	if s.closed {
-		return s.closeErr
+		err := s.closeErr
+		if s.aborted {
+			err = &Error{Kind: ErrInvalidHandle, Message: "volume write stream aborted"}
+		}
+		s.mu.Unlock()
+		return err
+	}
+	if s.closeDone != nil {
+		done := s.closeDone
+		s.mu.Unlock()
+		select {
+		case <-done:
+			s.mu.Lock()
+			err := s.closeErr
+			s.mu.Unlock()
+			return err
+		case <-ctx.Done():
+			return wrapVolumeStreamError(ctx.Err(), s.local, "close", s.path)
+		}
+	}
+	done := make(chan struct{})
+	s.closeDone = done
+	s.mu.Unlock()
+
+	err := wrapVolumeStreamError(s.inner.Close(ctx), s.local, "close", s.path)
+
+	s.mu.Lock()
+	s.closeErr = err
+	s.closed = true
+	close(done)
+	s.mu.Unlock()
+	return err
+}
+
+// Abort releases an unfinalized write stream handle without completing a cloud
+// upload. Safe to defer immediately after WriteStream: if Close has already
+// started or completed, Abort is a no-op and returns nil.
+func (s *VolumeFsWriteSink) Abort() error {
+	s.mu.Lock()
+	if s.closed || s.closeDone != nil {
+		s.mu.Unlock()
+		return nil
 	}
 	s.closed = true
-	s.closeErr = wrapVolumeStreamError(s.inner.Close(ctx), s.local, "close", s.path)
-	return s.closeErr
+	s.aborted = true
+	s.mu.Unlock()
+	return wrapVolumeStreamError(s.inner.Abort(), s.local, "abort", s.path)
 }
 
 // owned dispatches a metadata operation through the exact-size response symbol.
 func (fs *VolumeFs) owned(ctx context.Context, op, relPath string, result any) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateVolumeUTF8Path(relPath); err != nil {
 		return err
 	}
 	target := fs.target
@@ -497,6 +654,12 @@ func (fs *VolumeFs) owned(ctx context.Context, op, relPath string, result any) e
 // twoPath validates and dispatches copy/rename against both paths.
 func (fs *VolumeFs) twoPath(ctx context.Context, op, src, dst string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateVolumeUTF8Path(src); err != nil {
+		return err
+	}
+	if err := validateVolumeUTF8Path(dst); err != nil {
 		return err
 	}
 	target := fs.target
@@ -571,6 +734,9 @@ func (fs *VolumeFs) call(ctx context.Context, op, relPath string, args map[strin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := validateVolumeUTF8Path(relPath); err != nil {
+		return err
+	}
 	target := fs.target
 	if fs.root != "" {
 		if err := validateVolumePath(relPath); err != nil {
@@ -597,6 +763,19 @@ func (fs *VolumeFs) call(ctx context.Context, op, relPath string, args map[strin
 		return wrapLocalVolumeError(err, strings.TrimPrefix(op, "local_"), relPath)
 	}
 	return wrapFFI(err)
+}
+
+// validateVolumeUTF8Path rejects non-UTF-8 strings before JSON encoding or
+// native dispatch; json.Marshal would otherwise rewrite invalid bytes to U+FFFD
+// and silently redirect mutations onto a different file.
+func validateVolumeUTF8Path(path string) error {
+	if !utf8.ValidString(path) {
+		return &Error{
+			Kind:    ErrInvalidArgument,
+			Message: fmt.Sprintf("volume path %q is not valid UTF-8", path),
+		}
+	}
+	return nil
 }
 
 // This early lexical rejection preserves the Go API's relative-path contract.

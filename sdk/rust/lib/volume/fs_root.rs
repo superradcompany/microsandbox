@@ -281,6 +281,153 @@ impl RootedVolumeFs {
         Ok(())
     }
 
+    /// Open and validate a regular source file before mutating a copy destination.
+    pub fn open_copy_source(&self, source: &Path) -> std::io::Result<cap_std::fs::File> {
+        let metadata = self.dir.metadata(source)?;
+        if metadata.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+        }
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the source path is not an existing regular file",
+            ));
+        }
+        let file = self.dir.open(source)?;
+        let opened = file.metadata()?;
+        if opened.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+        }
+        if !opened.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the source path is not an existing regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Copy bytes from an already-opened regular source file into `destination`
+    /// without truncating before handle identity is verified.
+    ///
+    /// Opens `destination` without `O_TRUNC`, compares the two open file
+    /// handles directly, returns `Ok(())` as a no-op if they refer to the same
+    /// file (including read-only files), and otherwise truncates and copies
+    /// through the open handles while preserving platform metadata.
+    pub fn copy_from_open(
+        &self,
+        source: &mut cap_std::fs::File,
+        destination: &Path,
+    ) -> std::io::Result<()> {
+        let source_meta = source.metadata()?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{MetadataExt, OpenOptionsExt};
+            options.mode(source_meta.mode());
+        }
+        let dest_file = match self.dir.open_with(destination, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Copying a read-only regular file onto itself (or a hardlink/
+                // symlink alias) fails write-open; check identity without write
+                // access so documented same-file no-op behavior still holds.
+                if self.same_file_readonly(&source_meta, source, destination)? {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let dest_meta = dest_file.metadata()?;
+        if same_open_file(&source_meta, source, &dest_meta, &dest_file)? {
+            return Ok(());
+        }
+        if dest_meta.is_file() {
+            dest_file.set_len(0)?;
+            // On Unix, apply source permissions before writing bytes so an
+            // existing looser destination (e.g. 0644 overwritten by 0600) is
+            // never readable under its old mode during or after a failed copy.
+            #[cfg(unix)]
+            dest_file.set_permissions(source_meta.permissions())?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let flags = if dest_meta.is_file() {
+                libc::COPYFILE_STAT
+                    | libc::COPYFILE_ACL
+                    | libc::COPYFILE_XATTR
+                    | libc::COPYFILE_DATA
+            } else {
+                libc::COPYFILE_DATA
+            };
+            // Both descriptors remain valid for the duration of fcopyfile.
+            let rc = unsafe {
+                libc::fcopyfile(
+                    source.as_raw_fd(),
+                    dest_file.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    flags,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut dest_file = dest_file;
+            std::io::copy(source, &mut dest_file)?;
+            #[cfg(windows)]
+            if dest_meta.is_file() {
+                dest_file.set_permissions(source_meta.permissions())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn same_file_readonly(
+        &self,
+        _source_meta: &cap_std::fs::Metadata,
+        _source: &cap_std::fs::File,
+        destination: &Path,
+    ) -> std::io::Result<bool> {
+        let dest_meta = match self.dir.metadata(destination) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !dest_meta.is_file() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            Ok(_source_meta.dev() == dest_meta.dev() && _source_meta.ino() == dest_meta.ino())
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::{OpenOptions, OpenOptionsExt};
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let mut options = OpenOptions::new();
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            let dest = match self.dir.open_with(destination, &options) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            Ok(windows_file_identity(_source.as_raw_handle())?
+                == windows_file_identity(dest.as_raw_handle())?)
+        }
+    }
+
     /// Create parents through the pinned directory capability.
     pub fn ensure_parent(&self, path: &Path) -> MicrosandboxResult<()> {
         if let Some(parent) = path.parent()
@@ -396,6 +543,25 @@ impl MissingRoot {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+fn same_open_file(
+    _source_meta: &cap_std::fs::Metadata,
+    _source: &cap_std::fs::File,
+    _dest_meta: &cap_std::fs::Metadata,
+    _dest: &cap_std::fs::File,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        Ok(_source_meta.dev() == _dest_meta.dev() && _source_meta.ino() == _dest_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        Ok(windows_file_identity(_source.as_raw_handle())?
+            == windows_file_identity(_dest.as_raw_handle())?)
+    }
+}
+
 fn same_directory(left: &Dir, right: &Dir) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
@@ -407,24 +573,29 @@ fn same_directory(left: &Dir, right: &Dir) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let identify = |dir: &Dir| -> std::io::Result<(u32, u32, u32)> {
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // Both handles remain owned for the duration of this identity check.
-            if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let info = unsafe { info.assume_init() };
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        Ok(identify(left)? == identify(right)?)
+        Ok(windows_file_identity(left.as_raw_handle())?
+            == windows_file_identity(right.as_raw_handle())?)
     }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(
+    handle: std::os::windows::io::RawHandle,
+) -> std::io::Result<(u32, u32, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // Both handles remain owned for the duration of this identity check.
+    if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 fn components(path: &Path) -> MicrosandboxResult<VecDeque<OsString>> {

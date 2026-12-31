@@ -564,6 +564,7 @@ struct FfiError {
 struct VolumeError {
     os_error: Option<i32>,
     volume_path: Option<String>,
+    bytes_written: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]

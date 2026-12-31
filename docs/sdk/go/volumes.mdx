@@ -506,7 +506,7 @@ err := vfs.Copy(ctx, "uploads/draft.txt", "archive/draft.txt")
 
 </Accordion>
 
-Copy a single file within the volume. Parent directories for `dst` are created, and an existing destination is overwritten. A directory source returns an error. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret paths in the backend. Local calls reject an escaping or ambiguous source or destination before changing either side. Older native libraries return `ErrUnsupportedOperation`.
+Copy a single file within the volume. Parent directories for `dst` are created, and an existing destination is overwritten. On local volumes, copying a file onto itself or a hardlink/symlink alias to the same file is a no-op and preserves its contents. A directory source returns an error without creating destination parents. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret paths in the backend. Local calls reject an escaping or ambiguous source or destination before changing either side. Older native libraries return `ErrUnsupportedOperation`.
 
 <p className="msb-label">Parameters</p>
 
@@ -628,6 +628,8 @@ sink, err := vfs.WriteStream(ctx, "backups/large.bin")
 if err != nil {
     return err
 }
+defer sink.Abort()
+
 if _, err := sink.Write(firstChunk); err != nil {
     return err
 }
@@ -641,7 +643,7 @@ if err := sink.Close(ctx); err != nil {
 
 </Accordion>
 
-Open a file for chunked writes, creating missing parents and truncating an existing file. Local writes go directly to the file and are visible before close; cloud writes are finalized on `Close(ctx)`, which waits for upload confirmation. The returned [`*VolumeFsWriteSink`](#volumefswritesink) must be closed to finalize the write.
+Open a file for chunked writes, creating missing parents and truncating an existing file. Local writes go directly to the file and are visible before close; cloud writes are finalized on `Close(ctx)`, which waits for upload confirmation. Defer `sink.Abort()` so an early error releases the handle without finalizing a partial cloud upload; `Abort()` is a no-op once `Close(ctx)` has been called.
 
 Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
 
@@ -696,7 +698,7 @@ for {
 
 </Accordion>
 
-Receive the next chunk of data. `ctx` cancels the receive.
+Receive the next chunk of data. `ctx` cancels the receive. If `ctx` cancels while a receive is already in flight, the stream is marked uncertain and later `Recv` calls return an error until you close and reopen the stream.
 
 <p className="msb-label">Returns</p>
 
@@ -785,7 +787,7 @@ Release the read stream handle. A second call is a no-op. Closing before EOF rel
 
 ## VolumeFsWriteSink
 
-An open streaming write to a volume file obtained from `VolumeFs.WriteStream`. Must be closed with `Close(ctx)` to finalize the write. Local writes are visible as they are sent; cloud writes are finalized when `Close` succeeds. Closing early finalizes the bytes written so far. A failed `Close` is returned again by later writes and closes, and a successful `Close` makes later writes return `ErrInvalidHandle`.
+An open streaming write to a volume file obtained from `VolumeFs.WriteStream`. Call `Close(ctx)` to finalize the write, or `Abort()` to release an unfinalized handle without committing a partial cloud upload. Local writes are visible as they are sent; cloud writes are finalized when `Close` succeeds. Closing early finalizes the bytes written so far. A failed `Close` is returned again by later writes and closes, and a successful `Close` or `Abort` makes later writes return `ErrInvalidHandle`.
 
 #### <span className="msb-recv">sink.</span><span className="msb-hn">Write()</span>
 
@@ -805,14 +807,14 @@ fmt.Printf("wrote %d bytes\n", n)
 
 </Accordion>
 
-Send a chunk of data, implementing `io.Writer` with `context.Background()`.
+Send a chunk of data, implementing `io.Writer` with `context.Background()`. On local volumes, if an I/O error occurs after a partial write, returns the exact number of bytes written before the failure.
 
 <p className="msb-label">Returns</p>
 
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><span className="msb-type">int</span></div>
-    <div className="msb-param-desc">Bytes accepted, <code>len(p)</code> on success.</div>
+    <div className="msb-param-desc">Bytes written, <code>len(p)</code> on success or the partial count written before a local error.</div>
   </div>
 </div>
 
@@ -832,7 +834,7 @@ if err := sink.WriteCtx(ctx, []byte("chunk")); err != nil {
 
 </Accordion>
 
-Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHandle` after a successful close, or the first close error if closing failed.
+Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHandle` after a successful close or abort, or the first close error if closing failed. If `ctx` cancels while a write is already in flight, the sink is marked uncertain and later writes return an error until you call `Close` or `Abort`.
 
 #### <span className="msb-recv">sink.</span><span className="msb-hn">Close()</span>
 
@@ -850,7 +852,27 @@ if err := sink.Close(ctx); err != nil {
 
 </Accordion>
 
-Finalize the write and wait for confirmation. On local volumes this flushes and closes the file; on cloud volumes it waits for the upload to complete. A second call returns the first call's result without dispatching again.
+Finalize the write and wait for confirmation. On local volumes this flushes and closes the file; on cloud volumes it waits for the upload to complete. Concurrent or repeated calls wait for the first call to finish and return its result without dispatching again.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Abort()</span>
+
+```go
+func (s *VolumeFsWriteSink) Abort() error
+```
+
+<Accordion title="Example">
+
+```go
+sink, err := vfs.WriteStream(ctx, "backups/large.bin")
+if err != nil {
+    return err
+}
+defer sink.Abort()
+```
+
+</Accordion>
+
+Release an unfinalized write stream handle without completing a cloud upload. Safe to `defer` immediately after `WriteStream`: if `Close` has already started or finished, `Abort` is a no-op and returns `nil`. After `Abort`, subsequent `Write`, `WriteCtx`, and `Close` calls return `ErrInvalidHandle`.
 
 ## Options
 

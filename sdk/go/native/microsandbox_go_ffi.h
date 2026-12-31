@@ -1773,4 +1773,10 @@ char *msb_volume_fs_write_stream_close(uint64_t cancel_id,
                                        unsigned char *buf,
                                        uintptr_t buf_len);
 
+/**
+ * Abort an unfinalized volume write stream, cancelling any outstanding write
+ * and dropping its handle without waiting for upload completion.
+ */
+char *msb_volume_fs_write_stream_abort(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
+
 #endif  /* MICROSANDBOX_GO_FFI_H */

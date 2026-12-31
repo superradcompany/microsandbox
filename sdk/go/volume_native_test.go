@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -1482,5 +1483,846 @@ func TestCloudVolumeFsWriteStreamCloseFailure(t *testing.T) {
 	}
 	if _, err := sink.Write([]byte("late")); err == nil || err.Error() != closeErr.Error() {
 		t.Fatalf("Write after failed Close = %v, want %v", err, closeErr)
+	}
+}
+
+func TestVolumeFsCopySameFileAndAliases(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	t.Setenv("MSB_HOME", t.TempDir())
+	t.Setenv("MSB_BACKEND", "local")
+
+	volume, err := CreateVolume(ctx, "copy-same-file")
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	fs := volume.FS()
+	if err := fs.WriteString(ctx, "data", "keep me"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := os.Link(filepath.Join(fs.Root(), "data"), filepath.Join(fs.Root(), "hardlink")); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	pairs := [][2]string{
+		{"data", "data"},
+		{"data", "hardlink"},
+		{"hardlink", "data"},
+	}
+	if err := os.Symlink("data", filepath.Join(fs.Root(), "symlink")); err == nil {
+		pairs = append(pairs, [2]string{"data", "symlink"}, [2]string{"symlink", "data"})
+	}
+	for _, pair := range pairs {
+		t.Run(pair[0]+"->"+pair[1], func(t *testing.T) {
+			if err := fs.Copy(ctx, pair[0], pair[1]); err != nil {
+				t.Fatalf("Copy(%q, %q): %v", pair[0], pair[1], err)
+			}
+			got, err := fs.ReadString(ctx, "data")
+			if err != nil || got != "keep me" {
+				t.Fatalf("after Copy(%q, %q): ReadString = %q, %v", pair[0], pair[1], got, err)
+			}
+		})
+	}
+}
+
+func TestVolumeFsCopyValidatesSourceBeforeCreatingDestinationParents(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	fs := &VolumeFs{root: t.TempDir()}
+
+	if err := fs.Mkdir(ctx, "source-dir"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	err := fs.Copy(ctx, "source-dir", "new-parent/target")
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "copy" || pathErr.Path != "source-dir" || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("Copy(dir) = %#v, want *os.PathError{Op: copy, Path: source-dir, Err: EISDIR}", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(fs.Root(), "new-parent")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("destination parent created after directory copy error: %v", statErr)
+	}
+
+	// Unreadable file must also fail on source before creating destination parents.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := fs.WriteString(ctx, "locked.txt", "secret"); err != nil {
+			t.Fatalf("WriteString: %v", err)
+		}
+		lockedPath := filepath.Join(fs.Root(), "locked.txt")
+		if err := os.Chmod(lockedPath, 0o000); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedPath, 0o644) })
+		err = fs.Copy(ctx, "locked.txt", "locked-parent/target")
+		if !errors.As(err, &pathErr) || pathErr.Op != "copy" || pathErr.Path != "locked.txt" || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Copy(unreadable) = %#v, want *os.PathError{Op: copy, Path: locked.txt, Err: permission}", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(fs.Root(), "locked-parent")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("destination parent created after unreadable source error: %v", statErr)
+		}
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) / 2, nil
+}
+
+func TestVolumeFsReadStreamCopyToShortWrite(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	fs := &VolumeFs{root: t.TempDir()}
+	if err := fs.WriteString(ctx, "data.txt", "hello world"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	stream, err := fs.ReadStream(ctx, "data.txt")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	defer stream.Close()
+
+	n, err := stream.CopyTo(ctx, shortWriter{})
+	if !errors.Is(err, io.ErrShortWrite) || n != int64(len("hello world")/2) {
+		t.Fatalf("CopyTo = %d, %v; want %d, io.ErrShortWrite", n, err, len("hello world")/2)
+	}
+}
+
+func TestCloudVolumeFsWriteStreamAbortDoesNotFinalizeUpload(t *testing.T) {
+	setupNative(t)
+	const volumeID = "44444444-4444-4444-4444-444444444444"
+	putStarted := make(chan struct{}, 2)
+	putAborted := make(chan error, 2)
+	completedUploads := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			putStarted <- struct{}{}
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				putAborted <- err
+				return
+			}
+			completedUploads <- string(data)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+
+	sink, err := volume.FS().WriteStream(ctx, "abandoned.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	// Deterministically wait until the server has accepted the in-flight PUT.
+	select {
+	case <-putStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cloud PUT to start")
+	}
+	if err := sink.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if err := sink.Abort(); err != nil {
+		t.Fatalf("second Abort: %v", err)
+	}
+	select {
+	case <-putAborted:
+	case body := <-completedUploads:
+		t.Fatalf("aborted WriteStream finalized upload with body %q", body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for aborted PUT to terminate")
+	}
+	if _, err := sink.Write([]byte("late")); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("Write after Abort = %v, want ErrInvalidHandle", err)
+	}
+	if err := sink.Close(ctx); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("Close after Abort = %v, want ErrInvalidHandle", err)
+	}
+
+	// Control write on the same volume completes cleanly and deferred Abort is a no-op.
+	control, err := volume.FS().WriteStream(ctx, "completed.bin")
+	if err != nil {
+		t.Fatalf("control WriteStream: %v", err)
+	}
+	defer func() {
+		if err := control.Abort(); err != nil {
+			t.Errorf("deferred Abort after Close: %v", err)
+		}
+	}()
+	if _, err := control.Write([]byte("completed")); err != nil {
+		t.Fatalf("control Write: %v", err)
+	}
+	if err := control.Close(ctx); err != nil {
+		t.Fatalf("control Close: %v", err)
+	}
+	select {
+	case body := <-completedUploads:
+		if body != "completed" {
+			t.Fatalf("control upload body = %q, want completed", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for control upload")
+	}
+}
+
+func TestCloudVolumeFsWriteStreamConcurrentClose(t *testing.T) {
+	setupNative(t)
+	const volumeID = "55555555-5555-5555-5555-555555555555"
+	bodyReceived := make(chan struct{}, 1)
+	releaseServer := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseServer) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case bodyReceived <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseServer:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "internal", "message": "concurrent close failed"},
+			})
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	// Register release after server.Close so LIFO defer unblocks the handler
+	// before server shutdown waits on active connections.
+	defer release()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	sink, err := volume.FS().WriteStream(ctx, "concurrent.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	if _, err := sink.Write([]byte("payload")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- sink.Close(ctx) }()
+
+	// Wait until the first Close has sent Finish and the server is holding the response.
+	select {
+	case <-bodyReceived:
+	case err := <-firstDone:
+		t.Fatalf("first Close returned before server received body: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server to receive PUT body")
+	}
+
+	secondDone := make(chan error, 1)
+	writeDone := make(chan error, 1)
+	go func() { secondDone <- sink.Close(ctx) }()
+	go func() { writeDone <- sink.WriteCtx(ctx, []byte("during-close")) }()
+
+	// Neither concurrent Close nor WriteCtx may return early before the upload fails.
+	select {
+	case err := <-secondDone:
+		t.Fatalf("concurrent Close returned early before upload failed: %v", err)
+	case err := <-writeDone:
+		t.Fatalf("concurrent WriteCtx returned early before upload failed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+
+	var firstErr, secondErr, writeErr error
+	for _, slot := range []struct {
+		name string
+		ch   chan error
+		dst  *error
+	}{
+		{"first Close", firstDone, &firstErr},
+		{"second Close", secondDone, &secondErr},
+		{"concurrent WriteCtx", writeDone, &writeErr},
+	} {
+		select {
+		case *slot.dst = <-slot.ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", slot.name)
+		}
+	}
+	if firstErr == nil {
+		t.Fatal("first Close succeeded despite 500 response")
+	}
+	if secondErr == nil || secondErr.Error() != firstErr.Error() {
+		t.Fatalf("second Close = %v, want %v", secondErr, firstErr)
+	}
+	if writeErr == nil || writeErr.Error() != firstErr.Error() {
+		t.Fatalf("concurrent WriteCtx = %v, want %v", writeErr, firstErr)
+	}
+}
+
+func TestCloudVolumeFsReadStreamRepeatedRecvAndCopyToAfterEOF(t *testing.T) {
+	setupNative(t)
+	const volumeID = "77777777-7777-7777-7777-777777777777"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("eof-check"))
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	stream, err := volume.FS().ReadStream(ctx, "eof.bin")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	defer stream.Close()
+
+	var buf bytes.Buffer
+	if n, err := stream.CopyTo(ctx, &buf); err != nil || n != int64(len("eof-check")) || buf.String() != "eof-check" {
+		t.Fatalf("first CopyTo = %d, %q, %v", n, buf.String(), err)
+	}
+	for i := 0; i < 2; i++ {
+		chunk, err := stream.Recv(ctx)
+		if err != nil || chunk != nil {
+			t.Fatalf("Recv #%d after EOF = %q, %v; want nil, nil", i+1, chunk, err)
+		}
+	}
+	buf.Reset()
+	if n, err := stream.CopyTo(ctx, &buf); err != nil || n != 0 || buf.Len() != 0 {
+		t.Fatalf("CopyTo after EOF = %d, %q, %v; want 0, \"\", nil", n, buf.String(), err)
+	}
+}
+
+func TestVolumeFsRejectsInvalidUTF8PathsAndLossyListEntries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filenames are UTF-16")
+	}
+	setupNative(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	fs := &VolumeFs{root: root}
+
+	// Create a real file whose name contains U+FFFD so any lossy JSON replacement
+	// of "\xff" would collide with it.
+	replacementName := "file\uFFFD"
+	if err := fs.WriteString(ctx, replacementName, "keep-replacement"); err != nil {
+		t.Fatalf("WriteString(replacement): %v", err)
+	}
+	if err := fs.WriteString(ctx, "src.txt", "new-data"); err != nil {
+		t.Fatalf("WriteString(src): %v", err)
+	}
+
+	invalid := "file\xff"
+	for name, op := range map[string]func() error{
+		"read":         func() error { _, err := fs.Read(ctx, invalid); return err },
+		"write":        func() error { return fs.WriteString(ctx, invalid, "corrupted") },
+		"mkdir":        func() error { return fs.Mkdir(ctx, invalid) },
+		"remove":       func() error { return fs.Remove(ctx, invalid) },
+		"remove_all":   func() error { return fs.RemoveAll(ctx, invalid) },
+		"exists":       func() error { _, err := fs.Exists(ctx, invalid); return err },
+		"list":         func() error { _, err := fs.List(ctx, invalid); return err },
+		"stat":         func() error { _, err := fs.Stat(ctx, invalid); return err },
+		"copy_dst":     func() error { return fs.Copy(ctx, "src.txt", invalid) },
+		"copy_src":     func() error { return fs.Copy(ctx, invalid, "dst.txt") },
+		"rename_dst":   func() error { return fs.Rename(ctx, "src.txt", invalid) },
+		"rename_src":   func() error { return fs.Rename(ctx, invalid, "dst.txt") },
+		"read_stream":  func() error { _, err := fs.ReadStream(ctx, invalid); return err },
+		"write_stream": func() error { _, err := fs.WriteStream(ctx, invalid); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := op(); !IsKind(err, ErrInvalidArgument) {
+				t.Fatalf("%s(%q) = %v, want ErrInvalidArgument", name, invalid, err)
+			}
+		})
+	}
+	if got, err := fs.ReadString(ctx, replacementName); err != nil || got != "keep-replacement" {
+		t.Fatalf("replacement file was mutated: %q, %v", got, err)
+	}
+	if got, err := fs.ReadString(ctx, "src.txt"); err != nil || got != "new-data" {
+		t.Fatalf("source file was mutated: %q, %v", got, err)
+	}
+	if exists, err := fs.Exists(ctx, "dst.txt"); err != nil || exists {
+		t.Fatalf("unexpected dst.txt created: %v, %v", exists, err)
+	}
+
+	t.Run("non_utf8_disk_entry", func(t *testing.T) {
+		// A real non-UTF-8 entry on disk must cause List to fail explicitly rather
+		// than returning a lossy U+FFFD filename.
+		if err := os.WriteFile(filepath.Join(root, "bad\xffname"), []byte("raw"), 0o644); err != nil {
+			// Some filesystems (e.g. macOS APFS) reject non-UTF-8 filenames at the VFS layer.
+			t.Skipf("filesystem does not allow non-UTF-8 filenames: %v", err)
+		}
+		if entries, err := fs.List(ctx, "."); err == nil {
+			t.Fatalf("List returned %+v on directory with non-UTF-8 entry; want error", entries)
+		}
+	})
+}
+
+func TestCloudVolumeFsReadStreamInFlightCancellationIsTerminal(t *testing.T) {
+	setupNative(t)
+	const volumeID = "88888888-8888-8888-8888-888888888888"
+	firstChunkFlushed := make(chan struct{}, 1)
+	releaseSecondChunk := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSecondChunk) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Errorf("ResponseWriter does not implement http.Flusher")
+				return
+			}
+			_, _ = w.Write([]byte("chunk-1"))
+			flusher.Flush()
+			select {
+			case firstChunkFlushed <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseSecondChunk:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte("chunk-2"))
+			flusher.Flush()
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	stream, err := volume.FS().ReadStream(ctx, "chunked.bin")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	defer stream.Close()
+
+	// Pre-canceled context before dispatch must NOT poison the stream.
+	preCanceled, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if _, err := stream.Recv(preCanceled); !IsKind(err, ErrCancelled) {
+		t.Fatalf("pre-canceled Recv = %v, want ErrCancelled", err)
+	}
+	chunk, err := stream.Recv(ctx)
+	if err != nil || string(chunk) != "chunk-1" {
+		t.Fatalf("Recv after pre-canceled ctx = %q, %v; want chunk-1", chunk, err)
+	}
+
+	// In-flight cancellation marks the stream terminal so later Recv calls
+	// refuse instead of silently skipping bytes.
+	inFlightCtx, cancelInFlight := context.WithCancel(ctx)
+	recvDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv(inFlightCtx)
+		recvDone <- err
+	}()
+	select {
+	case <-firstChunkFlushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first chunk flush")
+	}
+	// Let the second Recv enter native wait, then cancel it.
+	time.Sleep(30 * time.Millisecond)
+	cancelInFlight()
+
+	select {
+	case err := <-recvDone:
+		if !IsKind(err, ErrCancelled) {
+			t.Fatalf("in-flight canceled Recv = %v, want ErrCancelled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled Recv")
+	}
+	release()
+
+	if _, err := stream.Recv(ctx); !IsKind(err, ErrFilesystem) {
+		t.Fatalf("Recv after in-flight cancellation = %v, want ErrFilesystem (uncertain)", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close after uncertain Recv: %v", err)
+	}
+}
+
+func TestCloudVolumeFsWriteStreamAbortInterruptsBlockedWrite(t *testing.T) {
+	setupNative(t)
+	const volumeID = "99999999-9999-9999-9999-999999999999"
+	putStarted := make(chan struct{}, 1)
+	holdHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(holdHandler) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			// Stall without draining r.Body so TCP and the Rust upload channel fill up.
+			select {
+			case <-holdHandler:
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	sink, err := volume.FS().WriteStream(ctx, "stalled.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	select {
+	case <-putStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stalled PUT to start")
+	}
+
+	// Fill the upload channel (capacity 8) + TCP send buffer until WriteCtx blocks.
+	chunk := bytes.Repeat([]byte("z"), 256*1024)
+	writeDone := make(chan error, 1)
+	writing := make(chan struct{})
+	go func() {
+		defer close(writing)
+		for i := 0; i < 64; i++ {
+			if err := sink.WriteCtx(ctx, chunk); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+
+	// Wait briefly for the writer goroutine to block on backpressure, then Abort.
+	select {
+	case err := <-writeDone:
+		t.Fatalf("writer finished unexpectedly before Abort: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := sink.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+
+	select {
+	case err := <-writeDone:
+		if !IsKind(err, ErrInvalidHandle) {
+			t.Fatalf("blocked WriteCtx after Abort = %v, want ErrInvalidHandle", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Abort did not interrupt blocked WriteCtx")
+	}
+	<-writing
+}
+
+func TestCloudVolumeFsWriteStreamInFlightCancellationIsTerminal(t *testing.T) {
+	setupNative(t)
+	const volumeID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	putStarted := make(chan struct{}, 1)
+	holdHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(holdHandler) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-holdHandler:
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	sink, err := volume.FS().WriteStream(ctx, "cancel-write.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	defer sink.Abort()
+
+	select {
+	case <-putStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stalled PUT to start")
+	}
+
+	// Pre-canceled context before dispatch must NOT taint the sink.
+	preCanceled, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if err := sink.WriteCtx(preCanceled, []byte("untouched")); !IsKind(err, ErrCancelled) {
+		t.Fatalf("pre-canceled WriteCtx = %v, want ErrCancelled", err)
+	}
+
+	// Fill the upload queue until a WriteCtx blocks in flight, then cancel it.
+	chunk := bytes.Repeat([]byte("w"), 256*1024)
+	inFlightCtx, cancelInFlight := context.WithCancel(ctx)
+	writeDone := make(chan error, 1)
+	go func() {
+		for i := 0; i < 64; i++ {
+			if err := sink.WriteCtx(inFlightCtx, chunk); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	select {
+	case err := <-writeDone:
+		t.Fatalf("WriteCtx finished unexpectedly before cancellation: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancelInFlight()
+
+	select {
+	case err := <-writeDone:
+		if !IsKind(err, ErrCancelled) {
+			t.Fatalf("in-flight canceled WriteCtx = %v, want ErrCancelled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled WriteCtx")
+	}
+
+	// Subsequent writes must be refused because the stream state is uncertain.
+	if err := sink.WriteCtx(ctx, []byte("after-cancel")); !IsKind(err, ErrFilesystem) {
+		t.Fatalf("WriteCtx after in-flight cancellation = %v, want ErrFilesystem (uncertain)", err)
+	}
+	if err := sink.Abort(); err != nil {
+		t.Fatalf("Abort after uncertain WriteCtx: %v", err)
+	}
+}
+
+func TestCloudVolumeFsWriteStreamCanceledCloseUnblocksBlockedWrite(t *testing.T) {
+	setupNative(t)
+	const volumeID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	putStarted := make(chan struct{}, 1)
+	holdHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(holdHandler) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-holdHandler:
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	sink, err := volume.FS().WriteStream(ctx, "canceled-close.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+
+	select {
+	case <-putStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stalled PUT to start")
+	}
+
+	// Saturate backpressure so WriteCtx blocks holding the native stream mutex.
+	chunk := bytes.Repeat([]byte("c"), 256*1024)
+	writeDone := make(chan error, 1)
+	go func() {
+		for i := 0; i < 64; i++ {
+			if err := sink.WriteCtx(ctx, chunk); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	select {
+	case err := <-writeDone:
+		t.Fatalf("WriteCtx finished unexpectedly before Close: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Close blocks on the writer's mutex after removing the registry entry;
+	// canceling Close must signal the abort token so the blocked WriteCtx unblocks.
+	closeCtx, cancelClose := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelClose()
+	closeErr := sink.Close(closeCtx)
+	if !IsKind(closeErr, ErrCancelled) {
+		t.Fatalf("canceled Close = %v, want ErrCancelled", closeErr)
+	}
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("blocked WriteCtx unexpectedly succeeded after canceled Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Close stranded blocked WriteCtx")
 	}
 }

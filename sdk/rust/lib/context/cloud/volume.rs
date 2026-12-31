@@ -22,7 +22,9 @@ use crate::context::{
 };
 use crate::error::{Operation, UnsupportedReason};
 use crate::sandbox::fs::{FsEntry, FsEntryKind, FsMetadata};
-use crate::volume::{Volume, VolumeConfig, VolumeFsReadStream, VolumeFsWriteSink, VolumeKind};
+use crate::volume::{
+    Volume, VolumeConfig, VolumeFsReadStream, VolumeFsWriteSink, VolumeKind, fs::CloudUploadChunk,
+};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 const FILE_PATH_HEADER: &str = "x-msb-file-path";
@@ -501,22 +503,24 @@ impl VolumeOps for RemoteContext {
             let id = self.volume_id_for_fs(name).await?;
             let path = path.to_string();
             let backend = self.clone();
-            let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+            let (tx, mut rx) = mpsc::channel::<CloudUploadChunk>(8);
             let completion = tokio::spawn(async move {
                 // Reqwest can retain a body while a socket write is blocked even
                 // after its request times out. Own the caller's receiver here so
                 // ending the request also releases any blocked sink.write().
-                let (body_tx, body_rx) = mpsc::channel(1);
+                // Carry CloudUploadChunk through to the HTTP body stream so
+                // aborting the pump or dropping the sink without Finish always
+                // surfaces ConnectionAborted instead of a clean EOF.
+                let (body_tx, body_rx) = mpsc::channel::<CloudUploadChunk>(1);
                 let _pump = AbortOnDropHandle::new(tokio::spawn(async move {
                     while let Some(chunk) = rx.recv().await {
-                        if body_tx.send(chunk).await.is_err() {
+                        let is_finish = matches!(chunk, CloudUploadChunk::Finish);
+                        if body_tx.send(chunk).await.is_err() || is_finish {
                             return;
                         }
                     }
                 }));
-                let body_stream = stream::unfold(body_rx, |mut rx| async {
-                    rx.recv().await.map(|chunk| (Ok::<_, IoError>(chunk), rx))
-                });
+                let body_stream = cloud_upload_body_stream(body_rx);
                 backend
                     .volume_file_request(
                         Method::PUT,
@@ -592,3 +596,89 @@ impl From<CloudFileInfo> for FsMetadata {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Convert the upload channel into an HTTP body stream that only ends cleanly
+/// on an explicit [`CloudUploadChunk::Finish`] marker. Any unexpected channel
+/// closure (such as aborting the pump or dropping the sink without `close()`)
+/// yields `ConnectionAborted` so the HTTP transport never finalizes an empty
+/// or partial PUT.
+fn cloud_upload_body_stream(
+    body_rx: mpsc::Receiver<CloudUploadChunk>,
+) -> impl futures::Stream<Item = Result<Bytes, IoError>> + Send {
+    stream::unfold((body_rx, false), |(mut rx, finished)| async move {
+        if finished {
+            return None;
+        }
+        match rx.recv().await {
+            Some(CloudUploadChunk::Data(chunk)) => Some((Ok(chunk), (rx, false))),
+            Some(CloudUploadChunk::Finish) => None,
+            None => Some((
+                Err(IoError::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "volume write stream aborted",
+                )),
+                (rx, true),
+            )),
+        }
+    })
+    .fuse()
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloud_upload_body_stream_errors_when_pump_aborts_before_finish() {
+        let (tx, mut rx) = mpsc::channel::<CloudUploadChunk>(4);
+        let (body_tx, body_rx) = mpsc::channel::<CloudUploadChunk>(1);
+        let pump = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                let is_finish = matches!(chunk, CloudUploadChunk::Finish);
+                if body_tx.send(chunk).await.is_err() || is_finish {
+                    return;
+                }
+            }
+        }));
+        let mut body_stream = Box::pin(cloud_upload_body_stream(body_rx));
+
+        tx.send(CloudUploadChunk::Data(Bytes::from_static(b"partial")))
+            .await
+            .unwrap();
+        let first = body_stream.next().await.unwrap().unwrap();
+        assert_eq!(first, Bytes::from_static(b"partial"));
+
+        // Abort the pump while the body stream is still alive and readable.
+        drop(pump);
+        let outcome = body_stream
+            .next()
+            .await
+            .expect("aborted pump must yield an error instead of clean EOF");
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(body_stream.next().await.is_none());
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn cloud_upload_body_stream_ends_cleanly_only_on_finish() {
+        let (body_tx, body_rx) = mpsc::channel::<CloudUploadChunk>(2);
+        let mut body_stream = Box::pin(cloud_upload_body_stream(body_rx));
+
+        body_tx
+            .send(CloudUploadChunk::Data(Bytes::from_static(b"hello")))
+            .await
+            .unwrap();
+        body_tx.send(CloudUploadChunk::Finish).await.unwrap();
+
+        assert_eq!(
+            body_stream.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"hello")
+        );
+        assert!(body_stream.next().await.is_none());
+    }
+}

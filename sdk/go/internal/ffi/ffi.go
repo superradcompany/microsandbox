@@ -260,6 +260,7 @@ typedef char *(*msb_volume_fs_read_stream_close_fn)(uint64_t stream_handle, uint
 typedef char *(*msb_volume_fs_write_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_write_stream_write_fn)(uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_write_stream_close_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_abort_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_version_fn)(uint8_t *buf, size_t buf_len);
 typedef char *(*msb_agent_socket_path_fn)(const char *name, uint8_t *buf, size_t buf_len);
 
@@ -497,6 +498,7 @@ struct msb_library {
     msb_volume_fs_write_stream_fn ptr_msb_volume_fs_write_stream;
     msb_volume_fs_write_stream_write_fn ptr_msb_volume_fs_write_stream_write;
     msb_volume_fs_write_stream_close_fn ptr_msb_volume_fs_write_stream_close;
+    msb_volume_fs_write_stream_abort_fn ptr_msb_volume_fs_write_stream_abort;
     msb_fs_read_stream_fn ptr_msb_fs_read_stream;
     msb_fs_read_stream_recv_fn ptr_msb_fs_read_stream_recv;
     msb_fs_read_stream_close_fn ptr_msb_fs_read_stream_close;
@@ -830,6 +832,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_volume_fs_write_stream);
 	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_write);
 	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_close);
+	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_abort);
 	RESOLVE(msb_fs_read_stream);
 	RESOLVE(msb_fs_read_stream_recv);
 	RESOLVE(msb_fs_read_stream_close);
@@ -1541,7 +1544,8 @@ bool provider_has_volume_fs_stream_symbols(msb_library *library) {
 		&& library->ptr_msb_volume_fs_read_stream_close
 		&& library->ptr_msb_volume_fs_write_stream
 		&& library->ptr_msb_volume_fs_write_stream_write
-		&& library->ptr_msb_volume_fs_write_stream_close;
+		&& library->ptr_msb_volume_fs_write_stream_close
+		&& library->ptr_msb_volume_fs_write_stream_abort;
 }
 char * provider_call_msb_volume_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_volume_fs_read_stream ? library->ptr_msb_volume_fs_read_stream(cancel_id, resource_handle, name, path, clean_path, buf, buf_len) : NULL;
@@ -1560,6 +1564,9 @@ char * provider_call_msb_volume_fs_write_stream_write(msb_library *library, uint
 }
 char * provider_call_msb_volume_fs_write_stream_close(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_volume_fs_write_stream_close ? library->ptr_msb_volume_fs_write_stream_close(cancel_id, stream_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_write_stream_abort(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream_abort ? library->ptr_msb_volume_fs_write_stream_abort(stream_handle, buf, buf_len) : NULL;
 }
 char * provider_call_msb_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_read_stream ? library->ptr_msb_fs_read_stream(cancel_id, handle, path, buf, buf_len) : NULL;
@@ -1977,6 +1984,8 @@ type Error struct {
 	OSError *int32 `json:"os_error,omitempty"`
 	// Local volume errors identify the failing side path. Older libraries omit it.
 	VolumePath string `json:"volume_path,omitempty"`
+	// Local volume stream writes report bytes already written before failure.
+	BytesWritten *int64 `json:"bytes_written,omitempty"`
 }
 
 // SnapshotImportDetails keeps publication certainty across the native boundary.
@@ -5542,14 +5551,12 @@ func abandonVolumeFsReadStreamOpen(library *Library, op string) func(string) {
 	}
 }
 
-// abandonVolumeFsWriteStreamOpen finalises a volume write stream published by
-// an open whose result could not reach the caller.
+// abandonVolumeFsWriteStreamOpen aborts a volume write stream published by an
+// open whose result could not reach the caller without finalizing a 0-byte upload.
 func abandonVolumeFsWriteStreamOpen(library *Library, op string) func(string) {
 	return func(out string) {
 		closeAbandonedFsStream(out, op, func(stream uint64) {
-			ctx, cancel := context.WithTimeout(context.Background(), abandonedStreamCloseTimeout)
-			defer cancel()
-			_ = (&VolumeFsWriteStreamHandle{library: library, handle: C.uint64_t(stream)}).Close(ctx)
+			_ = (&VolumeFsWriteStreamHandle{library: library, handle: C.uint64_t(stream)}).Abort()
 		})
 	}
 }
@@ -5975,6 +5982,9 @@ type VolumeFsReadStreamHandle struct {
 
 // Recv returns the next chunk, or nil when EOF.
 func (h *VolumeFsReadStreamHandle) Recv(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := h.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -6020,6 +6030,9 @@ type VolumeFsWriteStreamHandle struct {
 
 // Write sends a chunk of data to the volume file.
 func (h *VolumeFsWriteStreamHandle) Write(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := h.lib().ensureLoaded(); err != nil {
 		return err
 	}
@@ -6041,6 +6054,16 @@ func (h *VolumeFsWriteStreamHandle) Close(ctx context.Context) error {
 		return C.provider_call_msb_volume_fs_write_stream_close(h.lib().table, cancelID, h.handle, buf, bufLen)
 	})
 	return err
+}
+
+// Abort drops an unfinalised write stream handle without completing an upload.
+func (h *VolumeFsWriteStreamHandle) Abort() error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	buf := make([]byte, defaultBufSize)
+	errPtr := C.provider_call_msb_volume_fs_write_stream_abort(h.lib().table, h.handle, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	return h.lib().errorFromPtr(errPtr)
 }
 
 // OpenVolumeFsReadStream opens a streaming read from a volume file. A retained

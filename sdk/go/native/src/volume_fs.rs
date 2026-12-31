@@ -29,7 +29,8 @@ use microsandbox::{
 };
 use serde_json::{Value, json};
 #[cfg(feature = "local")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "local")]
 use crate::fs_metadata::fs_entry_metadata_json;
@@ -64,18 +65,40 @@ enum VolumeReadStreamState {
     Local {
         file: tokio::fs::File,
         buf: Vec<u8>,
+        eof: bool,
     },
-    Cloud(VolumeFsReadStream),
+    Cloud {
+        stream: VolumeFsReadStream,
+        eof: bool,
+    },
+}
+
+#[cfg(feature = "local")]
+type LocalWriteWorker =
+    tokio::task::JoinHandle<(std::fs::File, Result<(), (usize, std::io::Error)>)>;
+
+#[cfg(feature = "local")]
+enum LocalWriteFile {
+    Ready(std::fs::File),
+    Busy(LocalWriteWorker),
+    Taken,
 }
 
 enum VolumeWriteStreamState {
     #[cfg(feature = "local")]
-    Local(tokio::fs::File),
+    Local(LocalWriteFile),
     Cloud(VolumeFsWriteSink),
 }
 
+struct VolumeWriteHandle {
+    state: tokio::sync::Mutex<Option<VolumeWriteStreamState>>,
+    abort: CancellationToken,
+}
+
+struct CancelAbortOnDrop(Option<CancellationToken>);
+
 type VolumeReadEntry = Arc<tokio::sync::Mutex<VolumeReadStreamState>>;
-type VolumeWriteEntry = Arc<tokio::sync::Mutex<Option<VolumeWriteStreamState>>>;
+type VolumeWriteEntry = Arc<VolumeWriteHandle>;
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -85,51 +108,106 @@ impl VolumeReadStreamState {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, FfiError> {
         match self {
             #[cfg(feature = "local")]
-            Self::Local { file, buf } => {
+            Self::Local { file, buf, eof } => {
+                if *eof {
+                    return Ok(None);
+                }
                 let read = file
                     .read(buf)
                     .await
                     .map_err(|error| local_error(MicrosandboxError::from(error)))?;
                 if read == 0 {
+                    *eof = true;
                     Ok(None)
                 } else {
                     Ok(Some(buf[..read].to_vec()))
                 }
             }
-            Self::Cloud(stream) => stream
-                .recv()
-                .await
-                .map_err(FfiError::from)
-                .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+            Self::Cloud { stream, eof } => {
+                if *eof {
+                    return Ok(None);
+                }
+                match stream.recv().await.map_err(FfiError::from)? {
+                    None => {
+                        *eof = true;
+                        Ok(None)
+                    }
+                    Some(bytes) => Ok(Some(bytes.to_vec())),
+                }
+            }
         }
     }
 }
 
 impl VolumeWriteStreamState {
-    async fn write(&mut self, data: &[u8]) -> Result<(), FfiError> {
+    async fn write(&mut self, data: Vec<u8>, abort: CancellationToken) -> Result<(), FfiError> {
         match self {
             #[cfg(feature = "local")]
-            Self::Local(file) => {
-                file.write_all(data)
-                    .await
-                    .map_err(|error| local_error(MicrosandboxError::from(error)))?;
-                file.flush()
-                    .await
-                    .map_err(|error| local_error(MicrosandboxError::from(error)))
+            Self::Local(local_file) => {
+                // If an earlier write was canceled while its blocking worker was
+                // still running, wait for it to finish before starting another.
+                if let LocalWriteFile::Busy(handle) = local_file {
+                    let (file, _) = handle.await.map_err(|error| {
+                        FfiError::internal(format!("volume write stream task failed: {error}"))
+                    })?;
+                    *local_file = LocalWriteFile::Ready(file);
+                }
+                let LocalWriteFile::Ready(mut file) =
+                    std::mem::replace(local_file, LocalWriteFile::Taken)
+                else {
+                    return Err(FfiError::internal("local volume write file missing"));
+                };
+                *local_file = LocalWriteFile::Busy(tokio::task::spawn_blocking(move || {
+                    let result = write_local_file_bytes(&mut file, &data, &abort);
+                    (file, result)
+                }));
+                let LocalWriteFile::Busy(handle) = local_file else {
+                    unreachable!("local write file was just set to busy");
+                };
+                // Await in-place so dropping this future on cancellation leaves
+                // the JoinHandle stored in `local_file` for Close to wait on.
+                let (file, outcome) = handle.await.map_err(|error| {
+                    FfiError::internal(format!("volume write stream task failed: {error}"))
+                })?;
+                *local_file = LocalWriteFile::Ready(file);
+                outcome.map_err(|(written, error)| {
+                    let mut native = local_error(MicrosandboxError::from(error));
+                    native.set_bytes_written(Some(written as u64));
+                    native
+                })
             }
-            Self::Cloud(sink) => sink.write(data).await.map_err(FfiError::from),
+            Self::Cloud(sink) => {
+                let _ = abort;
+                sink.write(&data).await.map_err(FfiError::from)
+            }
         }
     }
 
     async fn close(self) -> Result<(), FfiError> {
         match self {
             #[cfg(feature = "local")]
-            Self::Local(mut file) => file
-                .flush()
-                .await
-                .map_err(|error| local_error(MicrosandboxError::from(error))),
+            Self::Local(local_file) => {
+                if let LocalWriteFile::Busy(handle) = local_file {
+                    let (file, outcome) = handle.await.map_err(|error| {
+                        FfiError::internal(format!("volume write stream task failed: {error}"))
+                    })?;
+                    drop(file);
+                    outcome.map_err(|(written, error)| {
+                        let mut native = local_error(MicrosandboxError::from(error));
+                        native.set_bytes_written(Some(written as u64));
+                        native
+                    })?;
+                }
+                Ok(())
+            }
             Self::Cloud(sink) => sink.close().await.map_err(FfiError::from),
         }
+    }
+}
+
+impl CancelAbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -156,6 +234,14 @@ impl LocalOperationError {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl Drop for CancelAbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
 
 #[cfg(feature = "local")]
 impl From<MicrosandboxError> for LocalOperationError {
@@ -382,7 +468,13 @@ fn register_volume_write_stream(stream: VolumeWriteStreamState) -> Result<Handle
     volume_write_registry()
         .write()
         .map_err(|_| FfiError::internal("volume_write registry poisoned"))?
-        .insert(handle, Arc::new(tokio::sync::Mutex::new(Some(stream))));
+        .insert(
+            handle,
+            Arc::new(VolumeWriteHandle {
+                state: tokio::sync::Mutex::new(Some(stream)),
+                abort: CancellationToken::new(),
+            }),
+        );
     Ok(handle)
 }
 
@@ -403,6 +495,13 @@ fn take_volume_write_stream(handle: Handle) -> Result<VolumeWriteEntry, FfiError
         .ok_or_else(|| FfiError::invalid_handle(handle))
 }
 
+fn remove_volume_write_stream(handle: Handle) -> Option<VolumeWriteEntry> {
+    volume_write_registry()
+        .write()
+        .ok()
+        .and_then(|mut registry| registry.remove(&handle))
+}
+
 async fn open_volume_read_stream(
     volume: &microsandbox::Volume,
     path: String,
@@ -416,13 +515,18 @@ async fn open_volume_read_stream(
             .fs()
             .with_local_root(move |root| {
                 let resolved = checked_local_path(&root, "read", &local_path, &local_clean_path)?;
-                Ok(root.dir.open(resolved)?.into_std())
+                let file = root
+                    .dir
+                    .open(&resolved)
+                    .map_err(|error| go_io_error(&root, &resolved, error, false))?;
+                Ok(file.into_std())
             })
             .await
             .map_err(local_error)?;
         return Ok(VolumeReadStreamState::Local {
             file: tokio::fs::File::from_std(file),
             buf: vec![0u8; STREAM_CHUNK_SIZE],
+            eof: false,
         });
     }
     let stream = volume
@@ -430,7 +534,7 @@ async fn open_volume_read_stream(
         .read_stream(&path)
         .await
         .map_err(FfiError::from)?;
-    Ok(VolumeReadStreamState::Cloud(stream))
+    Ok(VolumeReadStreamState::Cloud { stream, eof: false })
 }
 
 async fn open_volume_write_stream(
@@ -446,14 +550,17 @@ async fn open_volume_write_stream(
             .fs()
             .with_local_root(move |root| {
                 let resolved = checked_local_path(&root, "write", &local_path, &local_clean_path)?;
-                root.ensure_parent(&resolved)?;
-                Ok(root.dir.create(resolved)?.into_std())
+                root.ensure_parent(&resolved)
+                    .map_err(|error| local_side_error(&root, &resolved, error, true))?;
+                let file = root
+                    .dir
+                    .create(&resolved)
+                    .map_err(|error| go_io_error(&root, &resolved, error, true))?;
+                Ok(file.into_std())
             })
             .await
             .map_err(local_error)?;
-        return Ok(VolumeWriteStreamState::Local(tokio::fs::File::from_std(
-            file,
-        )));
+        return Ok(VolumeWriteStreamState::Local(LocalWriteFile::Ready(file)));
     }
     let sink = volume
         .fs()
@@ -475,7 +582,11 @@ async fn open_local_root_read_stream(
     let file = tokio::task::spawn_blocking(move || -> MicrosandboxResult<std::fs::File> {
         let root = RootedVolumeFs::open(Path::new(&target))?;
         let resolved = checked_local_path(&root, "read", &path, &clean_path)?;
-        Ok(root.dir.open(resolved)?.into_std())
+        let file = root
+            .dir
+            .open(&resolved)
+            .map_err(|error| go_io_error(&root, &resolved, error, false))?;
+        Ok(file.into_std())
     })
     .await
     .map_err(|error| FfiError::internal(format!("volume filesystem task failed: {error}")))?
@@ -483,6 +594,7 @@ async fn open_local_root_read_stream(
     Ok(VolumeReadStreamState::Local {
         file: tokio::fs::File::from_std(file),
         buf: vec![0u8; STREAM_CHUNK_SIZE],
+        eof: false,
     })
 }
 
@@ -509,15 +621,18 @@ async fn open_local_root_write_stream(
     let file = tokio::task::spawn_blocking(move || -> MicrosandboxResult<std::fs::File> {
         let root = RootedVolumeFs::open(Path::new(&target))?;
         let resolved = checked_local_path(&root, "write", &path, &clean_path)?;
-        root.ensure_parent(&resolved)?;
-        Ok(root.dir.create(resolved)?.into_std())
+        root.ensure_parent(&resolved)
+            .map_err(|error| local_side_error(&root, &resolved, error, true))?;
+        let file = root
+            .dir
+            .create(&resolved)
+            .map_err(|error| go_io_error(&root, &resolved, error, true))?;
+        Ok(file.into_std())
     })
     .await
     .map_err(|error| FfiError::internal(format!("volume filesystem task failed: {error}")))?
     .map_err(local_error)?;
-    Ok(VolumeWriteStreamState::Local(tokio::fs::File::from_std(
-        file,
-    )))
+    Ok(VolumeWriteStreamState::Local(LocalWriteFile::Ready(file)))
 }
 
 #[cfg(not(feature = "local"))]
@@ -543,7 +658,7 @@ async fn open_target_read_stream(
         .read_stream(&path)
         .await
         .map_err(FfiError::from)?;
-    Ok(VolumeReadStreamState::Cloud(stream))
+    Ok(VolumeReadStreamState::Cloud { stream, eof: false })
 }
 
 async fn open_target_write_stream(
@@ -677,11 +792,31 @@ pub unsafe extern "C" fn msb_volume_fs_write_stream_write(
             .map_err(|error| FfiError::invalid_argument(format!("base64 decode: {error}")))?;
         let entry = get_volume_write_stream(stream_handle)?;
         Ok(Box::pin(async move {
-            let mut guard = entry.lock().await;
+            let mut guard = tokio::select! {
+                biased;
+                _ = entry.abort.cancelled() => {
+                    return Err(FfiError::invalid_handle(stream_handle));
+                }
+                guard = entry.state.lock() => guard,
+            };
+            if entry.abort.is_cancelled() {
+                guard.take();
+                return Err(FfiError::invalid_handle(stream_handle));
+            }
             let sink = guard
                 .as_mut()
                 .ok_or_else(|| FfiError::invalid_handle(stream_handle))?;
-            sink.write(&data).await?;
+            let result = tokio::select! {
+                biased;
+                _ = entry.abort.cancelled() => {
+                    // Drop the sink immediately so a blocked cloud upload aborts
+                    // without waiting for backpressure to drain.
+                    guard.take();
+                    return Err(FfiError::invalid_handle(stream_handle));
+                }
+                result = sink.write(data, entry.abort.clone()) => result,
+            };
+            result?;
             Ok(r#"{"ok":true}"#.to_string())
         }))
     })
@@ -697,15 +832,37 @@ pub unsafe extern "C" fn msb_volume_fs_write_stream_close(
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
         let entry = take_volume_write_stream(stream_handle)?;
+        // Construct the guard synchronously before creating the async block so
+        // dropping the future even before its first poll (e.g., an already-
+        // triggered cancel token) still cancels `entry.abort`.
+        let mut cancel_if_dropped = CancelAbortOnDrop(Some(entry.abort.clone()));
         Ok(Box::pin(async move {
-            let mut guard = entry.lock().await;
+            let mut guard = entry.state.lock().await;
             let sink = guard
                 .take()
                 .ok_or_else(|| FfiError::invalid_handle(stream_handle))?;
+            cancel_if_dropped.disarm();
             drop(guard);
             sink.close().await?;
             Ok(r#"{"ok":true}"#.to_string())
         }))
+    })
+}
+
+/// Abort an unfinalized volume write stream, cancelling any outstanding write
+/// and dropping its handle without waiting for upload completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_volume_fs_write_stream_abort(
+    stream_handle: Handle,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run(buf, buf_len, || {
+        if let Some(entry) = remove_volume_write_stream(stream_handle) {
+            entry.abort.cancel();
+            drop(entry);
+        }
+        Ok(r#"{"ok":true}"#.to_string())
     })
 }
 
@@ -729,27 +886,33 @@ fn local_operation(
             .map_err(|error| LocalOperationError::at(error, path))?;
         let destination = checked_local_path(&root, op, dst, clean_dst)
             .map_err(|error| LocalOperationError::at(error, dst))?;
-        if op == "rename" {
-            ensure_not_volume_root(&source, "rename")
-                .map_err(|error| LocalOperationError::at(error, path))?;
-            ensure_not_volume_root(&destination, "rename")
-                .map_err(|error| LocalOperationError::at(error, dst))?;
-        }
-        // Attribute a missing source before creating parents or touching either side.
-        if let Err(error) = root.dir.symlink_metadata(&source) {
-            let error = go_io_error(&root, &source, error, false);
-            return Err(LocalOperationError::from_io(error, path));
-        }
-        root.ensure_parent(&destination).map_err(|error| {
-            LocalOperationError::at(local_side_error(&root, &destination, error, true), dst)
-        })?;
         if op == "copy" {
-            root.dir
-                .copy(&source, &root.dir, &destination)
+            // Validate and open the source before creating destination parents,
+            // then open the destination without truncation and copy through
+            // both open handles so same-file aliases cannot be truncated.
+            let mut source_file = root.open_copy_source(&source).map_err(|error| {
+                LocalOperationError::from_io(go_io_error(&root, &source, error, false), path)
+            })?;
+            root.ensure_parent(&destination).map_err(|error| {
+                LocalOperationError::at(local_side_error(&root, &destination, error, true), dst)
+            })?;
+            root.copy_from_open(&mut source_file, &destination)
                 .map_err(|error| {
                     LocalOperationError::from_io(go_io_error(&root, &destination, error, true), dst)
                 })?;
         } else {
+            ensure_not_volume_root(&source, "rename")
+                .map_err(|error| LocalOperationError::at(error, path))?;
+            ensure_not_volume_root(&destination, "rename")
+                .map_err(|error| LocalOperationError::at(error, dst))?;
+            // Attribute a missing source before creating parents or touching either side.
+            if let Err(error) = root.dir.symlink_metadata(&source) {
+                let error = go_io_error(&root, &source, error, false);
+                return Err(LocalOperationError::from_io(error, path));
+            }
+            root.ensure_parent(&destination).map_err(|error| {
+                LocalOperationError::at(local_side_error(&root, &destination, error, true), dst)
+            })?;
             root.dir
                 .rename(&source, &root.dir, &destination)
                 .map_err(|error| {
@@ -826,10 +989,18 @@ fn local_operation(
             for entry in dir {
                 let entry = entry.map_err(|error| go_io_error(&root, &path, error, false))?;
                 let entry_name = entry.file_name();
+                let Some(entry_name) = entry_name.to_str() else {
+                    return Err(LocalOperationError::at(
+                        MicrosandboxError::InvalidConfig(
+                            "volume directory contains a non-UTF-8 entry name".into(),
+                        ),
+                        request_path,
+                    ));
+                };
                 let entry_path = if base == "/" {
-                    format!("/{}", entry_name.to_string_lossy())
+                    format!("/{entry_name}")
                 } else {
-                    format!("{base}/{}", entry_name.to_string_lossy())
+                    format!("{base}/{entry_name}")
                 };
                 match entry.metadata() {
                     Ok(metadata) => entries.push(metadata_to_entry(&entry_path, &metadata)),
@@ -860,6 +1031,39 @@ fn local_operation(
             Err(MicrosandboxError::InvalidConfig("unknown local volume fs operation".into()).into())
         }
     }
+}
+
+#[cfg(feature = "local")]
+fn write_local_file_bytes(
+    file: &mut std::fs::File,
+    data: &[u8],
+    abort: &CancellationToken,
+) -> Result<(), (usize, std::io::Error)> {
+    let mut written = 0usize;
+    while written < data.len() {
+        if abort.is_cancelled() {
+            return Err((
+                written,
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "write stream aborted"),
+            ));
+        }
+        let end = (written + STREAM_CHUNK_SIZE).min(data.len());
+        match file.write(&data[written..end]) {
+            Ok(0) => {
+                return Err((
+                    written,
+                    std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err((written, error)),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "local")]
@@ -1690,6 +1894,11 @@ mod tests {
     }
 
     #[cfg(feature = "local")]
+    fn abort_local_write_stream(handle: u64) -> Result<Value, Value> {
+        call_stream_ffi(|buf, len| unsafe { msb_volume_fs_write_stream_abort(handle, buf, len) })
+    }
+
+    #[cfg(feature = "local")]
     #[test]
     fn local_volume_stream_round_trip_large_file() {
         let (_temp, root) = local_root();
@@ -1769,6 +1978,24 @@ mod tests {
         );
         assert_eq!(
             write_local_write_stream(write_handle, b"late").unwrap_err()["kind"],
+            "invalid_handle"
+        );
+
+        let aborted_handle = open_local_write_stream(&root, "aborted.txt", "aborted.txt").unwrap();
+        assert_eq!(
+            abort_local_write_stream(aborted_handle).unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            abort_local_write_stream(aborted_handle).unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            write_local_write_stream(aborted_handle, b"late").unwrap_err()["kind"],
+            "invalid_handle"
+        );
+        assert_eq!(
+            close_local_write_stream(aborted_handle).unwrap_err()["kind"],
             "invalid_handle"
         );
     }
@@ -1874,5 +2101,62 @@ mod tests {
         assert_eq!(error["message"], "unknown volume fs operation");
         assert!(out.is_null());
         assert_eq!(length, 0);
+    }
+
+    #[cfg(all(feature = "local", unix))]
+    #[test]
+    fn write_local_file_bytes_reports_partial_progress_on_broken_pipe() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let reader_thread = std::thread::spawn(move || {
+            // Drain one 64 KiB chunk so the first write completes regardless of
+            // OS pipe capacity and a subsequent chunk hits EPIPE.
+            let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+            let _ = reader.read_exact(&mut buf);
+            drop(reader);
+        });
+
+        let payload = vec![b'x'; 512 * 1024];
+        let abort = CancellationToken::new();
+        let (written, err) = write_local_file_bytes(&mut writer, &payload, &abort)
+            .expect_err("expected broken pipe after partial write");
+        reader_thread.join().unwrap();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            written > 0 && written < payload.len(),
+            "expected partial write count in (0, {}), got {written}",
+            payload.len()
+        );
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn precanceled_write_stream_close_signals_abort_before_first_poll() {
+        let (_temp, root) = local_root();
+        let handle = open_local_write_stream(&root, "precanceled.txt", "precanceled.txt").unwrap();
+        let entry = get_volume_write_stream(handle)
+            .unwrap_or_else(|error| panic!("missing write stream handle: {}", error.message));
+        // Hold the mutex so Close would block if polled, and pre-trigger the
+        // cancel token so run_c drops the close future before its first poll.
+        let _active_writer_guard = entry.state.blocking_lock();
+        let cancel = unsafe { crate::msb_cancel_alloc() };
+        unsafe { crate::msb_cancel_trigger(cancel) };
+
+        let err = call_stream_ffi(|buf, len| unsafe {
+            msb_volume_fs_write_stream_close(cancel, handle, buf, len)
+        })
+        .unwrap_err();
+        assert_eq!(err["kind"], "cancelled");
+        assert!(
+            entry.abort.is_cancelled(),
+            "pre-canceled Close must still cancel entry.abort on drop"
+        );
     }
 }

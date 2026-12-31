@@ -23,6 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 #[cfg(feature = "cloud")]
 use tokio::task::JoinHandle;
+#[cfg(feature = "cloud")]
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Context;
 use crate::{
@@ -87,7 +89,17 @@ impl VolumeFsReadStream {
     }
 }
 
+#[cfg(feature = "cloud")]
+pub(crate) enum CloudUploadChunk {
+    Data(Bytes),
+    Finish,
+}
+
 /// A streaming writer for local files or Cloud HTTP request bodies.
+///
+/// Call [`close`](Self::close) to flush and finalize the write. Dropping a
+/// cloud sink without calling [`close`](Self::close) aborts the in-flight
+/// upload task instead of finalizing a partial or 0-byte `PUT`.
 pub struct VolumeFsWriteSink {
     inner: VolumeFsWriteSinkInner,
 }
@@ -97,8 +109,8 @@ enum VolumeFsWriteSinkInner {
     Local(tokio::fs::File),
     #[cfg(feature = "cloud")]
     Cloud {
-        tx: mpsc::Sender<Bytes>,
-        completion: JoinHandle<MicrosandboxResult<()>>,
+        tx: Option<mpsc::Sender<CloudUploadChunk>>,
+        completion: Option<AbortOnDropHandle<MicrosandboxResult<()>>>,
     },
 }
 
@@ -114,11 +126,14 @@ impl VolumeFsWriteSink {
     /// Construct from a channel-backed cloud upload.
     #[cfg(feature = "cloud")]
     pub(crate) fn from_channel(
-        tx: mpsc::Sender<Bytes>,
+        tx: mpsc::Sender<CloudUploadChunk>,
         completion: JoinHandle<MicrosandboxResult<()>>,
     ) -> Self {
         Self {
-            inner: VolumeFsWriteSinkInner::Cloud { tx, completion },
+            inner: VolumeFsWriteSinkInner::Cloud {
+                tx: Some(tx),
+                completion: Some(AbortOnDropHandle::new(completion)),
+            },
         }
     }
 }
@@ -335,28 +350,56 @@ impl VolumeFsWriteSink {
                 Ok(())
             }
             #[cfg(feature = "cloud")]
-            VolumeFsWriteSinkInner::Cloud { tx, .. } => tx
-                .send(Bytes::copy_from_slice(data.as_ref()))
+            VolumeFsWriteSinkInner::Cloud { tx, .. } => {
+                let Some(tx) = tx.as_ref() else {
+                    return Err(crate::MicrosandboxError::Custom(
+                        "cloud upload closed".into(),
+                    ));
+                };
+                tx.send(CloudUploadChunk::Data(Bytes::copy_from_slice(
+                    data.as_ref(),
+                )))
                 .await
-                .map_err(|_| crate::MicrosandboxError::Custom("cloud upload closed".into())),
+                .map_err(|_| crate::MicrosandboxError::Custom("cloud upload closed".into()))
+            }
         }
     }
 
     /// Flush and close the file.
-    pub async fn close(self) -> MicrosandboxResult<()> {
-        match self.inner {
+    pub async fn close(mut self) -> MicrosandboxResult<()> {
+        #[cfg(not(any(feature = "local", feature = "cloud")))]
+        match self.inner {}
+        #[cfg(any(feature = "local", feature = "cloud"))]
+        match &mut self.inner {
             #[cfg(feature = "local")]
-            VolumeFsWriteSinkInner::Local(mut file) => {
+            VolumeFsWriteSinkInner::Local(file) => {
                 file.flush().await?;
                 Ok(())
             }
             #[cfg(feature = "cloud")]
             VolumeFsWriteSinkInner::Cloud { tx, completion } => {
-                drop(tx);
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(CloudUploadChunk::Finish).await;
+                }
+                let Some(completion) = completion.take() else {
+                    return Ok(());
+                };
                 completion.await.map_err(|error| {
                     crate::MicrosandboxError::Custom(format!("cloud upload task failed: {error}"))
                 })?
             }
+        }
+    }
+}
+
+impl Drop for VolumeFsWriteSink {
+    fn drop(&mut self) {
+        #[cfg(feature = "cloud")]
+        if let VolumeFsWriteSinkInner::Cloud { completion, tx } = &mut self.inner {
+            // Abort the upload task before dropping the channel so an unclosed
+            // sink never finalizes an empty or partial PUT.
+            drop(completion.take());
+            drop(tx.take());
         }
     }
 }
@@ -584,8 +627,9 @@ pub(crate) mod local {
         with_root(local, name, move |root| {
             let source = root.resolve(&from)?;
             let destination = root.resolve(&to)?;
+            let mut source_file = root.open_copy_source(&source)?;
             root.ensure_parent(&destination)?;
-            root.dir.copy(source, &root.dir, destination)?;
+            root.copy_from_open(&mut source_file, &destination)?;
             Ok(())
         })
         .await
@@ -1216,6 +1260,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(moved.join("report")).unwrap(), b"inside");
+    }
+
+    #[tokio::test]
+    async fn copy_preserves_same_file_and_rejects_directory_before_creating_parents() {
+        let (_temp, backend) = local_backend().await;
+        let root = backend.volume_path("vol");
+        local::write(&backend, "vol", "data", b"keep me")
+            .await
+            .unwrap();
+        local::mkdir(&backend, "vol", "dir").await.unwrap();
+
+        local::copy(&backend, "vol", "data", "data").await.unwrap();
+        assert_eq!(std::fs::read(root.join("data")).unwrap(), b"keep me");
+
+        // Destination with a missing parent and `..` resolves back to `data`
+        // only after ensure_parent creates `missing`; open-handle comparison
+        // must still recognize the same file without truncating it.
+        local::copy(&backend, "vol", "data", "missing/../data")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("data")).unwrap(), b"keep me");
+
+        std::fs::hard_link(root.join("data"), root.join("hardlink")).unwrap();
+        local::copy(&backend, "vol", "data", "hardlink")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("data")).unwrap(), b"keep me");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("data", root.join("symlink")).unwrap();
+            local::copy(&backend, "vol", "data", "symlink")
+                .await
+                .unwrap();
+            local::copy(&backend, "vol", "symlink", "data")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(root.join("data")).unwrap(), b"keep me");
+
+            // Read-only same-file copy remains a no-op instead of failing EACCES.
+            use std::os::unix::fs::PermissionsExt;
+            let ro_path = root.join("readonly");
+            std::fs::write(&ro_path, b"immutable").unwrap();
+            std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            local::copy(&backend, "vol", "readonly", "readonly")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&ro_path).unwrap(), b"immutable");
+            std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            // Overwriting a 0644 destination with a 0600 source applies 0600.
+            let secret_src = root.join("secret.txt");
+            let open_dst = root.join("public.txt");
+            std::fs::write(&secret_src, b"secret").unwrap();
+            std::fs::set_permissions(&secret_src, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&open_dst, b"old").unwrap();
+            std::fs::set_permissions(&open_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+            local::copy(&backend, "vol", "secret.txt", "public.txt")
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&open_dst).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            let src_path = CString::new(root.join("data").to_str().unwrap()).unwrap();
+            let attr_name = CString::new("user.msb_copy_test").unwrap();
+            let attr_val = b"preserved";
+            let rc = unsafe {
+                libc::setxattr(
+                    src_path.as_ptr(),
+                    attr_name.as_ptr(),
+                    attr_val.as_ptr().cast(),
+                    attr_val.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "setxattr failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            local::copy(&backend, "vol", "data", "copied-with-xattr")
+                .await
+                .unwrap();
+            let dst_path = CString::new(root.join("copied-with-xattr").to_str().unwrap()).unwrap();
+            let mut buf = [0u8; 32];
+            let len = unsafe {
+                libc::getxattr(
+                    dst_path.as_ptr(),
+                    attr_name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(len as usize, attr_val.len());
+            assert_eq!(&buf[..attr_val.len()], attr_val);
+        }
+
+        let err = local::copy(&backend, "vol", "dir", "new/target")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::MicrosandboxError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory),
+            "unexpected copy-directory error: {err:?}"
+        );
+        assert!(!root.join("new").exists());
     }
 
     async fn local_backend() -> (tempfile::TempDir, LocalContext) {

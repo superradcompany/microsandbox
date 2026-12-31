@@ -169,6 +169,7 @@ char * provider_call_msb_volume_fs_read_stream_close(msb_library *library, uint6
 char * provider_call_msb_volume_fs_write_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_volume_fs_write_stream_write(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_volume_fs_write_stream_close(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
+char * provider_call_msb_volume_fs_write_stream_abort(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_read_stream_recv(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_read_stream_close(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len);

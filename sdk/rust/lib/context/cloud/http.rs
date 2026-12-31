@@ -683,7 +683,7 @@ pub(super) fn volume_download_stream(
             )),
         }
     });
-    Box::pin(stream)
+    Box::pin(stream.fuse())
 }
 
 /// Parse a JSON response into `T`, mapping HTTP errors to typed
