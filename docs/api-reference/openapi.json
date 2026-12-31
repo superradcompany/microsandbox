@@ -87,7 +87,13 @@
         "summary": "List sandboxes",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List sandboxes (API Key) - Microsandbox",
+            "description": "List the organization's sandboxes with cursor pagination and optional label filtering. Authenticated with an organization API key."
+          }
+        }
       },
       "post": {
         "description": "Create a sandbox, optionally start it immediately, and optionally wait until it is ready.",
@@ -248,7 +254,13 @@
         "summary": "Create a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a sandbox (API Key) - Microsandbox",
+            "description": "Create a sandbox, optionally start it immediately, and optionally wait until it is ready. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}": {
@@ -320,7 +332,13 @@
         "summary": "Delete a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a sandbox by name (API Key) - Microsandbox",
+            "description": "Delete a sandbox selected by its organization-scoped name. Resource cleanup continues asynchronously. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve one sandbox by its organization-scoped name.",
@@ -390,7 +408,13 @@
         "summary": "Get a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a sandbox by name (API Key) - Microsandbox",
+            "description": "Retrieve one sandbox by its organization-scoped name. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/restart": {
@@ -563,7 +587,13 @@
         "summary": "Restart a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Restart a sandbox by name (API Key) - Microsandbox",
+            "description": "Restart a running sandbox, selected by its organization-scoped name, in place on the worker that runs it. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/start": {
@@ -716,7 +746,13 @@
         "summary": "Start a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Start a sandbox by name (API Key) - Microsandbox",
+            "description": "Start a sandbox selected by its organization-scoped name. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/stop": {
@@ -822,7 +858,13 @@
         "summary": "Stop a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Stop a sandbox by name (API Key) - Microsandbox",
+            "description": "Stop a running sandbox selected by its organization-scoped name. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}": {
@@ -895,7 +937,13 @@
         "summary": "Delete a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a sandbox (API Key) - Microsandbox",
+            "description": "Delete a sandbox. Resource cleanup continues asynchronously. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve one sandbox by its unique identifier.",
@@ -966,7 +1014,13 @@
         "summary": "Get a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a sandbox (API Key) - Microsandbox",
+            "description": "Retrieve one sandbox by its unique identifier. Authenticated with an organization API key."
+          }
+        }
       },
       "patch": {
         "description": "Rename a sandbox, save next-start resources, or change secrets. Submit one kind of change per request. Resource edits require created or stopped status; disk growth is supported only before the first start. Secrets honor the requested live or next-start policy and return a modification plan.",
@@ -1101,7 +1155,13 @@
         "summary": "Update a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Update a sandbox (API Key) - Microsandbox",
+            "description": "Rename a sandbox, save next-start resources, or change secrets. Submit one kind of change per request. Authenticated with an organization API key."
+          }
+        }
       },
       "put": {
         "deprecated": true,
@@ -1237,7 +1297,13 @@
         "summary": "Accept a sandbox configuration modification",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Accept a sandbox configuration modification (API Key)",
+            "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/metrics": {
@@ -1371,7 +1437,14 @@
         "summary": "Get sandbox metrics",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "description": "Get sandbox metrics via GET /v1/sandboxes/{sandbox_id}/metrics on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get sandbox metrics (API Key) - Microsandbox",
+            "description": "Get sandbox metrics via GET /v1/sandboxes/{sandbox_id}/metrics on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/plan": {
@@ -1498,7 +1571,13 @@
         "summary": "Plan a sandbox secret modification",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Plan a sandbox secret modification (API Key) - Microsandbox",
+            "description": "Classify a secret change against the sandbox without applying it. The request carries no secret value. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/restart": {
@@ -1672,7 +1751,13 @@
         "summary": "Restart a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Restart a sandbox (API Key) - Microsandbox",
+            "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/start": {
@@ -1826,7 +1911,13 @@
         "summary": "Start a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Start a sandbox (API Key) - Microsandbox",
+            "description": "Start a sandbox and optionally wait until it is running. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/stop": {
@@ -1933,7 +2024,13 @@
         "summary": "Stop a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Stop a sandbox (API Key) - Microsandbox",
+            "description": "Stop a running sandbox. Authenticated with an organization API key. Microsandbox Cloud POST /v1/sandboxes/{sandbox_id}/stop reference."
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/volumes": {
@@ -2008,7 +2105,14 @@
         "summary": "List mounted volumes",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "description": "List mounted volumes via GET /v1/sandboxes/{sandbox_id}/volumes on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List mounted volumes (API Key) - Microsandbox",
+            "description": "List mounted volumes via GET /v1/sandboxes/{sandbox_id}/volumes on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/sandboxes/snapshot-candidates": {
@@ -2073,7 +2177,13 @@
         "summary": "List snapshot candidates",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshot candidates (API Key) - Microsandbox",
+            "description": "List persistent, stopped sandboxes supported by the current disk snapshot policy. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/snapshot-operations": {
@@ -2147,7 +2257,13 @@
         "summary": "List snapshot operations",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshot operations (API Key) - Microsandbox",
+            "description": "List asynchronous snapshot operations requested by this organization. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/snapshot-operations/{operation_id}": {
@@ -2220,7 +2336,13 @@
         "summary": "Get a snapshot operation",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot operation (API Key) - Microsandbox",
+            "description": "Poll an asynchronous snapshot operation. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/snapshots": {
@@ -2285,7 +2407,13 @@
         "summary": "List snapshots",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshots (API Key) - Microsandbox",
+            "description": "List the organization's managed disk snapshots. Authenticated with an organization API key."
+          }
+        }
       },
       "post": {
         "description": "Create a managed or host-volume disk snapshot asynchronously.",
@@ -2398,7 +2526,13 @@
         "summary": "Create a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a snapshot (API Key) - Microsandbox",
+            "description": "Create a managed or host-volume disk snapshot asynchronously. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/snapshots/by-name/{name}": {
@@ -2470,7 +2604,13 @@
         "summary": "Delete a snapshot by name",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a snapshot by name (API Key) - Microsandbox",
+            "description": "Delete a managed disk snapshot by its organization-unique name. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve a managed disk snapshot by its organization-unique name.",
@@ -2540,7 +2680,13 @@
         "summary": "Get a snapshot by name",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot by name (API Key) - Microsandbox",
+            "description": "Retrieve a managed disk snapshot by its organization-unique name. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/snapshots/{snapshot_id}": {
@@ -2613,7 +2759,13 @@
         "summary": "Delete a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a snapshot (API Key) - Microsandbox",
+            "description": "Delete a managed disk snapshot by its immutable identifier. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve a managed disk snapshot by its immutable identifier.",
@@ -2684,7 +2836,13 @@
         "summary": "Get a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot (API Key) - Microsandbox",
+            "description": "Retrieve a managed disk snapshot by its immutable identifier. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes": {
@@ -2731,7 +2889,13 @@
         "summary": "List volumes",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List volumes (API Key) - Microsandbox",
+            "description": "List persistent volumes available to the organization, including current usage. Authenticated with an organization API key."
+          }
+        }
       },
       "post": {
         "description": "Create a named persistent volume with optional capacity and labels.",
@@ -2817,7 +2981,13 @@
         "summary": "Create a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a volume (API Key) - Microsandbox",
+            "description": "Create a named persistent volume with optional capacity and labels. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/by-name/{name}": {
@@ -2906,7 +3076,13 @@
         "summary": "Delete a volume by name",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a volume by name (API Key) - Microsandbox",
+            "description": "Schedule an unused named volume for deletion by its organization-scoped name. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve one named persistent volume by its organization-scoped name, including current usage.",
@@ -2976,7 +3152,13 @@
         "summary": "Get a volume by name",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a volume by name (API Key) - Microsandbox",
+            "description": "Retrieve one named persistent volume by its organization-scoped name, including current usage. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/default": {
@@ -3029,7 +3211,14 @@
         "summary": "Get the default volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get the default volume via GET /v1/volumes/default on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get the default volume (API Key) - Microsandbox",
+            "description": "Get the default volume via GET /v1/volumes/default on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}": {
@@ -3119,7 +3308,13 @@
         "summary": "Delete a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a volume (API Key) - Microsandbox",
+            "description": "Schedule an unused named volume for deletion. Authenticated with an organization API key."
+          }
+        }
       },
       "get": {
         "description": "Retrieve one persistent volume by its UUID, including current usage.",
@@ -3207,7 +3402,13 @@
         "summary": "Get a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a volume (API Key) - Microsandbox",
+            "description": "Retrieve one persistent volume by its UUID, including current usage. Authenticated with an organization API key."
+          }
+        }
       },
       "patch": {
         "description": "Update a named volume's capacity limit or labels.",
@@ -3322,7 +3523,13 @@
         "summary": "Update a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Update a volume (API Key) - Microsandbox",
+            "description": "Update a named volume's capacity limit or labels. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files": {
@@ -3459,7 +3666,14 @@
         "summary": "Delete a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Delete a file or directory via DELETE /v1/volumes/{id}/files on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a file or directory (API Key) - Microsandbox",
+            "description": "Delete a file or directory via DELETE /v1/volumes/{id}/files on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       },
       "get": {
         "operationId": "list_directory_contents",
@@ -3582,7 +3796,14 @@
         "summary": "List directory contents",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "List directory contents via GET /v1/volumes/{id}/files on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List directory contents (API Key) - Microsandbox",
+            "description": "List directory contents via GET /v1/volumes/{id}/files on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/content": {
@@ -3707,7 +3928,14 @@
         "summary": "Read a file",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Read a file via GET /v1/volumes/{id}/files/content on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Read a file (API Key) - Microsandbox",
+            "description": "Read a file via GET /v1/volumes/{id}/files/content on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       },
       "put": {
         "operationId": "write",
@@ -3840,7 +4068,14 @@
         "summary": "Write a file",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Write a file via PUT /v1/volumes/{id}/files/content on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Write a file (API Key) - Microsandbox",
+            "description": "Write a file via PUT /v1/volumes/{id}/files/content on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/copy": {
@@ -3966,7 +4201,14 @@
         "summary": "Copy a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Copy a file or directory via POST /v1/volumes/{id}/files/copy on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Copy a file or directory (API Key) - Microsandbox",
+            "description": "Copy a file or directory via POST /v1/volumes/{id}/files/copy on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/exists": {
@@ -4091,7 +4333,14 @@
         "summary": "Check if a file exists",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Check if a file exists via GET /v1/volumes/{id}/files/exists on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Check if a file exists (API Key) - Microsandbox",
+            "description": "Check if a file exists via GET /v1/volumes/{id}/files/exists on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/mkdir": {
@@ -4217,7 +4466,14 @@
         "summary": "Create a directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Create a directory via POST /v1/volumes/{id}/files/mkdir on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a directory (API Key) - Microsandbox",
+            "description": "Create a directory via POST /v1/volumes/{id}/files/mkdir on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/rename": {
@@ -4343,7 +4599,14 @@
         "summary": "Move a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Move a file or directory via POST /v1/volumes/{id}/files/rename on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Move a file or directory (API Key) - Microsandbox",
+            "description": "Move a file or directory via POST /v1/volumes/{id}/files/rename on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/stat": {
@@ -4468,7 +4731,14 @@
         "summary": "Get file details",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get file details via GET /v1/volumes/{id}/files/stat on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get file details (API Key) - Microsandbox",
+            "description": "Get file details via GET /v1/volumes/{id}/files/stat on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/volumes/{id}/metrics": {
@@ -4602,7 +4872,14 @@
         "summary": "Get volume metrics",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get volume metrics via GET /v1/volumes/{id}/metrics on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get volume metrics (API Key) - Microsandbox",
+            "description": "Get volume metrics via GET /v1/volumes/{id}/metrics on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/quotas": {
@@ -4663,7 +4940,13 @@
         "summary": "Get quota usage",
         "tags": [
           "Quotas"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get quota usage (API Key) - Microsandbox",
+            "description": "Return current resource usage, plan limits, and organization-specific quota overrides. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing": {
@@ -4706,7 +4989,14 @@
         "summary": "Get billing summary",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "Get billing summary via GET /v1/billing on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get billing summary (API Key) - Microsandbox",
+            "description": "Get billing summary via GET /v1/billing on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/invoices": {
@@ -4752,7 +5042,14 @@
         "summary": "List invoices",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "List invoices via GET /v1/billing/invoices on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List invoices (API Key) - Microsandbox",
+            "description": "List invoices via GET /v1/billing/invoices on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/invoices/{invoice_id}": {
@@ -4823,7 +5120,14 @@
         "summary": "Get an invoice",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "Get an invoice via GET /v1/billing/invoices/{invoice_id} on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get an invoice (API Key) - Microsandbox",
+            "description": "Get an invoice via GET /v1/billing/invoices/{invoice_id} on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/plans": {
@@ -4869,7 +5173,14 @@
         "summary": "List billing plans",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "List billing plans via GET /v1/billing/plans on the Microsandbox Cloud API with an organization API key.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List billing plans (API Key) - Microsandbox",
+            "description": "List billing plans via GET /v1/billing/plans on the Microsandbox Cloud API with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/usage": {
@@ -4933,7 +5244,13 @@
         "summary": "Get a usage summary",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a usage summary (API Key) - Microsandbox",
+            "description": "Return the upcoming invoice preview and recorded usage costs from the billing provider. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/usage/sandbox": {
@@ -4977,7 +5294,13 @@
         "summary": "Get per-sandbox usage",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get per-sandbox usage (API Key) - Microsandbox",
+            "description": "Return billable usage grouped by sandbox for a selected UTC time range. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/billing/usage/storage": {
@@ -5021,7 +5344,13 @@
         "summary": "Get per-volume storage usage",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get per-volume storage usage (API Key) - Microsandbox",
+            "description": "Return persistent storage usage grouped by volume for a selected UTC time range. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/events": {
@@ -5130,7 +5459,13 @@
         "summary": "List audit events",
         "tags": [
           "Audit events"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List audit events (API Key) - Microsandbox",
+            "description": "List audit events for the organization with cursor pagination and optional filters. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/events/{event_id}": {
@@ -5203,7 +5538,13 @@
         "summary": "Get an audit event",
         "tags": [
           "Audit events"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get an audit event (API Key) - Microsandbox",
+            "description": "Retrieve one audit event by its identifier. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/me/org": {
@@ -5247,7 +5588,13 @@
         "summary": "Get the current organization",
         "tags": [
           "Organization"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get the current organization (API Key) - Microsandbox",
+            "description": "Returns the organization associated with the current credential. Authenticated with an organization API key."
+          }
+        }
       }
     },
     "/v1/members": {
@@ -5312,7 +5659,13 @@
         "summary": "List organization members",
         "tags": [
           "Members"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List organization members (API Key) - Microsandbox",
+            "description": "List organization members and their roles with cursor pagination. Authenticated with an organization API key."
+          }
+        }
       }
     }
   },

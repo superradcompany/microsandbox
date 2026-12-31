@@ -332,6 +332,97 @@ OPERATION_ID_OVERRIDES = {
 }
 
 
+# Concise SEO page titles for endpoints whose OpenAPI summary exceeds ~42 chars
+# so Mintlify's rendered <title> stays under 60 characters without altering the
+# OpenAPI summary (which controls generated URL slugs).
+SEO_TITLE_OVERRIDES = {
+    ("GET", "/v1/orgs/{slug}/billing/usage"): "Get upcoming invoice preview",
+    ("GET", "/v1/orgs/{slug}/billing/wallet"): "Get billing wallet status",
+    ("GET", "/v1/orgs/{slug}/billing/wallet/activity"): "List wallet invoice activity",
+    ("PUT", "/v1/orgs/{slug}/billing/wallet/auto-top-up"): "Update wallet auto top-up",
+    ("POST", "/v1/orgs/{slug}/billing/wallet/top-ups"): "Purchase billing wallet credits",
+    ("GET", "/v1/orgs/{slug}/webhooks"): "Get webhook delivery status",
+    ("POST", "/v1/orgs/{slug}/webhooks/activate"): "Activate organization webhooks",
+    ("GET", "/v1/orgs/{slug}/webhooks/endpoints"): "List webhook endpoints",
+    ("DELETE", "/v1/orgs/{slug}/webhooks/endpoints/{id}"): "Delete a webhook endpoint",
+    ("GET", "/v1/orgs/{slug}/webhooks/event-types/{event_type}/sample"): "Get webhook event sample",
+    ("GET", "/v1/orgs/{slug}/webhooks/messages/{id}"): "Get webhook message payload",
+    ("GET", "/v1/orgs/{slug}/metrics-export"): "Get organization metrics export",
+    ("POST", "/v1/sandboxes/{sandbox_id}/modify"): "Accept sandbox config modification",
+    ("POST", "/v1/orgs/{slug}/sandboxes/{sandbox_id}/modify"): "Accept sandbox config modification",
+    ("GET", "/v1/orgs/{slug}/sandboxes/snapshot-candidates"): "List snapshot-eligible sandboxes",
+}
+
+
+def _fit_description(text: str, *, max_len: int = 155) -> str:
+    """Trim text cleanly at a word boundary to fit meta description bounds."""
+    cleaned = " ".join(text.split()).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    if not cut.endswith("."):
+        cut += "."
+    return cut
+
+
+def enrich_seo_metadata(paths: dict, audience_name: str) -> None:
+    """Attach unique Mintlify x-mint title and description metadata to each endpoint.
+
+    Preserves each operation's `summary` verbatim so generated URL slugs stay stable,
+    while eliminating duplicate titles/descriptions and missing meta descriptions
+    between organization API key and personal access token references.
+    """
+    is_personal = audience_name == "personal"
+    title_tag = "Personal Token" if is_personal else "API Key"
+    auth_phrase = (
+        "with a personal access token"
+        if is_personal
+        else "with an organization API key"
+    )
+    auth_sentence = f"Authenticated {auth_phrase}."
+
+    for path, operations in paths.items():
+        for method, op in operations.items():
+            if not isinstance(op, dict):
+                continue
+            summary = (op.get("summary") or f"{method.upper()} {path}").strip()
+            base_title = SEO_TITLE_OVERRIDES.get((method.upper(), path), summary)
+            og_title = f"{base_title} ({title_tag}) - Microsandbox"
+            if len(og_title) > 60:
+                og_title = f"{base_title} ({title_tag})"
+            if len(og_title) > 60:
+                trimmed = base_title[: 60 - len(f" ({title_tag})")].rsplit(" ", 1)[0]
+                og_title = f"{trimmed} ({title_tag})"
+
+            raw_desc = " ".join((op.get("description") or "").split()).strip()
+            if not raw_desc:
+                synthesized = (
+                    f"{summary} via {method.upper()} {path} on the Microsandbox "
+                    f"Cloud API {auth_phrase}."
+                )
+                op["description"] = synthesized
+                meta_desc = _fit_description(synthesized)
+            else:
+                first_sentence = raw_desc.rstrip(".") + "."
+                if len(first_sentence) + 1 + len(auth_sentence) <= 155:
+                    meta_desc = f"{first_sentence} {auth_sentence}"
+                else:
+                    budget = 155 - len(auth_sentence) - 1
+                    meta_desc = f"{_fit_description(first_sentence, max_len=budget)} {auth_sentence}"
+
+            if len(meta_desc) < 70:
+                meta_desc = _fit_description(
+                    f"{meta_desc} Microsandbox Cloud {method.upper()} {path} reference."
+                )
+
+            x_mint = copy.deepcopy(op.get("x-mint") or {})
+            metadata = dict(x_mint.get("metadata") or {})
+            metadata["og:title"] = og_title
+            metadata["description"] = meta_desc
+            x_mint["metadata"] = metadata
+            op["x-mint"] = x_mint
+
+
 def qualify_operation_ids(paths: dict) -> None:
     """Assign stable IDs and reject missing or duplicate IDs before publishing."""
     seen = {}
@@ -444,6 +535,7 @@ def curate(spec: dict, *, server_url: str, audience_name: str) -> dict:
             paths[path] = kept
 
     qualify_operation_ids(paths)
+    enrich_seo_metadata(paths, audience_name)
 
     # The shared generic must never leak into the published contract: its item
     # type is whichever instantiation utoipa registered, not the endpoint's.
