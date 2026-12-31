@@ -57,40 +57,59 @@ class OperationIdTests(unittest.TestCase):
         personal_paths = {
             "/v1/orgs/{slug}/events": {
                 "get": {"summary": "List audit events", "description": ""}
-            }
+            },
+            "/v1/users/me": {
+                "delete": {
+                    "summary": "Delete your account",
+                    "description": "Requires password or TOTP confirmation. Blocked if sole owner.",
+                }
+            },
         }
         sync.enrich_seo_metadata(org_paths, "organization")
         sync.enrich_seo_metadata(personal_paths, "personal")
 
-        org_meta = org_paths["/v1/events"]["get"]["x-mint"]["metadata"]
-        personal_meta = personal_paths["/v1/orgs/{slug}/events"]["get"]["x-mint"]["metadata"]
-        self.assertNotEqual(org_meta["og:title"], personal_meta["og:title"])
-        self.assertNotEqual(org_meta["description"], personal_meta["description"])
-        self.assertLessEqual(len(org_meta["og:title"]), 60)
-        self.assertLessEqual(len(personal_meta["og:title"]), 60)
-        self.assertGreaterEqual(len(org_meta["description"]), 70)
-        self.assertLessEqual(len(org_meta["description"]), 160)
+        org_op = org_paths["/v1/events"]["get"]
+        personal_op = personal_paths["/v1/orgs/{slug}/events"]["get"]
+        delete_op = personal_paths["/v1/users/me"]["delete"]
+
+        self.assertNotEqual(
+            org_op["x-mint"]["metadata"]["og:title"],
+            personal_op["x-mint"]["metadata"]["og:title"],
+        )
+        self.assertNotEqual(org_op["description"], personal_op["description"])
+        self.assertLessEqual(len(org_op["x-mint"]["metadata"]["og:title"]), 60)
+        self.assertLessEqual(len(personal_op["x-mint"]["metadata"]["og:title"]), 60)
+        self.assertIn("organization API key.", org_op["description"])
+        self.assertIn("personal access token.", personal_op["description"])
+        self.assertIn("Requires password or TOTP confirmation.", delete_op["description"])
+        self.assertNotIn("description", delete_op["x-mint"]["metadata"])
 
     def test_checked_in_references_have_complete_unique_seo_metadata(self):
         seen_titles = {}
         seen_descriptions = {}
-        for name in ("openapi.json", "openapi.personal.json"):
+        for name, expected_auth in (
+            ("openapi.json", "Authenticated with an organization API key."),
+            ("openapi.personal.json", "Authenticated with a personal access token."),
+        ):
             spec = json.loads((sync.REPO / "docs/api-reference" / name).read_text())
             for path, ops in spec["paths"].items():
                 for method, op in ops.items():
                     if not isinstance(op, dict):
                         continue
                     route = f"{name}:{method.upper()} {path}"
-                    self.assertTrue((op.get("description") or "").strip(), f"missing description on {route}")
+                    desc = (op.get("description") or "").strip()
+                    self.assertTrue(desc, f"missing description on {route}")
+                    self.assertTrue(
+                        desc.endswith(expected_auth),
+                        f"description truncated or missing auth on {route}: {desc}",
+                    )
                     meta = op.get("x-mint", {}).get("metadata", {})
                     title = meta.get("og:title", "")
-                    desc = meta.get("description", "")
                     self.assertTrue(title, f"missing og:title on {route}")
                     self.assertLessEqual(len(title), 60, f"title too long ({len(title)}) on {route}: {title}")
-                    self.assertGreaterEqual(len(desc), 70, f"meta desc too short ({len(desc)}) on {route}: {desc}")
-                    self.assertLessEqual(len(desc), 160, f"meta desc too long ({len(desc)}) on {route}: {desc}")
+                    self.assertNotIn("description", meta, f"unexpected x-mint description override on {route}")
                     self.assertNotIn(title, seen_titles, f"duplicate title {title!r} on {route} and {seen_titles.get(title)}")
-                    self.assertNotIn(desc, seen_descriptions, f"duplicate desc {desc!r} on {route} and {seen_descriptions.get(desc)}")
+                    self.assertNotIn(desc, seen_descriptions, f"duplicate desc on {route} and {seen_descriptions.get(desc)}")
                     seen_titles[title] = route
                     seen_descriptions[desc] = route
 

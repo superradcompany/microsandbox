@@ -354,23 +354,13 @@ SEO_TITLE_OVERRIDES = {
 }
 
 
-def _fit_description(text: str, *, max_len: int = 155) -> str:
-    """Trim text cleanly at a word boundary to fit meta description bounds."""
-    cleaned = " ".join(text.split()).strip()
-    if len(cleaned) <= max_len:
-        return cleaned
-    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
-    if not cut.endswith("."):
-        cut += "."
-    return cut
-
-
 def enrich_seo_metadata(paths: dict, audience_name: str) -> None:
-    """Attach unique Mintlify x-mint title and description metadata to each endpoint.
+    """Attach unique Mintlify x-mint titles and complete descriptions to each endpoint.
 
     Preserves each operation's `summary` verbatim so generated URL slugs stay stable,
-    while eliminating duplicate titles/descriptions and missing meta descriptions
-    between organization API key and personal access token references.
+    and preserves rich upstream `description` text verbatim (avoiding truncation of
+    operational requirements in Mintlify's rendered subtitle) while filling missing
+    descriptions and disambiguating organization API key vs. personal token docs.
     """
     is_personal = audience_name == "personal"
     title_tag = "Personal Token" if is_personal else "API Key"
@@ -394,31 +384,28 @@ def enrich_seo_metadata(paths: dict, audience_name: str) -> None:
                 trimmed = base_title[: 60 - len(f" ({title_tag})")].rsplit(" ", 1)[0]
                 og_title = f"{trimmed} ({title_tag})"
 
-            raw_desc = " ".join((op.get("description") or "").split()).strip()
+            raw_desc = (op.get("description") or "").strip()
             if not raw_desc:
-                synthesized = (
-                    f"{summary} via {method.upper()} {path} on the Microsandbox "
-                    f"Cloud API {auth_phrase}."
+                with_route = (
+                    f"{base_title} via {method.upper()} {path} on the "
+                    f"Microsandbox Cloud API. {auth_sentence}"
                 )
-                op["description"] = synthesized
-                meta_desc = _fit_description(synthesized)
-            else:
-                first_sentence = raw_desc.rstrip(".") + "."
-                if len(first_sentence) + 1 + len(auth_sentence) <= 155:
-                    meta_desc = f"{first_sentence} {auth_sentence}"
+                if len(with_route) <= 155:
+                    op["description"] = with_route
                 else:
-                    budget = 155 - len(auth_sentence) - 1
-                    meta_desc = f"{_fit_description(first_sentence, max_len=budget)} {auth_sentence}"
-
-            if len(meta_desc) < 70:
-                meta_desc = _fit_description(
-                    f"{meta_desc} Microsandbox Cloud {method.upper()} {path} reference."
-                )
+                    op["description"] = (
+                        f"{base_title} on the Microsandbox Cloud API. "
+                        f"{auth_sentence}"
+                    )
+            elif auth_sentence not in raw_desc:
+                sep = "\n\n" if "\n" in raw_desc else " "
+                ending = "" if raw_desc.endswith((".", "!", "?")) else "."
+                op["description"] = f"{raw_desc}{ending}{sep}{auth_sentence}"
 
             x_mint = copy.deepcopy(op.get("x-mint") or {})
             metadata = dict(x_mint.get("metadata") or {})
             metadata["og:title"] = og_title
-            metadata["description"] = meta_desc
+            metadata.pop("description", None)
             x_mint["metadata"] = metadata
             op["x-mint"] = x_mint
 
