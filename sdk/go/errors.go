@@ -685,6 +685,8 @@ func kindFromFFI(kind string) ErrorKind {
 	switch kind {
 	case ffi.KindSandboxNotFound:
 		return ErrSandboxNotFound
+	case ffi.KindSandboxNotRunning:
+		return ErrSandboxNotRunning
 	case ffi.KindSandboxAlreadyExists:
 		return ErrSandboxAlreadyExists
 	case ffi.KindSandboxReplaced:
