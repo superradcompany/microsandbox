@@ -71,13 +71,13 @@
 
 #[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::os::fd::FromRawFd;
+#[cfg(target_os = "macos")]
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::{
     collections::HashSet,
     ffi::CStr,
     io,
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, RawFd},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -1741,16 +1741,18 @@ pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::R
             }
             let walk_flags = flags & !(libc::O_NOFOLLOW | libc::O_TRUNC | libc::O_EXCL);
             let result = open_anchor_io_fd_macos(fs, inode, walk_flags).and_then(|fd| {
-                if flags & libc::O_TRUNC != 0 {
-                    if unsafe { libc::ftruncate(fd, 0) } < 0 {
-                        let err = io::Error::last_os_error();
-                        unsafe { libc::close(fd) };
-                        return Err(platform::linux_error(err));
-                    }
-                    // Truncating to nothing can renumber the file.
-                    refresh_identity_macos(fs, inode, fd);
+                if flags & libc::O_TRUNC == 0 {
+                    return Ok(fd);
                 }
-                Ok(fd)
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let st = platform::fstat(fd.as_raw_fd())?;
+                if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+                    if unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } < 0 {
+                        return Err(platform::linux_error(io::Error::last_os_error()));
+                    }
+                    refresh_identity_macos(fs, inode, fd.as_raw_fd());
+                }
+                Ok(fd.into_raw_fd())
             });
             // As with a vanished `/.vol/` path below, only an inode that no
             // tracked name resolves to any more may use the unlink pin. The
@@ -1887,18 +1889,30 @@ pub(crate) fn stat_inode(fs: &PassthroughFs, inode: u64) -> io::Result<stat64> {
 
         if fs.anchor_mode() {
             drop(inodes);
-            let fd = open_anchor_reopen_macos(fs, inode)?;
-            let result = platform::fstat(fd).and_then(|st| {
-                crate::backends::shared::stat_override::patched_stat(
-                    fd,
-                    st,
-                    fs.cfg.xattr_enabled(),
-                    fs.cfg.strict_enabled(),
-                    fs.cfg.bind_identity_map.as_ref(),
-                )
-            });
-            unsafe { libc::close(fd) };
-            return result;
+            let (opened, st) = match open_anchor_reopen_macos(fs, inode) {
+                Ok(fd) => {
+                    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                    let st = platform::fstat(fd.as_raw_fd())?;
+                    (Ok(fd.into_raw_fd()), st)
+                }
+                Err(err)
+                    if inode != 1
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || err.raw_os_error() == platform::eopnotsupp().raw_os_error()
+                            || err.raw_os_error() == platform::enxio().raw_os_error()
+                            || err.raw_os_error() == platform::enodev().raw_os_error()) =>
+                {
+                    (Err(err), anchor_parent_name_stat_macos(fs, inode)?.2)
+                }
+                Err(err) => return Err(err),
+            };
+            return patch_stat_with_open_macos(
+                opened,
+                st,
+                fs.cfg.xattr_enabled(),
+                fs.cfg.strict_enabled(),
+                fs.cfg.bind_identity_map.as_ref(),
+            );
         }
 
         if let Ok(fd) = open_vol_fd(data.dev, data.host_ino()) {

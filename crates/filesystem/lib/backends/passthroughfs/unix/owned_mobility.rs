@@ -337,6 +337,32 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owned_anchor_capture_rejects_replaced_open_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("data"), b"original").unwrap();
+        let checkpoint = OwnedDirectoryCheckpoint::default();
+        let source = backend(&root, checkpoint.clone());
+        source.volfs_supported.store(false, Ordering::Release);
+        source.init(FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let entry = source.lookup(ctx, 1, c"data").unwrap();
+        source.open(ctx, entry.inode, false, 0).unwrap();
+        fs::write(root.join("other"), b"replacement").unwrap();
+        fs::rename(root.join("other"), root.join("data")).unwrap();
+        checkpoint
+            .prepare_capture(&temp.path().join("generation"))
+            .unwrap();
+        assert!(source.capture_state().is_err());
+    }
+
     #[test]
     fn detached_regular_file_survives_source_removal_and_repeated_capture() {
         let temp = tempfile::tempdir().unwrap();

@@ -614,14 +614,14 @@ fn capture_inodes(
             let path = fd_path(fd.as_raw_fd())?;
             relative_components(root_path, &path)?
         } else {
-            if let Some(invalid) = invalid_inodes.as_deref_mut()
-                && let Err(err) = inode::anchor_parent_name_stat_macos(fs, inode_id)
-            {
-                if err.kind() != io::ErrorKind::NotFound {
-                    return Err(err);
+            if let Err(err) = inode::anchor_parent_name_stat_macos(fs, inode_id) {
+                if err.kind() == io::ErrorKind::NotFound
+                    && let Some(invalid) = invalid_inodes.as_deref_mut()
+                {
+                    invalid.insert(inode_id);
+                    continue;
                 }
-                invalid.insert(inode_id);
-                continue;
+                return Err(err);
             }
             inode::build_anchor_components_locked(
                 &fs.inodes.read().unwrap(),

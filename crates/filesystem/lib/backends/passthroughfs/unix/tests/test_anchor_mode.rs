@@ -925,6 +925,49 @@ fn test_anchor_lookup_socket_entry() {
         entry.attr.st_mode as u32 & libc::S_IFMT as u32,
         libc::S_IFSOCK as u32
     );
+    let (st, _) = sb.fs.getattr(sb.ctx(), entry.inode, None).unwrap();
+    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFSOCK);
+}
+
+#[test]
+fn test_anchor_getattr_without_read_access_checks_identity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TestSandbox::with_anchor_mode();
+    let path = sb.host_create_file("private", b"abc");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let entry = sb.lookup_root("private").unwrap();
+    let (st, _) = sb.fs.getattr(sb.ctx(), entry.inode, None).unwrap();
+    assert_eq!(st.st_size, 3);
+    TestSandbox::assert_errno(
+        sb.fuse_open(entry.inode, libc::O_RDONLY as u32),
+        LINUX_EACCES,
+    );
+    std::fs::rename(&path, sb.root.join("original")).unwrap();
+    sb.host_create_file("private", b"other");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    TestSandbox::assert_errno(sb.fs.getattr(sb.ctx(), entry.inode, None), LINUX_ENOENT);
+}
+
+#[test]
+fn test_anchor_fifo_redirect_ignores_truncate() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let sb = TestSandbox::with_anchor_mode();
+    make_fifo(&sb, "pipe");
+    let entry = sb.lookup_root("pipe").unwrap();
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(sb.root.join("pipe"))
+        .unwrap();
+    sb.fuse_open(entry.inode, libc::O_WRONLY as u32 | LINUX_O_TRUNC)
+        .unwrap();
+    let path = sb.host_create_file("regular", b"contents");
+    let file = sb.lookup_root("regular").unwrap();
+    sb.fuse_open(file.inode, libc::O_WRONLY as u32 | LINUX_O_TRUNC)
+        .unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
 }
 
 /// A FIFO with no writer must not park the worker: every pre-verification
