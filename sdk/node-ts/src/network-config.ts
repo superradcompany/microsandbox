@@ -94,7 +94,10 @@ export const SecretSource = {
 /** A single secret entry — built via `SecretBuilder`. */
 export interface SecretEntry {
   readonly envVar: string;
+  /** Empty when `source` is set. */
   readonly value: string;
+  /** Where the host reads the value from, when set with `source()`. */
+  readonly source?: SecretSource;
   readonly placeholder: string | null;
   readonly allowedHosts: readonly string[];
   readonly allowedHostPatterns: readonly string[];
