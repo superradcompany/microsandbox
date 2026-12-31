@@ -43,6 +43,7 @@ use crate::{FfiError, Handle, cstr, run, run_c};
 #[cfg(windows)]
 const ERROR_PATH_NOT_FOUND: i32 = 3;
 
+#[cfg(feature = "local")]
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 static NEXT_VOLUME_READ_HANDLE: AtomicU64 = AtomicU64::new(1);

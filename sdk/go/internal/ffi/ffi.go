@@ -7975,9 +7975,10 @@ func (library *Library) hasVolumeFsStreamSymbols() bool {
 }
 
 // requireVolumeFsStreams refuses volume filesystem streams on a native library
-// that predates the capability marker, before any registry or volume access.
+// that predates the capability marker or lacks any resolved stream entry point,
+// before any registry or volume access.
 func (library *Library) requireVolumeFsStreams() error {
-	if !bool(C.provider_has_volume_fs_streams(library.table)) {
+	if !bool(C.provider_has_volume_fs_streams(library.table)) || !library.hasVolumeFsStreamSymbols() {
 		return &Error{
 			Kind:    KindUnsupportedOperation,
 			Message: "volume filesystem streams require an updated microsandbox native library",

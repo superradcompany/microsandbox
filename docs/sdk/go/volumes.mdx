@@ -589,7 +589,7 @@ for {
 
 </Accordion>
 
-Open a file for chunked reads. Local streams deliver 64 KiB chunks; cloud chunks follow the response stream. `Recv` reports EOF as `(nil, nil)`. The returned [`*VolumeFsReadStream`](#volumefsreadstream) must be closed when done; closing early releases the handle.
+Open a file for chunked reads. Local chunks are up to 64 KiB; cloud chunks follow the response stream. `Recv` reports EOF as `(nil, nil)`. The returned [`*VolumeFsReadStream`](#volumefsreadstream) must be closed when done; closing early releases the handle.
 
 Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Missing local paths return the existing not-found `*os.PathError`. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
 

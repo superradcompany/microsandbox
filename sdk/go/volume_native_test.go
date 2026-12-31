@@ -924,6 +924,32 @@ func TestVolumeFsWriteStreamCreatesParentsAndTruncates(t *testing.T) {
 	}
 }
 
+func TestVolumeFsStreamPathEscape(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "missing-root")
+	fs := &VolumeFs{root: root}
+	absolute := filepath.Join(t.TempDir(), "absolute.txt")
+	for _, path := range []string{absolute, "/absolute", "../escape.txt", "missing/../../outside"} {
+		t.Run(path, func(t *testing.T) {
+			if stream, err := fs.ReadStream(ctx, path); !errors.Is(err, ErrPathEscape) {
+				if stream != nil {
+					stream.Close()
+				}
+				t.Fatalf("ReadStream(%q) = %v, want ErrPathEscape", path, err)
+			}
+			if sink, err := fs.WriteStream(ctx, path); !errors.Is(err, ErrPathEscape) {
+				if sink != nil {
+					sink.Close(ctx)
+				}
+				t.Fatalf("WriteStream(%q) = %v, want ErrPathEscape", path, err)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Dir(root)); err != nil {
+		t.Fatalf("missing root parent changed: %v", err)
+	}
+}
+
 func TestVolumeFsReadStreamMissingPath(t *testing.T) {
 	setupNative(t)
 	fs := &VolumeFs{root: t.TempDir()}

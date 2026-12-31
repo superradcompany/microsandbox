@@ -331,7 +331,7 @@ func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsRe
 		}
 		return nil, wrapFFI(err)
 	}
-	return &VolumeFsReadStream{inner: stream}, nil
+	return &VolumeFsReadStream{inner: stream, local: fs.root != "", path: relPath}, nil
 }
 
 // WriteStream opens a file for chunked writes, creating parent directories.
@@ -354,20 +354,22 @@ func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsW
 		}
 		return nil, wrapFFI(err)
 	}
-	return &VolumeFsWriteSink{inner: stream}, nil
+	return &VolumeFsWriteSink{inner: stream, local: fs.root != "", path: relPath}, nil
 }
 
 // VolumeFsReadStream is an open streaming read from a volume file. Obtain via
 // VolumeFs.ReadStream. Must be closed with Close when done.
 type VolumeFsReadStream struct {
 	inner *ffi.VolumeFsReadStreamHandle
+	local bool
+	path  string
 }
 
 // Recv returns the next chunk of data. Returns nil, nil at EOF.
 func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error) {
 	chunk, err := s.inner.Recv(ctx)
 	if err != nil {
-		return nil, wrapFFI(err)
+		return nil, wrapVolumeStreamError(err, s.local, "read", s.path)
 	}
 	return chunk, nil
 }
@@ -406,13 +408,15 @@ func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, er
 
 // Close releases the read stream handle. A second call is a no-op.
 func (s *VolumeFsReadStream) Close() error {
-	return wrapFFI(s.inner.Close())
+	return wrapVolumeStreamError(s.inner.Close(), s.local, "close", s.path)
 }
 
 // VolumeFsWriteSink is an open streaming write to a volume file. Obtain via
 // VolumeFs.WriteStream. Must be closed with Close to finalize the write.
 type VolumeFsWriteSink struct {
 	inner    *ffi.VolumeFsWriteStreamHandle
+	local    bool
+	path     string
 	closed   bool
 	closeErr error
 }
@@ -431,10 +435,10 @@ func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return wrapFFI(err)
+		return wrapVolumeStreamError(err, s.local, "write", s.path)
 	}
 	if err := s.inner.Write(ctx, data); err != nil {
-		return wrapFFI(err)
+		return wrapVolumeStreamError(err, s.local, "write", s.path)
 	}
 	return nil
 }
@@ -458,7 +462,7 @@ func (s *VolumeFsWriteSink) Close(ctx context.Context) error {
 		return s.closeErr
 	}
 	s.closed = true
-	s.closeErr = wrapFFI(s.inner.Close(ctx))
+	s.closeErr = wrapVolumeStreamError(s.inner.Close(ctx), s.local, "close", s.path)
 	return s.closeErr
 }
 
@@ -603,6 +607,13 @@ func validateVolumePath(path string) error {
 		return fmt.Errorf("%w: %q", ErrPathEscape, path)
 	}
 	return nil
+}
+
+func wrapVolumeStreamError(err error, local bool, op, path string) error {
+	if local {
+		return wrapLocalVolumeError(err, op, path)
+	}
+	return wrapFFI(err)
 }
 
 func wrapLocalVolumeError(err error, op, path string) error {

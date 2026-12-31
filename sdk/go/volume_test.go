@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -85,6 +87,35 @@ func TestDefaultVolumeCannotBeRemoved(t *testing.T) {
 	err := handle.Destroy(context.Background())
 	if !IsKind(err, ErrUnsupportedOperation) {
 		t.Fatalf("Remove() = %v, want ErrUnsupportedOperation", err)
+	}
+}
+
+func TestVolumeFsStreamErrorWrapping(t *testing.T) {
+	enospc := int32(syscall.ENOSPC)
+	localErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found", OSError: &enospc}, true, "write", "logs/app.log")
+	var pathErr *os.PathError
+	if !errors.As(localErr, &pathErr) {
+		t.Fatalf("local stream error = %T %v, want *os.PathError", localErr, localErr)
+	}
+	if pathErr.Op != "write" || pathErr.Path != "logs/app.log" {
+		t.Fatalf("local stream path error = %+v, want write logs/app.log", pathErr)
+	}
+	if !errors.Is(localErr, syscall.ENOSPC) {
+		t.Fatalf("local stream error = %v, want ENOSPC", localErr)
+	}
+
+	missingErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found"}, true, "read", "missing.txt")
+	if !errors.Is(missingErr, os.ErrNotExist) {
+		t.Fatalf("local missing stream error = %v, want not exist", missingErr)
+	}
+	if !errors.As(missingErr, &pathErr) || pathErr.Path != "missing.txt" {
+		t.Fatalf("local missing stream error = %+v, want path missing.txt", pathErr)
+	}
+
+	cloudErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found", OSError: &enospc}, false, "write", "logs/app.log")
+	var cloudPathErr *os.PathError
+	if errors.As(cloudErr, &cloudPathErr) {
+		t.Fatalf("cloud stream error = %T, must stay wrapped FFI error", cloudErr)
 	}
 }
 
