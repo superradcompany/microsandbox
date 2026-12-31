@@ -3,6 +3,7 @@ use microsandbox::sandbox::{
 };
 use microsandbox::size::Mebibytes;
 use microsandbox_network::policy::NetworkPolicy;
+use microsandbox_types::MAX_DNS_EXPIRY_GRACE_SECS;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -571,6 +572,21 @@ impl JsRestoreBuilder {
     pub fn tcp_accept_queue_size(&mut self, size: f64) -> Result<&Self> {
         let size = accept_queue_size(size).map_err(napi::Error::from_reason)?;
         self.inner = Some(self.take_inner()?.tcp_accept_queue_size(size));
+        Ok(self)
+    }
+
+    /// Set DNS revalidation grace in seconds, 0..=3600. Strict mode always disables grace.
+    #[napi(js_name = "dnsExpiryGraceSecs")]
+    pub fn dns_expiry_grace_secs(&mut self, value: f64) -> Result<&Self> {
+        let secs = crate::numeric::safe_integer(value, "dnsExpiryGraceSecs")?;
+        if secs > MAX_DNS_EXPIRY_GRACE_SECS {
+            return Err(napi::Error::from_reason(format!(
+                "dnsExpiryGraceSecs must be between 0 and {MAX_DNS_EXPIRY_GRACE_SECS}"
+            )));
+        }
+
+        let previous = self.take_inner()?;
+        self.inner = Some(previous.dns_expiry_grace_secs(secs));
         Ok(self)
     }
 

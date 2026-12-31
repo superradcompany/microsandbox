@@ -2050,7 +2050,8 @@ class Network:
     tls: TlsConfig | None = None
     strict: bool = True
     """Require hostname-based policy allows to use inspectable application
-    authority. Defaults to ``True``. Set to ``False`` to opt out."""
+    authority and disable DNS revalidation grace. Defaults to ``True``.
+    Set to ``False`` to opt out."""
     ipv4_pool: str | None = None
     """IPv4 pool used to derive per-sandbox /30 guest subnets. Defaults
     to ``172.16.0.0/12``."""
@@ -2067,6 +2068,9 @@ class Network:
     multi-tenant; zero means unlimited."""
     max_inbound_tcp_connections: int | None = field(default=None, kw_only=True)
     """Active inbound TCP cap; zero is unlimited. None uses the runtime default."""
+    dns_expiry_grace_secs: int | None = field(default=None, kw_only=True)
+    """DNS revalidation grace in seconds, 0 to 3600. Default: 60. Strict mode
+    always disables grace; zero disables it independently."""
     tcp_accept_queue_size: int | None = field(default=None, kw_only=True)
     """Accept-queue depth for published TCP port listeners, 1 to 2147483647.
     Defaults to 1024; the host kernel clamps it to its own ``somaxconn``."""
@@ -2145,6 +2149,8 @@ class Network:
             d["max_udp_connections"] = self.max_udp_connections
         if self.max_inbound_tcp_connections is not None:
             d["max_inbound_tcp_connections"] = self.max_inbound_tcp_connections
+        if self.dns_expiry_grace_secs is not None:
+            d["dns_expiry_grace_secs"] = self.dns_expiry_grace_secs
         if self.tcp_accept_queue_size is not None:
             d["tcp_accept_queue_size"] = self.tcp_accept_queue_size
         if self.rate_limiter is not None:

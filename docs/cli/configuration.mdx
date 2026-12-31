@@ -90,7 +90,7 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | Flag | Accepted fields |
 | --- | --- |
 | `--file PATH`, `--conf PATH` | Any sandbox configuration field |
-| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
+| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size`, `dns_expiry_grace_secs` |
 | `--resource-conf PATH` | `cpus`, `max_cpus`, `memory`, `max_memory`, `max_duration`, `idle_timeout`, `rlimits` |
 | `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
 | `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
@@ -319,12 +319,13 @@ network:
     verify_upstream: true
     block_quic: true
   strict: true
+  dns_expiry_grace_secs: 60
   trust_host_cas: false
   max_tcp_connections: 256
 ```
 </CodeGroup>
 
-A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Set `strict: false` to opt out.
+A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Strict mode also disables DNS revalidation grace, regardless of the configured duration. Set `strict: false` to opt out.
 
 When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port.
 

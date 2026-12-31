@@ -90,6 +90,7 @@ Common flags:
 | `--mount-named` | Create or reuse a named volume: `NAME:DEST[:OPTIONS]`. See [kind, size, and quota options](/cli/volume-commands#using-volumes-with-sandboxes) |
 | `-p`, `--port` | Publish a port, such as `8000:8000` for loopback-only or `0.0.0.0:8000:8000` for all host interfaces |
 | `--tcp-accept-queue-size` | Accept-queue depth for published TCP ports, `1` to `2147483647` (default: `1024`). See [Published ports](#published-ports) |
+| `--dns-expiry-grace-secs` | DNS grace in seconds, 0–3600. Default: 60 on supporting runtimes. Strict mode or zero disables grace |
 | `--max-inbound-tcp-connections` | Active inbound TCP limit; `0` means unlimited. See [defaults and compatibility](#published-ports). |
 | `--vsock` | Expose local host IPC at host CID 2 using `HOST_PATH:PORT[/stream\|/dgram]`; Unix sockets and local Windows named pipes are supported, the flag is repeatable, and stream is the default |
 | `-e`, `--env` | Set an environment variable |

@@ -83,6 +83,10 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub tcp_accept_queue_size: bool,
 
+    /// The network engine honors `network.dns_expiry_grace_secs`. Older runtimes omit this
+    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    #[serde(default)]
+    pub dns_expiry_grace: bool,
     /// Guest-facing TCP relays honor `network.tcp_nagle`. Older runtimes omit this
     /// feature and would silently ignore the field, so the SDK refuses to send it to them.
     #[serde(default)]

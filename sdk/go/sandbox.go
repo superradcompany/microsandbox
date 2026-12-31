@@ -525,6 +525,7 @@ func buildFFINetwork(n *NetworkConfig) *ffi.NetworkOptions {
 		Ports:                    n.Ports,
 		PortBindings:             buildFFIPortBindings(n.PortBindings),
 		TCPAcceptQueueSize:       n.TCPAcceptQueueSize,
+		DNSExpiryGraceSecs:       n.DNSExpiryGraceSecs,
 		MaxInboundTCPConnections: n.MaxInboundTCPConnections,
 		IPv4Pool:                 n.IPv4Pool,
 		IPv6Pool:                 n.IPv6Pool,

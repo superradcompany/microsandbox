@@ -376,7 +376,15 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
             }
             builder = builder.disable_network();
         } else {
-            builder = builder.network_policy(super::restricted_network_policy(ruby, network)?);
+            builder = builder.network_policy(super::restricted_network_policy(
+                ruby,
+                network,
+                &["allowed_hosts", "allowed_ports", "dns_expiry_grace_secs"],
+            )?);
+            let settings = RHash::try_convert(network)?;
+            if let Some(secs) = keyword::<u64>(settings, "dns_expiry_grace_secs")? {
+                builder = builder.dns_expiry_grace_secs(secs);
+            }
         }
     }
     if let Some(v) = choice(options, "security")? {

@@ -93,6 +93,7 @@ enum Request {
     InspectGroup,
     ArchiveCompatibility,
     RestoreGuestClock,
+    DnsExpiryGrace,
     RestoreBootOptions,
     RemoveGroup,
     Remove {
@@ -523,6 +524,7 @@ async fn dispatch(id: u64, request: Request, pending: &PendingObjects) -> Result
         }
         Request::ArchiveCompatibility => Ok(json!(["current", "0.7.8"])),
         Request::RestoreGuestClock => Ok(json!(["sync", "off"])),
+        Request::DnsExpiryGrace => Ok(json!(true)),
         Request::RestoreBootOptions => Ok(json!([
             "pull_policy",
             "init",

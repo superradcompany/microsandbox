@@ -81,7 +81,7 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub tls: TlsConfig,
 
-    /// Require hostname-based policy allows to use inspectable application authority. Enabled by default.
+    /// Require inspectable authority for hostname allows and disable DNS revalidation grace. Enabled by default.
     #[serde(default = "default_true")]
     pub strict: bool,
 
@@ -108,6 +108,12 @@ pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<TcpAcceptQueueSize>,
 
+    /// Seconds after a DNS answer's TTL during which a TLS reconnect may still revalidate an
+    /// address that answer returned. The SDK selects a 60-second default when supported.
+    /// Omission at the runtime boundary means zero grace, as do zero and strict mode.
+    // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_expiry_grace_secs: Option<u64>,
     /// Enable Nagle batching on guest-facing TCP relays.
     /// `None` disables Nagle by default to avoid delayed-ACK stalls.
     // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
@@ -370,6 +376,7 @@ impl Default for NetworkConfig {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            dns_expiry_grace_secs: None,
             tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
@@ -895,6 +902,23 @@ mod connection_limit_tests {
         }
         assert_eq!(TcpAcceptQueueSize::default(), TcpAcceptQueueSize::DEFAULT);
         assert_eq!(TcpAcceptQueueSize::DEFAULT.get(), 1024);
+    }
+
+    #[test]
+    fn wire_dns_expiry_grace_is_omitted_when_unset() {
+        // Unset must not reach the wire at all: older runtimes then see the payload they know.
+        let unset = serde_json::to_value(NetworkConfig::default()).unwrap();
+        let config: NetworkConfig =
+            serde_json::from_value(serde_json::json!({"dns_expiry_grace_secs": 0})).unwrap();
+
+        let spec: microsandbox_types::NetworkSpec =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        let back: NetworkConfig =
+            serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+
+        assert!(unset.get("dns_expiry_grace_secs").is_none());
+        assert_eq!(spec.dns_expiry_grace_secs, Some(0));
+        assert_eq!(back.dns_expiry_grace_secs, Some(0));
     }
 
     #[test]

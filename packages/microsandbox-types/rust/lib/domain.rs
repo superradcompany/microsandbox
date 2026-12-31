@@ -34,6 +34,12 @@ pub const DEFAULT_METRICS_SAMPLE_INTERVAL_MS: u64 = 1000;
 /// The well-known NAT64 prefix from RFC 6052.
 pub const WELL_KNOWN_NAT64_PREFIX: &str = "64:ff9b::/96";
 
+/// Default SNI revalidation grace period selected by current SDKs for capable runtimes.
+pub const DEFAULT_DNS_EXPIRY_GRACE_SECS: u64 = 60;
+
+/// Largest accepted [`NetworkSpec::dns_expiry_grace_secs`].
+pub const MAX_DNS_EXPIRY_GRACE_SECS: u64 = 3600;
+
 //--------------------------------------------------------------------------------------------------
 // Types: Root Filesystems
 //--------------------------------------------------------------------------------------------------
@@ -682,6 +688,11 @@ pub struct NetworkSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<u32>,
 
+    /// Seconds after a DNS answer's TTL during which a TLS reconnect may still revalidate an
+    /// address that answer returned, `0..=3600`. The SDK selects 60 when supported;
+    /// zero disables grace. Strict mode always disables grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_expiry_grace_secs: Option<u64>,
     /// Enable Nagle batching on guest-facing TCP relays.
     /// `None` disables Nagle by default to avoid delayed-ACK stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2019,6 +2030,7 @@ impl Default for NetworkSpec {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            dns_expiry_grace_secs: None,
             tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,

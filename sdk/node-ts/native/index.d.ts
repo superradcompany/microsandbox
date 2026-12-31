@@ -677,6 +677,8 @@ export declare class NetworkBuilder {
    * 1024; the host kernel clamps it to its own somaxconn.
    */
   tcpAcceptQueueSize(size: number): this
+  /** DNS grace in seconds (0..=3600); strict mode always disables it. */
+  dnsExpiryGraceSecs(secs: number): this
   /** Require hostname-based policy allows to use inspectable application authority. */
   strict(enabled: boolean): this
   /** Set the IPv4 pool used for per-sandbox /30 guest subnets. */
@@ -1000,6 +1002,8 @@ export declare class RestoreBuilder {
   maxInboundTcpConnections(value: number): this
   /** Set the accept-queue depth for the child's published TCP listeners, 1..=2147483647. */
   tcpAcceptQueueSize(size: number): this
+  /** DNS grace in seconds (0..=3600); strict mode always disables it. */
+  dnsExpiryGraceSecs(secs: number): this
   /** Expose a host Unix stream socket or local Windows named pipe on a guest-to-host vsock port. */
   vsock(hostPath: string, port: number): this
   /** Expose a host Unix datagram socket on a guest-to-host vsock port. */

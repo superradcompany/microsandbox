@@ -1009,6 +1009,21 @@ func TestFFIWireShape_PublishedTCPConfiguration(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_DNSExpiryGrace(t *testing.T) {
+	for _, seconds := range []uint64{0, 60, 3600} {
+		network := marshalCreateOptions(t, WithNetwork(&NetworkConfig{
+			DNSExpiryGraceSecs: &seconds,
+		}))["network"].(map[string]any)
+		if network["dns_expiry_grace_secs"] != float64(seconds) {
+			t.Fatalf("DNS grace lost: %#v", network)
+		}
+	}
+	omitted := marshalCreateOptions(t, WithNetwork(&NetworkConfig{}))["network"].(map[string]any)
+	if _, found := omitted["dns_expiry_grace_secs"]; found {
+		t.Fatal("unset DNS grace must stay omitted")
+	}
+}
+
 func TestBuildFFINetworkRateLimiters(t *testing.T) {
 	out := buildFFINetwork(&NetworkConfig{
 		RateLimiter: &NetworkRateLimiterConfig{

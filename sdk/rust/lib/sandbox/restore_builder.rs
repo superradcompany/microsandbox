@@ -648,6 +648,14 @@ macro_rules! resource_methods {
                     .network(|network| network.tcp_accept_queue_size(size));
                 self
             }
+
+            /// Set DNS revalidation grace in seconds (0..=3600). Strict mode disables grace.
+            #[cfg(feature = "net")]
+            pub fn dns_expiry_grace_secs(mut self, secs: u64) -> Self {
+                self.$($inner).+ = self.$($inner).+
+                    .network(|network| network.dns_expiry_grace_secs(secs));
+                self
+            }
         }
     };
 }

@@ -4501,6 +4501,7 @@ dependencies = [
  "ipnetwork",
  "microsandbox",
  "microsandbox-network",
+ "microsandbox-types",
  "napi",
  "napi-build",
  "napi-derive",

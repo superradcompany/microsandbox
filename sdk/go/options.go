@@ -1321,6 +1321,10 @@ type NetworkConfig struct {
 	// 1 to 2147483647. Nil keeps the default, 1024; the host kernel clamps it to its somaxconn.
 	TCPAcceptQueueSize *uint32
 
+	// DNSExpiryGraceSecs sets DNS grace (0..3600 seconds, default 60).
+	// Zero disables grace; strict mode always disables grace.
+	DNSExpiryGraceSecs *uint64
+
 	// MaxInboundTCPConnections caps active inbound TCP connections; zero is unlimited. Nil uses the runtime default.
 	MaxInboundTCPConnections *uint
 

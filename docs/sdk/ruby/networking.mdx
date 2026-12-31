@@ -12,7 +12,7 @@ Use these keywords with `Sandbox.create`, `Sandbox.connect_or_create`, or `Sandb
 
 ### network
 
-Use `:none` to disable networking, or a hash containing both `allowed_hosts` and `allowed_ports`.
+Use `:none` to disable networking, or a hash containing both `allowed_hosts` and `allowed_ports`. Optional `strict` defaults to `true`; `dns_expiry_grace_secs` accepts `0` to `3600` seconds and defaults to `60` on supporting runtimes. Strict mode always disables grace; `0` also disables it.
 
 <p className="msb-label">Fields</p>
 

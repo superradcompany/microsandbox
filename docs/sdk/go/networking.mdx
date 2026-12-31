@@ -427,7 +427,7 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>DisableStrict</code><span className="msb-type">bool</span></div>
-    <div className="msb-param-desc">Opt out of strict hostname policy enforcement. By default, hostname allows require inspectable request authority: plain HTTP exposes <code>Host</code>; HTTPS requires TLS interception that is not bypassed</div>
+    <div className="msb-param-desc">Opt out of strict hostname policy enforcement. By default, hostname allows require inspectable request authority: plain HTTP exposes <code>Host</code>; HTTPS requires TLS interception that is not bypassed. Strict mode also disables DNS revalidation grace</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>Ports</code><span className="msb-type">map[uint16]uint16</span></div>
@@ -440,6 +440,10 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
   <div className="msb-param">
     <div className="msb-param-key"><code>TCPAcceptQueueSize</code><span className="msb-type">*uint32</span></div>
     <div className="msb-param-desc">Accept-queue depth for published TCP port listeners, 1 to 2147483647. <code>nil</code> keeps the default, 1,024; the host kernel caps it at its own <code>somaxconn</code> (4,096 by default on Linux, 128 on macOS)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DNSExpiryGraceSecs</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">DNS grace in seconds, 0–3600. Default: 60 on supporting runtimes. Strict mode or zero disables grace</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>MaxInboundTCPConnections</code><span className="msb-type">*uint</span></div>
@@ -492,6 +496,8 @@ Connection limits use pointers to distinguish an omitted value from explicit zer
 For dedicated snapshot restore, use `WithRestoreMaxTCPConnections` and `WithRestoreMaxUDPConnections`, or the corresponding fields in `RestoreConfig`.
 
 `WithRestoreMaxConnections` and `RestoreConfig.MaxConnections` remain deprecated TCP aliases with the same duplicate-alias restriction. These limits are destination resource overrides; `WithRestoreNetworkPolicy` accepts only policy rules and default actions.
+
+`WithRestoreDNSExpiryGraceSecs` (or `RestoreConfig.DNSExpiryGraceSecs`) sets grace for the restored child; zero disables it, and strict mode always disables it.
 
 `WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
 

@@ -1186,3 +1186,17 @@ describe("SandboxBuilder TLS shortcut", () => {
     expect(config.network.tls.bypass).toEqual(["pinned.example.com"]);
   });
 });
+
+describe("NetworkBuilder DNS revalidation grace", () => {
+  it("preserves explicit zero DNS grace and rejects invalid durations", () => {
+    for (const value of [0, 3600]) {
+      const config = new NetworkBuilder().dnsExpiryGraceSecs(value).build();
+      expect(config.dnsExpiryGraceSecs).toBe(value);
+    }
+
+    for (const value of [-1, 0.5, 3601, NaN, Infinity]) {
+      expect(() => new NetworkBuilder().dnsExpiryGraceSecs(value)).toThrow();
+    }
+  });
+
+});

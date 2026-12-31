@@ -245,6 +245,10 @@ pub struct PortRange {
 pub enum HostnameSource<'a> {
     /// Hostname the client sent in its TLS handshake, normalized for matching.
     Sni(&'a str),
+    /// Authority of a plain-HTTP request. Matches like [`Self::Sni`], but only an
+    /// unexpired DNS answer binds an address to it, never an SNI revalidation
+    /// within the grace period.
+    HttpAuthority(&'a str),
     /// The client supplied no hostname; use only unexpired DNS answers.
     CacheOnly,
     /// The connection has started, but the client has not sent a hostname yet.
@@ -253,10 +257,11 @@ pub enum HostnameSource<'a> {
 }
 
 impl HostnameSource<'_> {
-    /// Short label for tracing tags (`"sni"`, `"cache"`, `"deferred"`).
+    /// Short label for tracing tags (`"sni"`, `"http-authority"`, `"cache"`, `"deferred"`).
     pub fn label(&self) -> &'static str {
         match self {
             HostnameSource::Sni(_) => "sni",
+            HostnameSource::HttpAuthority(_) => "http-authority",
             HostnameSource::CacheOnly => "cache",
             HostnameSource::Deferred => "deferred",
         }
@@ -740,7 +745,9 @@ impl NetworkPolicy {
     ///
     /// An app may keep using an IP after its DNS answer expires. If the client
     /// sends an allowed hostname in SNI, look it up again and check the rules
-    /// with the fresh answer. Without SNI, only unexpired DNS answers can help.
+    /// with the fresh answer. A plain-HTTP authority is looked up the same way, but
+    /// the DNS revalidation grace period does not apply to it. Without either name,
+    /// only unexpired DNS answers can help.
     ///
     /// Capture the winning rule together with the decision, including after DNS
     /// revalidation. A second lookup could see an expired or replaced DNS pin.
@@ -768,7 +775,8 @@ impl NetworkPolicy {
             return evaluation;
         }
 
-        let HostnameSource::Sni(hostname) = source else {
+        let (HostnameSource::Sni(hostname) | HostnameSource::HttpAuthority(hostname)) = source
+        else {
             return evaluation;
         };
 
@@ -790,7 +798,14 @@ impl NetworkPolicy {
             let Some(forwarder) = DnsForwarder::wait(forwarder.clone()).await else {
                 return evaluate();
             };
-            if !forwarder.revalidate_hostname(hostname, dst.ip()).await {
+            let revalidated = if matches!(source, HostnameSource::HttpAuthority(_)) {
+                forwarder
+                    .revalidate_http_authority(hostname, dst.ip())
+                    .await
+            } else {
+                forwarder.revalidate_hostname(hostname, dst.ip()).await
+            };
+            if !revalidated {
                 return (EgressEvaluation::Deny, false);
             }
             evaluate()
@@ -1204,7 +1219,9 @@ impl From<bool> for DestinationMatch {
 /// IP rules use the address alone. Domain rules also use the client's hostname:
 ///
 /// - With SNI, an allow needs both a matching name and an unexpired DNS answer
-///   tying it to `addr`. A deny needs only the name, so choosing an IP directly
+///   tying it to `addr`, or an unexpired SNI revalidation of that exact name.
+///   A plain-HTTP authority matches the same way, except that SNI
+///   revalidations do not count for it. A deny needs only the name, so choosing an IP directly
 ///   cannot bypass a blocked domain. Claiming an allowed name cannot grant
 ///   access to an unrelated IP.
 /// - Without SNI, use only unexpired DNS answers for the address.
@@ -1223,10 +1240,13 @@ fn matches_egress_destination_with_source(
         Destination::Cidr(network) => matches_cidr(network, addr, shared).into(),
         Destination::Group(group) => matches_group(*group, addr, shared).into(),
         Destination::Domain(domain) => match source {
-            HostnameSource::Sni(name) => {
+            HostnameSource::Sni(name) | HostnameSource::HttpAuthority(name) => {
                 let name_matches = name == domain.as_str();
-                let cache_matches =
-                    || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
+                let cache_matches = || {
+                    shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
+                        || (matches!(source, HostnameSource::Sni(_))
+                            && shared.sni_renewed_hostname(addr, name))
+                };
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
             HostnameSource::CacheOnly => shared
@@ -1235,12 +1255,13 @@ fn matches_egress_destination_with_source(
             HostnameSource::Deferred => DestinationMatch::Defer,
         },
         Destination::DomainSuffix(suffix) => match source {
-            HostnameSource::Sni(name) => {
+            HostnameSource::Sni(name) | HostnameSource::HttpAuthority(name) => {
                 let name_matches = matches_suffix(name, suffix.as_str());
                 let cache_matches = || {
                     shared.any_resolved_hostname(addr, |hostname| {
                         matches_suffix(hostname, suffix.as_str())
-                    })
+                    }) || (matches!(source, HostnameSource::Sni(_))
+                        && shared.sni_renewed_hostname(addr, name))
                 };
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }

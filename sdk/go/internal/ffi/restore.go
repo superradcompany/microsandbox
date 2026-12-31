@@ -51,6 +51,7 @@ type RestoreOptions struct {
 	CapturedVolumes             []string              `json:"captured_volumes,omitempty"`
 	Ports                       []PortBindingOptions  `json:"ports,omitempty"`
 	TCPAcceptQueueSize          *uint32               `json:"tcp_accept_queue_size,omitempty"`
+	DNSExpiryGraceSecs          *uint64               `json:"dns_expiry_grace_secs,omitempty"`
 	MaxInboundTCPConnections    *uint                 `json:"max_inbound_tcp_connections,omitempty"`
 	Vsock                       []VsockRouteOptions   `json:"vsock,omitempty"`
 }
@@ -97,6 +98,9 @@ func CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error 
 }
 
 func (library *Library) CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error {
+	if err := library.CheckDNSExpiryGrace(ctx, options.DNSExpiryGraceSecs); err != nil {
+		return err
+	}
 	if options.RecordEvents != nil {
 		if err := ctx.Err(); err != nil {
 			return err
