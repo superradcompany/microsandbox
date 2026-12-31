@@ -318,13 +318,15 @@ func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsRe
 		return nil, err
 	}
 	target := fs.target
+	cleanPath := ""
 	if fs.root != "" {
 		if err := validateVolumePath(relPath); err != nil {
 			return nil, err
 		}
 		target = fs.root
+		cleanPath = filepath.Clean(relPath)
 	}
-	stream, err := ffi.OpenVolumeFsReadStream(ctx, fs.resource, target, relPath)
+	stream, err := ffi.OpenVolumeFsReadStream(ctx, fs.resource, target, relPath, cleanPath)
 	if err != nil {
 		if fs.root != "" {
 			return nil, wrapLocalVolumeError(err, "read_stream", relPath)
@@ -341,13 +343,15 @@ func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsW
 		return nil, err
 	}
 	target := fs.target
+	cleanPath := ""
 	if fs.root != "" {
 		if err := validateVolumePath(relPath); err != nil {
 			return nil, err
 		}
 		target = fs.root
+		cleanPath = filepath.Clean(relPath)
 	}
-	stream, err := ffi.OpenVolumeFsWriteStream(ctx, fs.resource, target, relPath)
+	stream, err := ffi.OpenVolumeFsWriteStream(ctx, fs.resource, target, relPath, cleanPath)
 	if err != nil {
 		if fs.root != "" {
 			return nil, wrapLocalVolumeError(err, "write_stream", relPath)

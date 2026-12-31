@@ -254,10 +254,10 @@ typedef char *(*msb_volume_get_fn)(uint64_t cancel_id, const char *name, uint8_t
 typedef char *(*msb_volume_get_default_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_op_fn)(uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_op_owned_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len);
-typedef char *(*msb_volume_fs_read_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_read_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_read_stream_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_read_stream_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
-typedef char *(*msb_volume_fs_write_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_write_stream_write_fn)(uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_write_stream_close_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_version_fn)(uint8_t *buf, size_t buf_len);
@@ -1543,8 +1543,8 @@ bool provider_has_volume_fs_stream_symbols(msb_library *library) {
 		&& library->ptr_msb_volume_fs_write_stream_write
 		&& library->ptr_msb_volume_fs_write_stream_close;
 }
-char * provider_call_msb_volume_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, uint8_t *buf, size_t buf_len) {
-	return library->ptr_msb_volume_fs_read_stream ? library->ptr_msb_volume_fs_read_stream(cancel_id, resource_handle, name, path, buf, buf_len) : NULL;
+char * provider_call_msb_volume_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_read_stream ? library->ptr_msb_volume_fs_read_stream(cancel_id, resource_handle, name, path, clean_path, buf, buf_len) : NULL;
 }
 char * provider_call_msb_volume_fs_read_stream_recv(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_volume_fs_read_stream_recv ? library->ptr_msb_volume_fs_read_stream_recv(cancel_id, stream_handle, buf, buf_len) : NULL;
@@ -1552,8 +1552,8 @@ char * provider_call_msb_volume_fs_read_stream_recv(msb_library *library, uint64
 char * provider_call_msb_volume_fs_read_stream_close(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_volume_fs_read_stream_close ? library->ptr_msb_volume_fs_read_stream_close(stream_handle, buf, buf_len) : NULL;
 }
-char * provider_call_msb_volume_fs_write_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, uint8_t *buf, size_t buf_len) {
-	return library->ptr_msb_volume_fs_write_stream ? library->ptr_msb_volume_fs_write_stream(cancel_id, resource_handle, name, path, buf, buf_len) : NULL;
+char * provider_call_msb_volume_fs_write_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream ? library->ptr_msb_volume_fs_write_stream(cancel_id, resource_handle, name, path, clean_path, buf, buf_len) : NULL;
 }
 char * provider_call_msb_volume_fs_write_stream_write(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_volume_fs_write_stream_write ? library->ptr_msb_volume_fs_write_stream_write(cancel_id, stream_handle, data_b64, buf, buf_len) : NULL;
@@ -6046,11 +6046,11 @@ func (h *VolumeFsWriteStreamHandle) Close(ctx context.Context) error {
 // OpenVolumeFsReadStream opens a streaming read from a volume file. A retained
 // resource targets its captured volume; a nil resource uses the default
 // library with handle 0 (bare target).
-func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, name, path string) (*VolumeFsReadStreamHandle, error) {
+func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, name, path, cleanPath string) (*VolumeFsReadStreamHandle, error) {
 	if resource == nil {
-		return defaultLibrary().volumeFsReadStream(ctx, 0, name, path)
+		return defaultLibrary().volumeFsReadStream(ctx, 0, name, path, cleanPath)
 	}
-	handle, err := resource.lib().volumeFsReadStream(ctx, resource.handle, name, path)
+	handle, err := resource.lib().volumeFsReadStream(ctx, resource.handle, name, path, cleanPath)
 	runtime.KeepAlive(resource)
 	return handle, err
 }
@@ -6058,11 +6058,11 @@ func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, n
 // OpenVolumeFsWriteStream opens a streaming write to a volume file. A retained
 // resource targets its captured volume; a nil resource uses the default
 // library with handle 0 (bare target).
-func OpenVolumeFsWriteStream(ctx context.Context, resource *PersistentResource, name, path string) (*VolumeFsWriteStreamHandle, error) {
+func OpenVolumeFsWriteStream(ctx context.Context, resource *PersistentResource, name, path, cleanPath string) (*VolumeFsWriteStreamHandle, error) {
 	if resource == nil {
-		return defaultLibrary().volumeFsWriteStream(ctx, 0, name, path)
+		return defaultLibrary().volumeFsWriteStream(ctx, 0, name, path, cleanPath)
 	}
-	handle, err := resource.lib().volumeFsWriteStream(ctx, resource.handle, name, path)
+	handle, err := resource.lib().volumeFsWriteStream(ctx, resource.handle, name, path, cleanPath)
 	runtime.KeepAlive(resource)
 	return handle, err
 }
@@ -7989,7 +7989,7 @@ func (library *Library) requireVolumeFsStreams() error {
 
 // volumeFsReadStream opens a volume read stream against either a retained
 // resource handle or a bare target name.
-func (library *Library) volumeFsReadStream(ctx context.Context, resourceHandle uint64, name, path string) (*VolumeFsReadStreamHandle, error) {
+func (library *Library) volumeFsReadStream(ctx context.Context, resourceHandle uint64, name, path, cleanPath string) (*VolumeFsReadStreamHandle, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -8003,8 +8003,13 @@ func (library *Library) volumeFsReadStream(ctx context.Context, resourceHandle u
 		return nil, err
 	}
 	defer C.free(unsafe.Pointer(cPath))
+	cCleanPath, err := cStringPath("volume_fs_read_stream", cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cCleanPath))
 	out, err := library.callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_volume_fs_read_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, buf, bufLen)
+		return C.provider_call_msb_volume_fs_read_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, cCleanPath, buf, bufLen)
 	}, abandonVolumeFsReadStreamOpen(library, "volume_fs_read_stream"))
 	if err != nil {
 		return nil, err
@@ -8018,7 +8023,7 @@ func (library *Library) volumeFsReadStream(ctx context.Context, resourceHandle u
 
 // volumeFsWriteStream opens a volume write stream against either a retained
 // resource handle or a bare target name.
-func (library *Library) volumeFsWriteStream(ctx context.Context, resourceHandle uint64, name, path string) (*VolumeFsWriteStreamHandle, error) {
+func (library *Library) volumeFsWriteStream(ctx context.Context, resourceHandle uint64, name, path, cleanPath string) (*VolumeFsWriteStreamHandle, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -8032,8 +8037,13 @@ func (library *Library) volumeFsWriteStream(ctx context.Context, resourceHandle 
 		return nil, err
 	}
 	defer C.free(unsafe.Pointer(cPath))
+	cCleanPath, err := cStringPath("volume_fs_write_stream", cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cCleanPath))
 	out, err := library.callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_volume_fs_write_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, buf, bufLen)
+		return C.provider_call_msb_volume_fs_write_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, cCleanPath, buf, bufLen)
 	}, abandonVolumeFsWriteStreamOpen(library, "volume_fs_write_stream"))
 	if err != nil {
 		return nil, err

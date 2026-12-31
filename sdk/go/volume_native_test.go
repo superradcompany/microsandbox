@@ -859,6 +859,84 @@ func TestVolumeFsStreamRoundTrip(t *testing.T) {
 	}
 }
 
+func TestVolumeFsStreamRejectsAmbiguousParentAfterLink(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	run := func(t *testing.T, fs *VolumeFs) {
+		root := fs.Root()
+		if err := os.MkdirAll(filepath.Join(root, "nested", "deep"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for path, data := range map[string]string{"config": "A", "nested/config": "B"} {
+			if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(path)), []byte(data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("nested/deep", filepath.Join(root, "link")); err != nil {
+			t.Skip(err)
+		}
+		before := snapshotVolumeTree(t, root)
+		if sink, err := fs.WriteStream(ctx, "link/../config"); err == nil {
+			sink.Close(ctx)
+			t.Fatal("ambiguous WriteStream succeeded")
+		} else if !IsKind(err, ErrInvalidConfig) {
+			t.Fatalf("ambiguous WriteStream = %v, want ErrInvalidConfig", err)
+		}
+		if stream, err := fs.ReadStream(ctx, "link/../config"); err == nil {
+			stream.Close()
+			t.Fatal("ambiguous ReadStream succeeded")
+		} else if !IsKind(err, ErrInvalidConfig) {
+			t.Fatalf("ambiguous ReadStream = %v, want ErrInvalidConfig", err)
+		}
+		if after := snapshotVolumeTree(t, root); after != before {
+			t.Fatalf("ambiguous stream open mutated root:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+		if got, err := os.ReadFile(filepath.Join(root, "nested", "config")); err != nil || string(got) != "B" {
+			t.Fatalf("nested/config = %q, %v; want B", got, err)
+		}
+
+		sink, err := fs.WriteStream(ctx, "nested/../nested/file")
+		if err != nil {
+			t.Fatalf("unambiguous WriteStream: %v", err)
+		}
+		if n, err := sink.Write([]byte("clear")); err != nil || n != len("clear") {
+			t.Fatalf("Write = %d, %v", n, err)
+		}
+		if err := sink.Close(ctx); err != nil {
+			t.Fatalf("WriteStream Close: %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(root, "nested", "file")); err != nil || string(got) != "clear" {
+			t.Fatalf("nested/file = %q, %v; want clear", got, err)
+		}
+		stream, err := fs.ReadStream(ctx, "nested/../nested/file")
+		if err != nil {
+			t.Fatalf("unambiguous ReadStream: %v", err)
+		}
+		chunk, err := stream.Recv(ctx)
+		if err != nil || string(chunk) != "clear" {
+			t.Fatalf("ReadStream chunk = %q, %v; want clear", chunk, err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatalf("ReadStream Close: %v", err)
+		}
+	}
+
+	t.Run("bare root", func(t *testing.T) {
+		run(t, &VolumeFs{root: t.TempDir()})
+	})
+	t.Run("retained local volume", func(t *testing.T) {
+		selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+		if err != nil {
+			t.Fatalf("NewLocalContext: %v", err)
+		}
+		volume, err := selected.Volumes().Create(ctx, "stream-ambiguous")
+		if err != nil {
+			t.Fatalf("Create volume: %v", err)
+		}
+		run(t, volume.FS())
+	})
+}
+
 func TestVolumeFsStreamCloseSemantics(t *testing.T) {
 	setupNative(t)
 	ctx := context.Background()

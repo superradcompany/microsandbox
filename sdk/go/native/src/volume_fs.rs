@@ -402,14 +402,16 @@ fn take_volume_write_stream(handle: Handle) -> Result<VolumeWriteEntry, FfiError
 async fn open_volume_read_stream(
     volume: &microsandbox::Volume,
     path: String,
+    clean_path: String,
 ) -> Result<VolumeReadStreamState, FfiError> {
     #[cfg(feature = "local")]
     if volume.local_state().is_some() {
         let local_path = path.clone();
+        let local_clean_path = clean_path.clone();
         let file = volume
             .fs()
             .with_local_root(move |root| {
-                let resolved = root.resolve(&local_path)?;
+                let resolved = checked_local_path(&root, "read", &local_path, &local_clean_path)?;
                 Ok(root.dir.open(resolved)?.into_std())
             })
             .await
@@ -430,14 +432,16 @@ async fn open_volume_read_stream(
 async fn open_volume_write_stream(
     volume: &microsandbox::Volume,
     path: String,
+    clean_path: String,
 ) -> Result<VolumeWriteStreamState, FfiError> {
     #[cfg(feature = "local")]
     if volume.local_state().is_some() {
         let local_path = path.clone();
+        let local_clean_path = clean_path.clone();
         let file = volume
             .fs()
             .with_local_root(move |root| {
-                let resolved = root.resolve(&local_path)?;
+                let resolved = checked_local_path(&root, "write", &local_path, &local_clean_path)?;
                 root.ensure_parent(&resolved)?;
                 Ok(root.dir.create(resolved)?.into_std())
             })
@@ -459,12 +463,14 @@ async fn open_volume_write_stream(
 async fn open_local_root_read_stream(
     target: &str,
     path: &str,
+    clean_path: &str,
 ) -> Result<VolumeReadStreamState, FfiError> {
     let target = target.to_owned();
     let path = path.to_owned();
+    let clean_path = clean_path.to_owned();
     let file = tokio::task::spawn_blocking(move || -> MicrosandboxResult<std::fs::File> {
         let root = RootedVolumeFs::open(Path::new(&target))?;
-        let resolved = root.resolve(&path)?;
+        let resolved = checked_local_path(&root, "read", &path, &clean_path)?;
         Ok(root.dir.open(resolved)?.into_std())
     })
     .await
@@ -480,6 +486,7 @@ async fn open_local_root_read_stream(
 async fn open_local_root_read_stream(
     _target: &str,
     _path: &str,
+    _clean_path: &str,
 ) -> Result<VolumeReadStreamState, FfiError> {
     Err(FfiError::from(MicrosandboxError::local_only(
         microsandbox::Operation::VolumeFsReadStream,
@@ -490,12 +497,14 @@ async fn open_local_root_read_stream(
 async fn open_local_root_write_stream(
     target: &str,
     path: &str,
+    clean_path: &str,
 ) -> Result<VolumeWriteStreamState, FfiError> {
     let target = target.to_owned();
     let path = path.to_owned();
+    let clean_path = clean_path.to_owned();
     let file = tokio::task::spawn_blocking(move || -> MicrosandboxResult<std::fs::File> {
         let root = RootedVolumeFs::open(Path::new(&target))?;
-        let resolved = root.resolve(&path)?;
+        let resolved = checked_local_path(&root, "write", &path, &clean_path)?;
         root.ensure_parent(&resolved)?;
         Ok(root.dir.create(resolved)?.into_std())
     })
@@ -511,6 +520,7 @@ async fn open_local_root_write_stream(
 async fn open_local_root_write_stream(
     _target: &str,
     _path: &str,
+    _clean_path: &str,
 ) -> Result<VolumeWriteStreamState, FfiError> {
     Err(FfiError::from(MicrosandboxError::local_only(
         microsandbox::Operation::VolumeFsWriteStream,
@@ -520,9 +530,10 @@ async fn open_local_root_write_stream(
 async fn open_target_read_stream(
     target: &str,
     path: String,
+    clean_path: String,
 ) -> Result<VolumeReadStreamState, FfiError> {
     if Path::new(target).is_absolute() {
-        return open_local_root_read_stream(target, &path).await;
+        return open_local_root_read_stream(target, &path, &clean_path).await;
     }
     let stream = VolumeFs::with_backend(configured_context(), target)
         .read_stream(&path)
@@ -534,9 +545,10 @@ async fn open_target_read_stream(
 async fn open_target_write_stream(
     target: &str,
     path: String,
+    clean_path: String,
 ) -> Result<VolumeWriteStreamState, FfiError> {
     if Path::new(target).is_absolute() {
-        return open_local_root_write_stream(target, &path).await;
+        return open_local_root_write_stream(target, &path, &clean_path).await;
     }
     let sink = VolumeFs::with_backend(configured_context(), target)
         .write_stream(&path)
@@ -552,6 +564,7 @@ pub unsafe extern "C" fn msb_volume_fs_read_stream(
     resource_handle: Handle,
     name: *const c_char,
     path: *const c_char,
+    clean_path: *const c_char,
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
@@ -562,12 +575,13 @@ pub unsafe extern "C" fn msb_volume_fs_read_stream(
             None
         };
         let path = unsafe { cstr(path) }?;
+        let clean_path = unsafe { cstr(clean_path) }?;
         Ok(Box::pin(async move {
             let state = if let Some(target) = target {
-                open_target_read_stream(&target, path).await?
+                open_target_read_stream(&target, path, clean_path).await?
             } else {
                 let volume = crate::persistent_resource::volume(resource_handle)?;
-                open_volume_read_stream(&volume, path).await?
+                open_volume_read_stream(&volume, path, clean_path).await?
             };
             let stream_handle = register_volume_read_stream(state)?;
             Ok(format!(r#"{{"stream_handle":{stream_handle}}}"#))
@@ -618,6 +632,7 @@ pub unsafe extern "C" fn msb_volume_fs_write_stream(
     resource_handle: Handle,
     name: *const c_char,
     path: *const c_char,
+    clean_path: *const c_char,
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
@@ -628,12 +643,13 @@ pub unsafe extern "C" fn msb_volume_fs_write_stream(
             None
         };
         let path = unsafe { cstr(path) }?;
+        let clean_path = unsafe { cstr(clean_path) }?;
         Ok(Box::pin(async move {
             let state = if let Some(target) = target {
-                open_target_write_stream(&target, path).await?
+                open_target_write_stream(&target, path, clean_path).await?
             } else {
                 let volume = crate::persistent_resource::volume(resource_handle)?;
-                open_volume_write_stream(&volume, path).await?
+                open_volume_write_stream(&volume, path, clean_path).await?
             };
             let stream_handle = register_volume_write_stream(state)?;
             Ok(format!(r#"{{"stream_handle":{stream_handle}}}"#))
@@ -1599,23 +1615,41 @@ mod tests {
     }
 
     #[cfg(feature = "local")]
-    fn open_local_read_stream(root: &Path, path: &str) -> Result<u64, Value> {
+    fn open_local_read_stream(root: &Path, path: &str, clean_path: &str) -> Result<u64, Value> {
         let name = CString::new(root.to_str().unwrap()).unwrap();
         let path = CString::new(path).unwrap();
+        let clean_path = CString::new(clean_path).unwrap();
         let cancel = unsafe { crate::msb_cancel_alloc() };
         let value = call_stream_ffi(|buf, len| unsafe {
-            msb_volume_fs_read_stream(cancel, 0, name.as_ptr(), path.as_ptr(), buf, len)
+            msb_volume_fs_read_stream(
+                cancel,
+                0,
+                name.as_ptr(),
+                path.as_ptr(),
+                clean_path.as_ptr(),
+                buf,
+                len,
+            )
         })?;
         Ok(value["stream_handle"].as_u64().unwrap())
     }
 
     #[cfg(feature = "local")]
-    fn open_local_write_stream(root: &Path, path: &str) -> Result<u64, Value> {
+    fn open_local_write_stream(root: &Path, path: &str, clean_path: &str) -> Result<u64, Value> {
         let name = CString::new(root.to_str().unwrap()).unwrap();
         let path = CString::new(path).unwrap();
+        let clean_path = CString::new(clean_path).unwrap();
         let cancel = unsafe { crate::msb_cancel_alloc() };
         let value = call_stream_ffi(|buf, len| unsafe {
-            msb_volume_fs_write_stream(cancel, 0, name.as_ptr(), path.as_ptr(), buf, len)
+            msb_volume_fs_write_stream(
+                cancel,
+                0,
+                name.as_ptr(),
+                path.as_ptr(),
+                clean_path.as_ptr(),
+                buf,
+                len,
+            )
         })?;
         Ok(value["stream_handle"].as_u64().unwrap())
     }
@@ -1656,7 +1690,8 @@ mod tests {
     fn local_volume_stream_round_trip_large_file() {
         let (_temp, root) = local_root();
         let expected: Vec<u8> = (0..150_000u32).map(|index| (index % 251) as u8).collect();
-        let write_handle = open_local_write_stream(&root, "nested/data.bin").unwrap();
+        let write_handle =
+            open_local_write_stream(&root, "nested/data.bin", "nested/data.bin").unwrap();
         for chunk in expected.chunks(40_000) {
             assert_eq!(
                 write_local_write_stream(write_handle, chunk).unwrap(),
@@ -1669,7 +1704,8 @@ mod tests {
             json!({"ok": true})
         );
 
-        let read_handle = open_local_read_stream(&root, "nested/data.bin").unwrap();
+        let read_handle =
+            open_local_read_stream(&root, "nested/data.bin", "nested/data.bin").unwrap();
         let mut received = Vec::new();
         loop {
             let response = recv_local_read_stream(read_handle).unwrap();
@@ -1701,7 +1737,7 @@ mod tests {
         let (_temp, root) = local_root();
         std::fs::write(root.join("file.txt"), b"content").unwrap();
 
-        let read_handle = open_local_read_stream(&root, "file.txt").unwrap();
+        let read_handle = open_local_read_stream(&root, "file.txt", "file.txt").unwrap();
         assert_eq!(
             close_local_read_stream(read_handle).unwrap(),
             json!({"ok": true})
@@ -1715,7 +1751,7 @@ mod tests {
             "invalid_handle"
         );
 
-        let write_handle = open_local_write_stream(&root, "out.txt").unwrap();
+        let write_handle = open_local_write_stream(&root, "out.txt", "out.txt").unwrap();
         assert_eq!(
             close_local_write_stream(write_handle).unwrap(),
             json!({"ok": true})
@@ -1735,12 +1771,13 @@ mod tests {
     fn local_volume_stream_rejects_missing_path() {
         let (_temp, root) = local_root();
 
-        let error = open_local_read_stream(&root, "missing.txt").unwrap_err();
+        let error = open_local_read_stream(&root, "missing.txt", "missing.txt").unwrap_err();
         assert_eq!(error["kind"], "volume_path_not_found");
         assert!(error["os_error"].as_i64().is_some());
         assert!(!error["message"].as_str().unwrap().is_empty());
 
-        let write_handle = open_local_write_stream(&root, "new/nested/file.txt").unwrap();
+        let write_handle =
+            open_local_write_stream(&root, "new/nested/file.txt", "new/nested/file.txt").unwrap();
         write_local_write_stream(write_handle, b"created").unwrap();
         close_local_write_stream(write_handle).unwrap();
         assert_eq!(
@@ -1749,10 +1786,54 @@ mod tests {
         );
 
         std::fs::write(root.join("existing.txt"), b"longer content").unwrap();
-        let write_handle = open_local_write_stream(&root, "existing.txt").unwrap();
+        let write_handle = open_local_write_stream(&root, "existing.txt", "existing.txt").unwrap();
         write_local_write_stream(write_handle, b"short").unwrap();
         close_local_write_stream(write_handle).unwrap();
         assert_eq!(std::fs::read(root.join("existing.txt")).unwrap(), b"short");
+    }
+
+    #[cfg(all(feature = "local", unix))]
+    #[test]
+    fn local_volume_stream_rejects_ambiguous_symlink_parent_path() {
+        let (_temp, root) = local_root();
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        std::fs::write(root.join("nested/config"), b"keep").unwrap();
+        std::os::unix::fs::symlink("nested/deep", root.join("link")).unwrap();
+
+        let before = snapshot(&root);
+        let read_error = open_local_read_stream(&root, "link/../config", "config").unwrap_err();
+        assert_eq!(read_error["kind"], "invalid_config");
+        assert!(
+            read_error["message"]
+                .as_str()
+                .unwrap()
+                .contains("ambiguous symlink/.. volume path")
+        );
+        let write_error = open_local_write_stream(&root, "link/../config", "config").unwrap_err();
+        assert_eq!(write_error["kind"], "invalid_config");
+        assert!(
+            write_error["message"]
+                .as_str()
+                .unwrap()
+                .contains("ambiguous symlink/.. volume path")
+        );
+        assert_eq!(snapshot(&root), before);
+        assert_eq!(std::fs::read(root.join("nested/config")).unwrap(), b"keep");
+
+        let write_handle =
+            open_local_write_stream(&root, "nested/../nested/file", "nested/file").unwrap();
+        write_local_write_stream(write_handle, b"clear").unwrap();
+        close_local_write_stream(write_handle).unwrap();
+        assert_eq!(std::fs::read(root.join("nested/file")).unwrap(), b"clear");
+
+        let read_handle =
+            open_local_read_stream(&root, "nested/../nested/file", "nested/file").unwrap();
+        let response = recv_local_read_stream(read_handle).unwrap();
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(response["chunk_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(chunk, b"clear");
+        close_local_read_stream(read_handle).unwrap();
     }
 
     #[test]

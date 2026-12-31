@@ -1728,6 +1728,7 @@ char *msb_volume_fs_read_stream(uint64_t cancel_id,
                                 Handle resource_handle,
                                 const char *name,
                                 const char *path,
+                                const char *clean_path,
                                 unsigned char *buf,
                                 uintptr_t buf_len);
 
@@ -1751,6 +1752,7 @@ char *msb_volume_fs_write_stream(uint64_t cancel_id,
                                  Handle resource_handle,
                                  const char *name,
                                  const char *path,
+                                 const char *clean_path,
                                  unsigned char *buf,
                                  uintptr_t buf_len);
 

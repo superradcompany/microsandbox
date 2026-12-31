@@ -49,11 +49,11 @@ func TestVolumeFsStreamsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	expectUnsupported(t, defaultLibrary().requireVolumeFsStreams())
 	ctx := context.Background()
 	expectUnsupported(t, func() error {
-		_, err := OpenVolumeFsReadStream(ctx, nil, "volume-stream-compat", "file")
+		_, err := OpenVolumeFsReadStream(ctx, nil, "volume-stream-compat", "file", "file")
 		return err
 	}())
 	expectUnsupported(t, func() error {
-		_, err := OpenVolumeFsWriteStream(ctx, nil, "volume-stream-compat", "file")
+		_, err := OpenVolumeFsWriteStream(ctx, nil, "volume-stream-compat", "file", "file")
 		return err
 	}())
 }
