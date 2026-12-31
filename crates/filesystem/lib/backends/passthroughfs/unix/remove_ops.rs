@@ -504,14 +504,10 @@ pub(crate) fn do_rename(
                 platform::stat_dev(st),
             )
         });
-        // A rename can renumber a regular file that holds no data. Hold a
-        // descriptor on such a source across the rename, so its new number
-        // can be read from the file itself afterwards and not from a name.
-        // The entry is a regular file, so `O_NONBLOCK` changes nothing unless
-        // a FIFO is swapped in under the name after the stat; that descriptor
-        // then fails the identity check and is dropped.
         let source_pin = match (source_stat.as_ref(), source_key) {
-            (Some(st), Some(key)) if inode::has_unstable_ino_macos(st) => {
+            (Some(st), Some(key))
+                if matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) =>
+            {
                 let fd = unsafe {
                     libc::openat(
                         old_fd.raw(),
@@ -653,6 +649,7 @@ pub(crate) fn do_rename(
         }
 
         let mut renamed_inode = None;
+        let mut exchanged = None;
         if let Some(source_key) = source_key {
             let old_alias = NamespaceAlias::new(olddir, oldname.to_bytes());
             let new_alias = NamespaceAlias::new(newdir, newname.to_bytes());
@@ -694,14 +691,11 @@ pub(crate) fn do_rename(
                     let _ = inode::remove_alias_locked(&mut inodes, source, &old_alias);
                 }
                 if let Some((fd, target_key)) = target_probe {
-                    if target_key != source_key
-                        && let Some(target) = inodes.get_alt(&target_key).cloned()
-                    {
+                    let pin = fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+                    if let Some(target) = inodes.get_alt(&target_key).cloned() {
                         inode::register_alias_locked(&mut inodes, &target, old_alias);
                         let _ = inode::remove_alias_locked(&mut inodes, &target, &new_alias);
-                    }
-                    if let Some(fd) = fd {
-                        unsafe { libc::close(fd) };
+                        exchanged = pin.map(|fd| (fd, target.inode));
                     }
                 }
 
@@ -748,7 +742,7 @@ pub(crate) fn do_rename(
         }
 
         // The table guard above is released: the refresh takes it again.
-        if let (Some(fd), Some(inode)) = (source_pin, renamed_inode) {
+        for (fd, inode) in source_pin.zip(renamed_inode).into_iter().chain(exchanged) {
             inode::refresh_identity_macos(fs, inode, fd.as_raw_fd());
         }
     }
