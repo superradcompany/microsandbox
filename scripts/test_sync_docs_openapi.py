@@ -52,7 +52,10 @@ class OperationIdTests(unittest.TestCase):
         org_paths = {
             "/v1/events": {
                 "get": {"summary": "List audit events", "description": ""}
-            }
+            },
+            "/v1/orgs/{slug}/sandboxes/{sandbox_id}": {
+                "get": {"summary": "Get a sandbox", "description": ""}
+            },
         }
         personal_paths = {
             "/v1/orgs/{slug}/events": {
@@ -64,13 +67,21 @@ class OperationIdTests(unittest.TestCase):
                     "description": "Requires password or TOTP confirmation. Blocked if sole owner.",
                 }
             },
+            "/v1/orgs/{slug}/alerts": {
+                "get": {
+                    "summary": "Read low-credit alert thresholds and notification preferences",
+                    "description": "",
+                }
+            },
         }
         sync.enrich_seo_metadata(org_paths, "organization")
         sync.enrich_seo_metadata(personal_paths, "personal")
 
         org_op = org_paths["/v1/events"]["get"]
+        sandbox_op = org_paths["/v1/orgs/{slug}/sandboxes/{sandbox_id}"]["get"]
         personal_op = personal_paths["/v1/orgs/{slug}/events"]["get"]
         delete_op = personal_paths["/v1/users/me"]["delete"]
+        long_op = personal_paths["/v1/orgs/{slug}/alerts"]["get"]
 
         self.assertNotEqual(
             org_op["x-mint"]["metadata"]["og:title"],
@@ -79,17 +90,35 @@ class OperationIdTests(unittest.TestCase):
         self.assertNotEqual(org_op["description"], personal_op["description"])
         self.assertLessEqual(len(org_op["x-mint"]["metadata"]["og:title"]), 60)
         self.assertLessEqual(len(personal_op["x-mint"]["metadata"]["og:title"]), 60)
-        self.assertIn("organization API key.", org_op["description"])
-        self.assertIn("personal access token.", personal_op["description"])
+        self.assertIn("Microsandbox Cloud API.", org_op["description"])
+        self.assertIn("Microsandbox Personal API.", personal_op["description"])
+        # Raw OpenAPI `{param}` braces must not leak into MDX-rendered descriptions.
+        self.assertNotIn("{", sandbox_op["description"])
+        self.assertNotIn("}", sandbox_op["description"])
+        # Session-authenticated endpoints must not be mislabeled as PAT-only.
         self.assertIn("Requires password or TOTP confirmation.", delete_op["description"])
+        self.assertNotIn("personal access token", delete_op["description"].lower())
         self.assertNotIn("description", delete_op["x-mint"]["metadata"])
+        # Trimmed fallback titles must not end on a dangling conjunction/preposition.
+        long_title = long_op["x-mint"]["metadata"]["og:title"]
+        self.assertLessEqual(len(long_title), 60)
+        self.assertFalse(long_title.endswith(" and (Personal API)"))
+
+        # Idempotent across repeated runs.
+        snapshot = json.dumps(personal_paths, sort_keys=True)
+        sync.enrich_seo_metadata(personal_paths, "personal")
+        self.assertEqual(snapshot, json.dumps(personal_paths, sort_keys=True))
+
+        # Missing summaries must fail instead of interpolating raw `{param}` paths.
+        with self.assertRaisesRegex(SystemExit, "missing summary"):
+            sync.enrich_seo_metadata({"/v1/orgs/{slug}/foo": {"get": {}}}, "personal")
 
     def test_checked_in_references_have_complete_unique_seo_metadata(self):
         seen_titles = {}
         seen_descriptions = {}
-        for name, expected_auth in (
-            ("openapi.json", "Authenticated with an organization API key."),
-            ("openapi.personal.json", "Authenticated with a personal access token."),
+        for name, expected_api in (
+            ("openapi.json", "Microsandbox Cloud API."),
+            ("openapi.personal.json", "Microsandbox Personal API."),
         ):
             spec = json.loads((sync.REPO / "docs/api-reference" / name).read_text())
             for path, ops in spec["paths"].items():
@@ -100,8 +129,14 @@ class OperationIdTests(unittest.TestCase):
                     desc = (op.get("description") or "").strip()
                     self.assertTrue(desc, f"missing description on {route}")
                     self.assertTrue(
-                        desc.endswith(expected_auth),
-                        f"description truncated or missing auth on {route}: {desc}",
+                        desc.endswith(expected_api),
+                        f"description missing API scope on {route}: {desc}",
+                    )
+                    # Unescaped `{param}` outside code spans gets stripped by Mintlify MDX.
+                    self.assertNotRegex(
+                        desc,
+                        r"/\{[^}]+\}",
+                        f"raw OpenAPI path placeholder in description on {route}: {desc}",
                     )
                     meta = op.get("x-mint", {}).get("metadata", {})
                     title = meta.get("og:title", "")

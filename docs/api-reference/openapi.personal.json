@@ -18,7 +18,7 @@
   "paths": {
     "/v1/users/me": {
       "delete": {
-        "description": "Deletes the account's personal information, signs out active sessions, removes\norganization memberships, and revokes pending invitations sent by the user.\nAudit history is retained.\n\nRequires fresh credential proof: the current password (password-backed\naccounts) or a TOTP code (MFA-enabled accounts). At least one must be\nsupplied; both being valid is fine but a single matching proof is enough.\n\nReturns `409 Conflict` if the user is the sole owner of an organization -\nownership must be transferred first.\n\nAuthenticated with a personal access token.",
+        "description": "Deletes the account's personal information, signs out active sessions, removes\norganization memberships, and revokes pending invitations sent by the user.\nAudit history is retained.\n\nRequires fresh credential proof: the current password (password-backed\naccounts) or a TOTP code (MFA-enabled accounts). At least one must be\nsupplied; both being valid is fine but a single matching proof is enough.\n\nReturns `409 Conflict` if the user is the sole owner of an organization -\nownership must be transferred first.\n\nPart of the Microsandbox Personal API.",
         "operationId": "delete_me",
         "requestBody": {
           "content": {
@@ -62,7 +62,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Delete your account (Personal Token) - Microsandbox"
+            "og:title": "Delete your account (Personal API) - Microsandbox"
           }
         }
       },
@@ -92,10 +92,10 @@
         "tags": [
           "Account"
         ],
-        "description": "Get your profile via GET /v1/users/me on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get your profile using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get your profile (Personal Token) - Microsandbox"
+            "og:title": "Get your profile (Personal API) - Microsandbox"
           }
         }
       },
@@ -135,10 +135,10 @@
         "tags": [
           "Account"
         ],
-        "description": "Update your profile via PATCH /v1/users/me on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update your profile using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update your profile (Personal Token) - Microsandbox"
+            "og:title": "Update your profile (Personal API) - Microsandbox"
           }
         }
       }
@@ -173,15 +173,15 @@
         "tags": [
           "Organization"
         ],
-        "description": "List your organizations via GET /v1/orgs on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List your organizations using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List your organizations (Personal Token) - Microsandbox"
+            "og:title": "List your organizations (Personal API) - Microsandbox"
           }
         }
       },
       "post": {
-        "description": "The current user becomes its owner. Authenticated with a personal access token.",
+        "description": "The current user becomes its owner. Part of the Microsandbox Personal API.",
         "operationId": "create_org",
         "requestBody": {
           "content": {
@@ -225,14 +225,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Create an organization (Personal Token) - Microsandbox"
+            "og:title": "Create an organization (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}": {
       "delete": {
-        "description": "Hides the organization immediately and schedules its resources for cleanup.\nThe request must confirm the organization slug.\n\nAuthenticated with a personal access token.",
+        "description": "Hides the organization immediately and schedules its resources for cleanup.\nThe request must confirm the organization slug.\n\nPart of the Microsandbox Personal API.",
         "operationId": "delete_org",
         "parameters": [
           {
@@ -287,7 +287,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Delete an organization (Personal Token) - Microsandbox"
+            "og:title": "Delete an organization (Personal API) - Microsandbox"
           }
         }
       },
@@ -331,10 +331,10 @@
         "tags": [
           "Organization"
         ],
-        "description": "Get an organization via GET /v1/orgs/{slug} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get an organization using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get an organization (Personal Token) - Microsandbox"
+            "og:title": "Get an organization (Personal API) - Microsandbox"
           }
         }
       },
@@ -388,10 +388,10 @@
         "tags": [
           "Organization"
         ],
-        "description": "Update an organization via PATCH /v1/orgs/{slug} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update an organization using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update an organization (Personal Token) - Microsandbox"
+            "og:title": "Update an organization (Personal API) - Microsandbox"
           }
         }
       }
@@ -456,10 +456,10 @@
         "tags": [
           "Members"
         ],
-        "description": "List organization members via GET /v1/orgs/{slug}/members on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List organization members using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List organization members (Personal Token) - Microsandbox"
+            "og:title": "List organization members (Personal API) - Microsandbox"
           }
         }
       }
@@ -521,10 +521,10 @@
         "tags": [
           "Members"
         ],
-        "description": "Remove a member via DELETE /v1/orgs/{slug}/members/{user_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Remove a member using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Remove a member (Personal Token) - Microsandbox"
+            "og:title": "Remove a member (Personal API) - Microsandbox"
           }
         }
       },
@@ -591,10 +591,10 @@
         "tags": [
           "Members"
         ],
-        "description": "Change a member's role via PATCH /v1/orgs/{slug}/members/{user_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Change a member's role using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Change a member's role (Personal Token) - Microsandbox"
+            "og:title": "Change a member's role (Personal API) - Microsandbox"
           }
         }
       }
@@ -643,10 +643,10 @@
         "tags": [
           "Invites"
         ],
-        "description": "Accept an invite via POST /v1/invites/{token}/accept on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Accept an invite using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Accept an invite (Personal Token) - Microsandbox"
+            "og:title": "Accept an invite (Personal API) - Microsandbox"
           }
         }
       }
@@ -695,10 +695,10 @@
         "tags": [
           "Invites"
         ],
-        "description": "Decline an invite via POST /v1/invites/{token}/decline on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Decline an invite using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Decline an invite (Personal Token) - Microsandbox"
+            "og:title": "Decline an invite (Personal API) - Microsandbox"
           }
         }
       }
@@ -747,10 +747,10 @@
         "tags": [
           "Invites"
         ],
-        "description": "List pending invites via GET /v1/orgs/{slug}/invites on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List pending invites using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List pending invites (Personal Token) - Microsandbox"
+            "og:title": "List pending invites (Personal API) - Microsandbox"
           }
         }
       },
@@ -810,10 +810,10 @@
         "tags": [
           "Invites"
         ],
-        "description": "Invite a member via POST /v1/orgs/{slug}/invites on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Invite a member using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Invite a member (Personal Token) - Microsandbox"
+            "og:title": "Invite a member (Personal API) - Microsandbox"
           }
         }
       }
@@ -872,10 +872,10 @@
         "tags": [
           "Invites"
         ],
-        "description": "Cancel an invite via DELETE /v1/orgs/{slug}/invites/{invite_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Cancel an invite using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Cancel an invite (Personal Token) - Microsandbox"
+            "og:title": "Cancel an invite (Personal API) - Microsandbox"
           }
         }
       }
@@ -924,10 +924,10 @@
         "tags": [
           "OIDC"
         ],
-        "description": "Remove organization SSO settings via DELETE /v1/orgs/{slug}/oidc on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Remove organization SSO settings using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Remove organization SSO settings (Personal Token)"
+            "og:title": "Remove organization SSO settings (Personal API)"
           }
         }
       },
@@ -974,10 +974,10 @@
         "tags": [
           "OIDC"
         ],
-        "description": "Get organization SSO settings via GET /v1/orgs/{slug}/oidc on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get organization SSO settings using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get organization SSO settings (Personal Token)"
+            "og:title": "Get organization SSO settings (Personal API) - Microsandbox"
           }
         }
       },
@@ -1031,17 +1031,17 @@
         "tags": [
           "OIDC"
         ],
-        "description": "Configure organization SSO via PUT /v1/orgs/{slug}/oidc on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Configure organization SSO using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Configure organization SSO (Personal Token) - Microsandbox"
+            "og:title": "Configure organization SSO (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/api-keys": {
       "get": {
-        "description": "Admins and owners see all keys. Members see only their own keys. Authenticated with a personal access token.",
+        "description": "Admins and owners see all keys. Members see only their own keys. Part of the Microsandbox Personal API.",
         "operationId": "list_api_keys",
         "parameters": [
           {
@@ -1102,14 +1102,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "List API keys (Personal Token) - Microsandbox"
+            "og:title": "List API keys (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/users/me/pats": {
       "get": {
-        "description": "Returns metadata without token values. Authenticated with a personal access token.",
+        "description": "Returns metadata without token values. Part of the Microsandbox Personal API.",
         "operationId": "list_pats",
         "responses": {
           "200": {
@@ -1140,14 +1140,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "List personal tokens (Personal Token) - Microsandbox"
+            "og:title": "List personal tokens (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/users/me/pats/{id}": {
       "delete": {
-        "description": "Returns not found when the token is missing or already revoked. Authenticated with a personal access token.",
+        "description": "Returns not found when the token is missing or already revoked. Part of the Microsandbox Personal API.",
         "operationId": "revoke_pat",
         "parameters": [
           {
@@ -1190,14 +1190,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Revoke a personal token (Personal Token) - Microsandbox"
+            "og:title": "Revoke a personal token (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/registries": {
       "get": {
-        "description": "Returns credential metadata without secret values. Authenticated with a personal access token.",
+        "description": "Returns credential metadata without secret values. Part of the Microsandbox Personal API.",
         "operationId": "list_registry_credentials",
         "parameters": [
           {
@@ -1242,12 +1242,12 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "List registry credentials (Personal Token) - Microsandbox"
+            "og:title": "List registry credentials (Personal API) - Microsandbox"
           }
         }
       },
       "put": {
-        "description": "Each registry host can have one stored credential. Authenticated with a personal access token.",
+        "description": "Each registry host can have one stored credential. Part of the Microsandbox Personal API.",
         "operationId": "upsert_registry_credential",
         "parameters": [
           {
@@ -1302,7 +1302,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Create or update a registry credential (Personal Token)"
+            "og:title": "Create or update a registry credential (Personal API)"
           }
         }
       }
@@ -1361,17 +1361,17 @@
         "tags": [
           "Registry credentials"
         ],
-        "description": "Delete a registry credential via DELETE /v1/orgs/{slug}/registries/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a registry credential using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a registry credential (Personal Token) - Microsandbox"
+            "og:title": "Delete a registry credential (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/sandbox-slug/check": {
       "get": {
-        "description": "Check whether the sandbox slug is valid and available. Authenticated with a personal access token.",
+        "description": "Check whether the sandbox slug is valid and available. Part of the Microsandbox Personal API.",
         "operationId": "check_slug",
         "parameters": [
           {
@@ -1419,14 +1419,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Check sandbox name availability (Personal Token)"
+            "og:title": "Check sandbox name availability (Personal API)"
           }
         }
       }
     },
     "/v1/orgs/{slug}/sandbox-slug/suggest": {
       "get": {
-        "description": "Generate an available sandbox slug, built from `name` when given. Authenticated with a personal access token.",
+        "description": "Generate an available sandbox slug, built from `name` when given. Part of the Microsandbox Personal API.",
         "operationId": "suggest_slug",
         "parameters": [
           {
@@ -1477,7 +1477,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Suggest a sandbox slug (Personal Token) - Microsandbox"
+            "og:title": "Suggest a sandbox slug (Personal API) - Microsandbox"
           }
         }
       }
@@ -1551,15 +1551,15 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "List sandboxes via GET /v1/orgs/{slug}/sandboxes on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List sandboxes using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List sandboxes (Personal Token) - Microsandbox"
+            "og:title": "List sandboxes (Personal API) - Microsandbox"
           }
         }
       },
       "post": {
-        "description": "By default, the sandbox is created without starting. Use `start=true` to\nstart it immediately and `wait_for=running` to wait until it is ready.\n\nAuthenticated with a personal access token.",
+        "description": "By default, the sandbox is created without starting. Use `start=true` to\nstart it immediately and `wait_for=running` to wait until it is ready.\n\nPart of the Microsandbox Personal API.",
         "operationId": "create_sandbox",
         "parameters": [
           {
@@ -1659,14 +1659,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Create a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Create a sandbox (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/sandboxes/{sandbox_id}": {
       "delete": {
-        "description": "Resource cleanup continues asynchronously. Authenticated with a personal access token.",
+        "description": "Resource cleanup continues asynchronously. Part of the Microsandbox Personal API.",
         "operationId": "delete_sandbox",
         "parameters": [
           {
@@ -1718,7 +1718,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Delete a sandbox (Personal API) - Microsandbox"
           }
         }
       },
@@ -1772,10 +1772,10 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "Get a sandbox via GET /v1/orgs/{slug}/sandboxes/{sandbox_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a sandbox using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Get a sandbox (Personal API) - Microsandbox"
           }
         }
       },
@@ -1851,16 +1851,16 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "Update a sandbox via PATCH /v1/orgs/{slug}/sandboxes/{sandbox_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update a sandbox using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Update a sandbox (Personal API) - Microsandbox"
           }
         }
       },
       "put": {
         "deprecated": true,
-        "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously. Authenticated with a personal access token.",
+        "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously. Part of the Microsandbox Personal API.",
         "operationId": "modify_sandbox",
         "parameters": [
           {
@@ -1934,14 +1934,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Accept a sandbox configuration modification (Personal Token)"
+            "og:title": "Accept a sandbox configuration modification (Personal API)"
           }
         }
       }
     },
     "/v1/orgs/{slug}/sandboxes/{sandbox_id}/metrics": {
       "get": {
-        "description": "Returns CPU, memory, disk, and network metrics for a time range. Authenticated with a personal access token.",
+        "description": "Returns CPU, memory, disk, and network metrics for a time range. Part of the Microsandbox Personal API.",
         "operationId": "get_sandbox_metrics",
         "parameters": [
           {
@@ -2027,7 +2027,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Get sandbox metrics (Personal Token) - Microsandbox"
+            "og:title": "Get sandbox metrics (Personal API) - Microsandbox"
           }
         }
       }
@@ -2102,17 +2102,17 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "Plan a sandbox secret modification on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Plan a sandbox secret modification using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Plan a sandbox secret modification (Personal Token)"
+            "og:title": "Plan a sandbox secret modification (Personal API)"
           }
         }
       }
     },
     "/v1/orgs/{slug}/sandboxes/{sandbox_id}/restart": {
       "post": {
-        "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead. Authenticated with a personal access token.",
+        "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead. Part of the Microsandbox Personal API.",
         "operationId": "restart_sandbox",
         "parameters": [
           {
@@ -2202,7 +2202,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Restart a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Restart a sandbox (Personal API) - Microsandbox"
           }
         }
       }
@@ -2297,10 +2297,10 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "Start a sandbox via POST /v1/orgs/{slug}/sandboxes/{sandbox_id}/start on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Start a sandbox using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Start a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Start a sandbox (Personal API) - Microsandbox"
           }
         }
       }
@@ -2362,10 +2362,10 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "Stop a sandbox via POST /v1/orgs/{slug}/sandboxes/{sandbox_id}/stop on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Stop a sandbox using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Stop a sandbox (Personal Token) - Microsandbox"
+            "og:title": "Stop a sandbox (Personal API) - Microsandbox"
           }
         }
       }
@@ -2424,10 +2424,10 @@
         "tags": [
           "Sandboxes"
         ],
-        "description": "List mounted volumes via GET /v1/orgs/{slug}/sandboxes/{sandbox_id}/volumes on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List mounted volumes using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List mounted volumes (Personal Token) - Microsandbox"
+            "og:title": "List mounted volumes (Personal API) - Microsandbox"
           }
         }
       }
@@ -2492,10 +2492,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "List snapshot-eligible sandboxes on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List snapshot-eligible sandboxes using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List snapshot-eligible sandboxes (Personal Token)"
+            "og:title": "List snapshot-eligible sandboxes (Personal API)"
           }
         }
       }
@@ -2569,10 +2569,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "List snapshot operations via GET /v1/orgs/{slug}/snapshot-operations on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List snapshot operations using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List snapshot operations (Personal Token) - Microsandbox"
+            "og:title": "List snapshot operations (Personal API) - Microsandbox"
           }
         }
       }
@@ -2628,10 +2628,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Get a snapshot operation on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a snapshot operation using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a snapshot operation (Personal Token) - Microsandbox"
+            "og:title": "Get a snapshot operation (Personal API) - Microsandbox"
           }
         }
       }
@@ -2696,10 +2696,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "List snapshots via GET /v1/orgs/{slug}/snapshots on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List snapshots using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List snapshots (Personal Token) - Microsandbox"
+            "og:title": "List snapshots (Personal API) - Microsandbox"
           }
         }
       },
@@ -2765,10 +2765,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Create a snapshot via POST /v1/orgs/{slug}/snapshots on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Create a snapshot using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Create a snapshot (Personal Token) - Microsandbox"
+            "og:title": "Create a snapshot (Personal API) - Microsandbox"
           }
         }
       }
@@ -2823,10 +2823,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Delete a snapshot by name via DELETE /v1/orgs/{slug}/snapshots/by-name/{name} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a snapshot by name using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a snapshot by name (Personal Token) - Microsandbox"
+            "og:title": "Delete a snapshot by name (Personal API) - Microsandbox"
           }
         }
       },
@@ -2879,10 +2879,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Get a snapshot by name via GET /v1/orgs/{slug}/snapshots/by-name/{name} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a snapshot by name using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a snapshot by name (Personal Token) - Microsandbox"
+            "og:title": "Get a snapshot by name (Personal API) - Microsandbox"
           }
         }
       }
@@ -2938,10 +2938,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Delete a snapshot by ID via DELETE /v1/orgs/{slug}/snapshots/{snapshot_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a snapshot by ID using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a snapshot by ID (Personal Token) - Microsandbox"
+            "og:title": "Delete a snapshot by ID (Personal API) - Microsandbox"
           }
         }
       },
@@ -2995,10 +2995,10 @@
         "tags": [
           "Snapshots"
         ],
-        "description": "Get a snapshot by ID via GET /v1/orgs/{slug}/snapshots/{snapshot_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a snapshot by ID using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a snapshot by ID (Personal Token) - Microsandbox"
+            "og:title": "Get a snapshot by ID (Personal API) - Microsandbox"
           }
         }
       }
@@ -3047,10 +3047,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "List volumes via GET /v1/orgs/{slug}/volumes on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List volumes using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List volumes (Personal Token) - Microsandbox"
+            "og:title": "List volumes (Personal API) - Microsandbox"
           }
         }
       },
@@ -3110,10 +3110,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Create a volume via POST /v1/orgs/{slug}/volumes on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Create a volume using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Create a volume (Personal Token) - Microsandbox"
+            "og:title": "Create a volume (Personal API) - Microsandbox"
           }
         }
       }
@@ -3174,10 +3174,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Delete a volume by name via DELETE /v1/orgs/{slug}/volumes/by-name/{name} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a volume by name using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a volume by name (Personal Token) - Microsandbox"
+            "og:title": "Delete a volume by name (Personal API) - Microsandbox"
           }
         }
       },
@@ -3233,10 +3233,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Get a volume by name via GET /v1/orgs/{slug}/volumes/by-name/{name} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a volume by name using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a volume by name (Personal Token) - Microsandbox"
+            "og:title": "Get a volume by name (Personal API) - Microsandbox"
           }
         }
       }
@@ -3282,10 +3282,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Get the default volume via GET /v1/orgs/{slug}/volumes/default on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get the default volume using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get the default volume (Personal Token) - Microsandbox"
+            "og:title": "Get the default volume (Personal API) - Microsandbox"
           }
         }
       }
@@ -3347,10 +3347,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Delete a volume via DELETE /v1/orgs/{slug}/volumes/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a volume using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a volume (Personal Token) - Microsandbox"
+            "og:title": "Delete a volume (Personal API) - Microsandbox"
           }
         }
       },
@@ -3410,10 +3410,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Get a volume via GET /v1/orgs/{slug}/volumes/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get a volume using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get a volume (Personal Token) - Microsandbox"
+            "og:title": "Get a volume (Personal API) - Microsandbox"
           }
         }
       },
@@ -3486,10 +3486,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Update a volume via PATCH /v1/orgs/{slug}/volumes/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update a volume using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update a volume (Personal Token) - Microsandbox"
+            "og:title": "Update a volume (Personal API) - Microsandbox"
           }
         }
       }
@@ -3575,10 +3575,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Delete a file or directory via DELETE /v1/orgs/{slug}/volumes/{id}/files on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Delete a file or directory using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a file or directory (Personal Token) - Microsandbox"
+            "og:title": "Delete a file or directory (Personal API) - Microsandbox"
           }
         }
       },
@@ -3650,10 +3650,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "List directory contents via GET /v1/orgs/{slug}/volumes/{id}/files on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List directory contents using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List directory contents (Personal Token) - Microsandbox"
+            "og:title": "List directory contents (Personal API) - Microsandbox"
           }
         }
       }
@@ -3727,10 +3727,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Read a file via GET /v1/orgs/{slug}/volumes/{id}/files/content on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Read a file using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Read a file (Personal Token) - Microsandbox"
+            "og:title": "Read a file (Personal API) - Microsandbox"
           }
         }
       },
@@ -3812,10 +3812,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Write a file via PUT /v1/orgs/{slug}/volumes/{id}/files/content on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Write a file using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Write a file (Personal Token) - Microsandbox"
+            "og:title": "Write a file (Personal API) - Microsandbox"
           }
         }
       }
@@ -3890,10 +3890,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Copy a file or directory via POST /v1/orgs/{slug}/volumes/{id}/files/copy on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Copy a file or directory using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Copy a file or directory (Personal Token) - Microsandbox"
+            "og:title": "Copy a file or directory (Personal API) - Microsandbox"
           }
         }
       }
@@ -3967,10 +3967,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Check if a file exists via GET /v1/orgs/{slug}/volumes/{id}/files/exists on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Check if a file exists using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Check if a file exists (Personal Token) - Microsandbox"
+            "og:title": "Check if a file exists (Personal API) - Microsandbox"
           }
         }
       },
@@ -4043,10 +4043,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Check if files exist via POST /v1/orgs/{slug}/volumes/{id}/files/exists on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Check if files exist using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Check if files exist (Personal Token) - Microsandbox"
+            "og:title": "Check if files exist (Personal API) - Microsandbox"
           }
         }
       }
@@ -4121,10 +4121,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Create a directory via POST /v1/orgs/{slug}/volumes/{id}/files/mkdir on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Create a directory using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Create a directory (Personal Token) - Microsandbox"
+            "og:title": "Create a directory (Personal API) - Microsandbox"
           }
         }
       }
@@ -4199,10 +4199,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Move a file or directory via POST /v1/orgs/{slug}/volumes/{id}/files/rename on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Move a file or directory using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Move a file or directory (Personal Token) - Microsandbox"
+            "og:title": "Move a file or directory (Personal API) - Microsandbox"
           }
         }
       }
@@ -4276,10 +4276,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Get file details via GET /v1/orgs/{slug}/volumes/{id}/files/stat on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get file details using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get file details (Personal Token) - Microsandbox"
+            "og:title": "Get file details (Personal API) - Microsandbox"
           }
         }
       }
@@ -4372,10 +4372,10 @@
         "tags": [
           "Volumes"
         ],
-        "description": "Get volume metrics via GET /v1/orgs/{slug}/volumes/{id}/metrics on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get volume metrics using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get volume metrics (Personal Token) - Microsandbox"
+            "og:title": "Get volume metrics (Personal API) - Microsandbox"
           }
         }
       }
@@ -4424,10 +4424,10 @@
         "tags": [
           "Quotas"
         ],
-        "description": "Get quota usage via GET /v1/orgs/{slug}/quotas on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get quota usage using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get quota usage (Personal Token) - Microsandbox"
+            "og:title": "Get quota usage (Personal API) - Microsandbox"
           }
         }
       }
@@ -4473,17 +4473,17 @@
         "tags": [
           "Billing"
         ],
-        "description": "Get billing summary via GET /v1/orgs/{slug}/billing on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get billing summary using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get billing summary (Personal Token) - Microsandbox"
+            "og:title": "Get billing summary (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/cancel": {
       "post": {
-        "description": "Cancellation takes effect at the end of the billing period. Authenticated with a personal access token.",
+        "description": "Cancellation takes effect at the end of the billing period. Part of the Microsandbox Personal API.",
         "operationId": "cancel_subscription",
         "parameters": [
           {
@@ -4525,7 +4525,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Cancel the subscription (Personal Token) - Microsandbox"
+            "og:title": "Cancel the subscription (Personal API) - Microsandbox"
           }
         }
       }
@@ -4571,10 +4571,10 @@
         "tags": [
           "Billing"
         ],
-        "description": "List invoices via GET /v1/orgs/{slug}/billing/invoices on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List invoices using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List invoices (Personal Token) - Microsandbox"
+            "og:title": "List invoices (Personal API) - Microsandbox"
           }
         }
       }
@@ -4629,17 +4629,17 @@
         "tags": [
           "Billing"
         ],
-        "description": "Get an invoice via GET /v1/orgs/{slug}/billing/invoices/{invoice_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get an invoice using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get an invoice (Personal Token) - Microsandbox"
+            "og:title": "Get an invoice (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/payment-portal": {
       "get": {
-        "description": "Returns a URL for managing payment methods. Authenticated with a personal access token.",
+        "description": "Returns a URL for managing payment methods. Part of the Microsandbox Personal API.",
         "operationId": "payment_portal",
         "parameters": [
           {
@@ -4681,7 +4681,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Open the payment portal (Personal Token) - Microsandbox"
+            "og:title": "Open the payment portal (Personal API) - Microsandbox"
           }
         }
       }
@@ -4740,10 +4740,10 @@
         "tags": [
           "Billing"
         ],
-        "description": "Change the billing plan via PUT /v1/orgs/{slug}/billing/plan on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Change the billing plan using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Change the billing plan (Personal Token) - Microsandbox"
+            "og:title": "Change the billing plan (Personal API) - Microsandbox"
           }
         }
       }
@@ -4789,17 +4789,17 @@
         "tags": [
           "Billing"
         ],
-        "description": "List billing plans via GET /v1/orgs/{slug}/billing/plans on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List billing plans using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List billing plans (Personal Token) - Microsandbox"
+            "og:title": "List billing plans (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/setup-payment": {
       "post": {
-        "description": "Starts a $0 Stripe setup-mode Checkout session via Autumn so Free-tier\norganizations can attach a card and unlock outbound internet access without\nupgrading their plan.\n\nAuthenticated with a personal access token.",
+        "description": "Starts a $0 Stripe setup-mode Checkout session via Autumn so Free-tier\norganizations can attach a card and unlock outbound internet access without\nupgrading their plan.\n\nPart of the Microsandbox Personal API.",
         "operationId": "setup_payment",
         "parameters": [
           {
@@ -4851,14 +4851,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Set up a payment method (Personal Token) - Microsandbox"
+            "og:title": "Set up a payment method (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/sync-payment-method": {
       "post": {
-        "description": "Immediately checks Autumn/Stripe for a saved payment method so outbound\ninternet access unlocks in real time after returning from Checkout.\n\nAuthenticated with a personal access token.",
+        "description": "Immediately checks Autumn/Stripe for a saved payment method so outbound\ninternet access unlocks in real time after returning from Checkout.\n\nPart of the Microsandbox Personal API.",
         "operationId": "sync_payment_method",
         "parameters": [
           {
@@ -4900,7 +4900,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Sync payment method status (Personal Token) - Microsandbox"
+            "og:title": "Sync payment method status (Personal API) - Microsandbox"
           }
         }
       }
@@ -4961,17 +4961,17 @@
         "tags": [
           "Billing"
         ],
-        "description": "Get upcoming invoice preview via GET /v1/orgs/{slug}/billing/usage on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get upcoming invoice preview using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get upcoming invoice preview (Personal Token) - Microsandbox"
+            "og:title": "Get upcoming invoice preview (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/usage/sandbox": {
       "get": {
-        "description": "Groups compute usage by sandbox and day for the requested time range. Authenticated with a personal access token.",
+        "description": "Groups compute usage by sandbox and day for the requested time range. Part of the Microsandbox Personal API.",
         "operationId": "get_sandbox_breakdown",
         "parameters": [
           {
@@ -5028,14 +5028,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Get sandbox usage (Personal Token) - Microsandbox"
+            "og:title": "Get sandbox usage (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/billing/usage/storage": {
       "get": {
-        "description": "Groups persistent storage usage by volume and day for the requested time range. Authenticated with a personal access token.",
+        "description": "Groups persistent storage usage by volume and day for the requested time range. Part of the Microsandbox Personal API.",
         "operationId": "get_storage_breakdown",
         "parameters": [
           {
@@ -5092,7 +5092,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Get storage usage (Personal Token) - Microsandbox"
+            "og:title": "Get storage usage (Personal API) - Microsandbox"
           }
         }
       }
@@ -5148,10 +5148,10 @@
         "tags": [
           "Billing"
         ],
-        "description": "Get billing wallet status via GET /v1/orgs/{slug}/billing/wallet on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get billing wallet status using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get billing wallet status (Personal Token) - Microsandbox"
+            "og:title": "Get billing wallet status (Personal API) - Microsandbox"
           }
         }
       }
@@ -5209,10 +5209,10 @@
         "tags": [
           "Billing"
         ],
-        "description": "List wallet invoice activity via GET /v1/orgs/{slug}/billing/wallet/activity on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List wallet invoice activity using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List wallet invoice activity (Personal Token) - Microsandbox"
+            "og:title": "List wallet invoice activity (Personal API) - Microsandbox"
           }
         }
       }
@@ -5271,10 +5271,10 @@
         "tags": [
           "Billing"
         ],
-        "description": "Update wallet auto top-up via PUT /v1/orgs/{slug}/billing/wallet/auto-top-up on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update wallet auto top-up using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update wallet auto top-up (Personal Token) - Microsandbox"
+            "og:title": "Update wallet auto top-up (Personal API) - Microsandbox"
           }
         }
       }
@@ -5333,17 +5333,17 @@
         "tags": [
           "Billing"
         ],
-        "description": "Purchase billing wallet credits via POST /v1/orgs/{slug}/billing/wallet/top-ups on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Purchase billing wallet credits using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Purchase billing wallet credits (Personal Token)"
+            "og:title": "Purchase billing wallet credits (Personal API)"
           }
         }
       }
     },
     "/v1/orgs/{slug}/events": {
       "get": {
-        "description": "Returns customer-visible audit events with optional filters. Authenticated with a personal access token.",
+        "description": "Returns customer-visible audit events with optional filters. Part of the Microsandbox Personal API.",
         "operationId": "list_events",
         "parameters": [
           {
@@ -5448,7 +5448,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "List audit events (Personal Token) - Microsandbox"
+            "og:title": "List audit events (Personal API) - Microsandbox"
           }
         }
       }
@@ -5507,10 +5507,10 @@
         "tags": [
           "Audit events"
         ],
-        "description": "Get an audit event via GET /v1/orgs/{slug}/events/{event_id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get an audit event using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get an audit event (Personal Token) - Microsandbox"
+            "og:title": "Get an audit event (Personal API) - Microsandbox"
           }
         }
       }
@@ -5550,10 +5550,10 @@
         "tags": [
           "Metrics export"
         ],
-        "description": "Remove organization metrics export via DELETE /v1/orgs/{slug}/metrics-export on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Remove organization metrics export using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Remove organization metrics export (Personal Token)"
+            "og:title": "Remove organization metrics export (Personal API)"
           }
         }
       },
@@ -5591,10 +5591,10 @@
         "tags": [
           "Metrics export"
         ],
-        "description": "Get organization metrics export via GET /v1/orgs/{slug}/metrics-export on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get organization metrics export using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get organization metrics export (Personal Token)"
+            "og:title": "Get organization metrics export (Personal API)"
           }
         }
       },
@@ -5642,17 +5642,17 @@
         "tags": [
           "Metrics export"
         ],
-        "description": "Configure organization metrics export via PUT /v1/orgs/{slug}/metrics-export on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Configure organization metrics export using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Configure organization metrics export (Personal Token)"
+            "og:title": "Configure organization metrics export (Personal API)"
           }
         }
       }
     },
     "/v1/orgs/{slug}/webhooks": {
       "get": {
-        "description": "Provisions on first use and realigns capture with the provider's endpoint list. Authenticated with a personal access token.",
+        "description": "Provisions on first use and realigns capture with the provider's endpoint list. Part of the Microsandbox Personal API.",
         "operationId": "status",
         "parameters": [
           {
@@ -5687,14 +5687,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Get webhook delivery status (Personal Token) - Microsandbox"
+            "og:title": "Get webhook delivery status (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/webhooks/activate": {
       "post": {
-        "description": "Capture starts with the organization's first endpoint, not here. Authenticated with a personal access token.",
+        "description": "Capture starts with the organization's first endpoint, not here. Part of the Microsandbox Personal API.",
         "operationId": "activate",
         "parameters": [
           {
@@ -5722,7 +5722,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Activate organization webhooks (Personal Token)"
+            "og:title": "Activate organization webhooks (Personal API) - Microsandbox"
           }
         }
       }
@@ -5769,15 +5769,15 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "List webhook endpoints via GET /v1/orgs/{slug}/webhooks/endpoints on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List webhook endpoints using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List webhook endpoints (Personal Token) - Microsandbox"
+            "og:title": "List webhook endpoints (Personal API) - Microsandbox"
           }
         }
       },
       "post": {
-        "description": "The first endpoint starts a fresh capture period: any earlier backlog is cancelled\nand in-progress sends finish first. A stable request ID makes retries safe after a\nlost response.\n\nAuthenticated with a personal access token.",
+        "description": "The first endpoint starts a fresh capture period: any earlier backlog is cancelled\nand in-progress sends finish first. A stable request ID makes retries safe after a\nlost response.\n\nPart of the Microsandbox Personal API.",
         "operationId": "create_endpoint",
         "parameters": [
           {
@@ -5822,14 +5822,14 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Create a webhook endpoint (Personal Token) - Microsandbox"
+            "og:title": "Create a webhook endpoint (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/webhooks/endpoints/{id}": {
       "delete": {
-        "description": "Removing the last endpoint stops capture and discards unsent events. Authenticated with a personal access token.",
+        "description": "Removing the last endpoint stops capture and discards unsent events. Part of the Microsandbox Personal API.",
         "operationId": "delete_endpoint",
         "parameters": [
           {
@@ -5865,7 +5865,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "Delete a webhook endpoint (Personal Token) - Microsandbox"
+            "og:title": "Delete a webhook endpoint (Personal API) - Microsandbox"
           }
         }
       },
@@ -5920,10 +5920,10 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "Update an endpoint via PATCH /v1/orgs/{slug}/webhooks/endpoints/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Update an endpoint using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Update an endpoint (Personal Token) - Microsandbox"
+            "og:title": "Update an endpoint (Personal API) - Microsandbox"
           }
         }
       }
@@ -5965,10 +5965,10 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "List supported webhook event types via GET /v1/orgs/{slug}/webhooks/event-types on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "List supported webhook event types using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "List supported webhook event types (Personal Token)"
+            "og:title": "List supported webhook event types (Personal API)"
           }
         }
       }
@@ -6015,17 +6015,17 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "Get webhook event sample on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get webhook event sample using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get webhook event sample (Personal Token) - Microsandbox"
+            "og:title": "Get webhook event sample (Personal API) - Microsandbox"
           }
         }
       }
     },
     "/v1/orgs/{slug}/webhooks/messages": {
       "get": {
-        "description": "Provider acceptance is not proof of delivery to every endpoint. Authenticated with a personal access token.",
+        "description": "Provider acceptance is not proof of delivery to every endpoint. Part of the Microsandbox Personal API.",
         "operationId": "messages",
         "parameters": [
           {
@@ -6085,7 +6085,7 @@
         ],
         "x-mint": {
           "metadata": {
-            "og:title": "List published webhook messages (Personal Token)"
+            "og:title": "List published webhook messages (Personal API)"
           }
         }
       }
@@ -6132,10 +6132,10 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "Get webhook message payload via GET /v1/orgs/{slug}/webhooks/messages/{id} on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Get webhook message payload using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Get webhook message payload (Personal Token) - Microsandbox"
+            "og:title": "Get webhook message payload (Personal API) - Microsandbox"
           }
         }
       }
@@ -6167,10 +6167,10 @@
         "tags": [
           "Webhooks"
         ],
-        "description": "Retry blocked webhook submissions via POST /v1/orgs/{slug}/webhooks/retry on the Microsandbox Cloud API. Authenticated with a personal access token.",
+        "description": "Retry blocked webhook submissions using the Microsandbox Personal API.",
         "x-mint": {
           "metadata": {
-            "og:title": "Retry blocked webhook submissions (Personal Token)"
+            "og:title": "Retry blocked webhook submissions (Personal API)"
           }
         }
       }

@@ -8,7 +8,7 @@ icon: "desktop"
 <Tooltip tip="This guide publishes noVNC to a port on the computer running the CLI, which is not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 <Tip>
-  Running on **Microsandbox Cloud**? Boot any VNC-enabled desktop image and open the dashboard's built-in **Desktop** tab for an org-authenticated Retina 2x VNC viewer with zero public ports. See the [Computer-Use VNC Sandbox guide](https://microsandbox.dev/guides/computer-use-vnc-sandbox) and [Computer Use overview](https://microsandbox.dev/use-cases/computer-use).
+  Running on **Microsandbox Cloud**? Boot any VNC-enabled desktop image and open the dashboard's built-in **Desktop** tab for an org-authenticated browser VNC viewer with zero public ports. See [Computer Use on Microsandbox](https://microsandbox.dev/use-cases/computer-use).
 </Tip>
 
 VNC does not require a physical display or GPU. TigerVNC's X server draws into a virtual framebuffer in guest memory, encodes changed regions, and sends them to the client. noVNC provides the browser client over WebSockets.
