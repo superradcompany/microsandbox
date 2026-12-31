@@ -383,6 +383,7 @@ async fn run_pull_inner(
         .auth(config.auth)
         .extra_ca_certs(config.ca_certs)
         .add_insecure_registries(config.insecure_registries)
+        .trusted_token_origins(image_ref.resolve_registry(), config.trusted_token_origins)
         .build()?;
 
     let pulled = registry

@@ -3,6 +3,10 @@
 //! Parses the Server Name Indication extension from a buffered TLS
 //! ClientHello message to determine which domain the guest is connecting to.
 
+use std::io;
+
+use crate::engine::addr::strip_fqdn_dot;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -23,6 +27,18 @@ pub fn extract_sni(data: &[u8]) -> Option<String> {
     // Policy peeking has always used the first SNI. A later malformed or
     // duplicate extension must not erase or replace that policy evidence.
     parse_client_hello_inner(data, true)?.server_name
+}
+
+/// Normalize a wire name before it can participate in a policy decision.
+pub(crate) fn canonical_hostname(name: &str) -> io::Result<String> {
+    let host = strip_fqdn_dot(name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS SNI has multiple trailing dots",
+        )
+    })?;
+
+    Ok(host.to_ascii_lowercase())
 }
 
 /// Peek at a complete ClientHello without requiring rustls-compatible ciphers

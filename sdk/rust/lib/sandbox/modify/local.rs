@@ -14,6 +14,7 @@ use microsandbox_control_client::{
 };
 use microsandbox_protocol::resize::ResizeTarget;
 use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
+use microsandbox_types::network_event::EventRecordingSelector;
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
     SecretSettings,
@@ -41,7 +42,7 @@ use crate::db::entity::{
 };
 use crate::error::{Operation, UnsupportedReason};
 use crate::runtime::SpawnMode;
-use crate::runtime::launch_contract::{validate_runtime_config, validate_runtime_workdir};
+use crate::runtime::launch_contract::validate_runtime_workdir;
 use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
@@ -209,6 +210,7 @@ impl SandboxConfig {
         patch: &SandboxModificationPatch,
     ) -> crate::sandbox::SandboxConfigPatch {
         let SandboxModificationPatch {
+            events,
             cpus,
             max_cpus,
             memory_mib,
@@ -231,6 +233,7 @@ impl SandboxConfig {
 
         let mut result = crate::sandbox::SandboxConfigPatch::new();
         let spec = &mut result.spec;
+        spec.events.record.clone_from(&events.record);
         spec.resources.cpus = *cpus;
         spec.resources.memory_mib = *memory_mib;
         spec.runtime.workdir = workdir.clone().map(Some);
@@ -471,7 +474,7 @@ pub(super) async fn dry_run(
     } else {
         false
     };
-    let mut plan = build_plan(
+    let mut plan = build_plan_with_recording_policy(
         builder.name.clone(),
         status,
         &config,
@@ -480,6 +483,10 @@ pub(super) async fn dry_run(
         env_removal,
         builder.patch.clone(),
         builder.policy,
+        builder
+            .backend
+            .as_local()
+            .and_then(LocalContext::managed_event_selectors),
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
@@ -642,7 +649,7 @@ pub(super) async fn apply(
     let env_removal = label_owner
         .as_ref()
         .is_some_and(LabelUpdateOwner::supports_guest_exec_defaults);
-    let mut plan = build_plan(
+    let mut plan = build_plan_with_recording_policy(
         builder.name.clone(),
         status,
         &config,
@@ -651,6 +658,10 @@ pub(super) async fn apply(
         env_removal,
         builder.patch.clone(),
         builder.policy,
+        builder
+            .backend
+            .as_local()
+            .and_then(LocalContext::managed_event_selectors),
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
@@ -1307,8 +1318,7 @@ async fn reload_session_config(
     Some(SandboxConfig::running_or_saved(active, saved))
 }
 
-/// Classify requested changes as live, deferred, or conflicting without applying them.
-/// Uses both desired and running settings, plus the runtime's available controls.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_plan(
     name: String,
@@ -1319,6 +1329,33 @@ fn build_plan(
     live_env_removal: bool,
     patch: SandboxModificationPatch,
     policy: ModificationPolicy,
+) -> SandboxModificationPlan {
+    build_plan_with_recording_policy(
+        name,
+        status,
+        config,
+        active,
+        live,
+        live_env_removal,
+        patch,
+        policy,
+        None,
+    )
+}
+
+/// Classify requested changes as live, deferred, or conflicting without applying them.
+/// Uses desired and running settings, the runtime's available controls, and managed recording.
+#[allow(clippy::too_many_arguments)]
+fn build_plan_with_recording_policy(
+    name: String,
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    active: Option<&SandboxConfig>,
+    live: LiveControl,
+    live_env_removal: bool,
+    patch: SandboxModificationPatch,
+    policy: ModificationPolicy,
+    managed_recording: Option<&[EventRecordingSelector]>,
 ) -> SandboxModificationPlan {
     let mut changes = Vec::new();
     let mut conflicts = Vec::new();
@@ -1359,6 +1396,7 @@ fn build_plan(
         live_env_removal,
         &patch,
         policy,
+        managed_recording,
         &mut changes,
         &mut warnings,
     );
@@ -1824,16 +1862,7 @@ async fn validate_prospective_runtime(
         return Ok(());
     }
 
-    let recording = local.launch_network_event_recording(prospective);
-    let mut launch_config;
-    let config = if restart_required && recording != &prospective.network_event_recording {
-        launch_config = prospective.clone();
-        launch_config.network_event_recording = recording.clone();
-        &launch_config
-    } else {
-        prospective
-    };
-    validate_runtime_config(config, local.config()).await
+    local.validate_runtime_config(prospective).await
 }
 
 fn plan_requires_restart(plan: &SandboxModificationPlan) -> bool {
@@ -2945,6 +2974,7 @@ fn push_spec_changes(
     live_env_removal: bool,
     patch: &SandboxModificationPatch,
     policy: ModificationPolicy,
+    managed_recording: Option<&[EventRecordingSelector]>,
     changes: &mut Vec<PlannedChange>,
     warnings: &mut Vec<ModificationWarning>,
 ) {
@@ -2952,6 +2982,37 @@ fn push_spec_changes(
     // present for a running sandbox unless the policy is `next_start`.
     let reconcile =
         active.filter(|_| running_status(status) && policy != ModificationPolicy::NextStart);
+
+    if let Some(selectors) = patch.events.record.as_deref() {
+        let saved = config.spec.events.record.as_deref();
+        let running = reconcile.and_then(|config| config.spec.events.record.as_deref());
+        let effective = managed_recording.unwrap_or(selectors);
+        let running_stale = reconcile.is_some() && running.unwrap_or_default() != effective;
+        if saved != Some(selectors) || running_stale {
+            let previous = if running_stale { running } else { saved };
+            let next = if running_stale { effective } else { selectors };
+            let before = previous.and_then(|selectors| serde_json::to_string(selectors).ok());
+            let after = serde_json::to_string(next).ok();
+            let mut change = spec_change(
+                "events.record",
+                change_kind_for(previous.is_some()),
+                before,
+                after,
+                status,
+                policy,
+                "recording selectors apply at sandbox launch",
+            );
+            // When the runtime already has these selectors, only update the saved config.
+            if reconcile.is_some()
+                && !running_stale
+                && let PlannedChange::Config(change) = &mut change
+            {
+                change.disposition = ModificationDisposition::Live;
+                change.reason = None;
+            }
+            changes.push(change);
+        }
+    }
 
     for var in patched_env(patch) {
         let saved = env_entry(config, &var.key);
@@ -4337,6 +4398,7 @@ mod tests {
     use crate::config::{GlobalConfig, PathsConfig};
     use crate::context::LocalContext;
     use crate::db::entity::run;
+    use crate::logs::EventCategory;
     use crate::sandbox::types::NamedVolumeBuilder;
     use crate::sandbox::{MountBuilder, SandboxBuilder, SandboxConfigPatch};
     use crate::size::SizeExt;
@@ -7521,6 +7583,117 @@ mod tests {
         let saved = config.caller_config_overrides.unwrap();
         assert_eq!(saved.spec.resources.max_cpus, Some(8));
         assert_eq!(saved.spec.resources.max_memory_mib, Some(8192));
+    }
+
+    #[test]
+    fn saving_active_event_selectors_does_not_require_restart() {
+        let saved = SandboxBuilder::new("api")
+            .image("alpine")
+            .disable_event_recording()
+            .finish(None, None)
+            .unwrap();
+        let mut active = saved.clone();
+        active.spec.events.record = Some(vec![EventCategory::Network.into()]);
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record.clone_from(&active.spec.events.record);
+
+        let plan = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&active),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        assert_eq!(plan.changes.len(), 1);
+        let change = field_changes(&plan, "events.record").next().unwrap();
+        assert_eq!(change.before.as_deref(), Some("[]"));
+        assert_eq!(change.after.as_deref(), Some(r#"["network"]"#));
+        assert_eq!(change.disposition, ModificationDisposition::Live);
+        assert!(validate_apply_supported(&plan).is_ok());
+        assert!(!has_live_spec_change(&plan));
+
+        let plan = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&saved),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        assert!(plan_requires_restart(&plan));
+        assert!(validate_apply_supported(&plan).is_err());
+
+        let persisted = prospective_config(&saved, &patch).unwrap();
+        let resolved = serde_json::to_string(&persisted).unwrap();
+        let overrides = persisted.caller_config_overrides_json(&resolved).unwrap();
+        let restored = SandboxConfig::from_stored(&resolved, overrides.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(restored).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, active.spec.events.record);
+    }
+
+    #[test]
+    fn disabling_inactive_event_recording_saves_an_explicit_override_without_restart() {
+        let active = SandboxBuilder::new("event-recording")
+            .image("alpine")
+            .finish(None, None)
+            .unwrap();
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record = Some(Vec::new());
+        assert!(active.spec.events.record.is_none());
+
+        let plan = build_plan(
+            "event-recording".to_string(),
+            SandboxStatus::Running,
+            &active,
+            Some(&active),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        let change = field_changes(&plan, "events.record").next().unwrap();
+        assert_eq!(change.before, None);
+        assert_eq!(change.after.as_deref(), Some("[]"));
+        assert_eq!(change.disposition, ModificationDisposition::Live);
+        assert!(validate_apply_supported(&plan).is_ok());
+        assert!(!has_live_spec_change(&plan));
+
+        let persisted = prospective_config(&active, &patch).unwrap();
+        let resolved = serde_json::to_string(&persisted).unwrap();
+        let overrides = persisted.caller_config_overrides_json(&resolved).unwrap();
+        let restored = SandboxConfig::from_stored(&resolved, overrides.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(restored).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, Some(Vec::new()));
+    }
+
+    #[test]
+    fn event_recording_disable_survives_rebuild_from_saved_overrides() {
+        let mut config = SandboxBuilder::new("event-recording")
+            .image("alpine")
+            .record_events([EventCategory::Network])
+            .finish(None, None)
+            .unwrap();
+        assert!(config.records_network_policy_events());
+
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record = Some(Vec::new());
+        config.apply_modification(&patch);
+        let resolved = serde_json::to_string(&config).unwrap();
+        let stored = config.caller_config_overrides_json(&resolved).unwrap();
+        let config = SandboxConfig::from_stored(&resolved, stored.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(config).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, Some(Vec::new()));
     }
 
     fn oci_config_with_upper(upper_mib: u32) -> SandboxConfig {
@@ -10963,6 +11136,106 @@ mod tests {
         assert_eq!(start_count.into_inner(), 1);
         assert_eq!(saved.config_json(), concurrent_json);
         assert_eq!(saved.config().unwrap().spec.labels, concurrent.spec.labels);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_start_waiting_for_named_volume_does_not_block_restart_rollback() {
+        let temp = tempfile::Builder::new()
+            .prefix("msb-start-rollback")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let backend = backend_with_runtime(temp.path(), None).await;
+        let local = backend.as_local().unwrap();
+        let rootfs = temp.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(local.sandboxes_dir().join("api")).unwrap();
+        std::fs::create_dir_all(local.volume_path("data")).unwrap();
+        insert_directory_volume(local, "data").await;
+
+        let previous = SandboxBuilder::new("api")
+            .image(rootfs.to_str().unwrap())
+            .volume("/data", |mount| mount.named("data"))
+            .build()
+            .await
+            .unwrap();
+        insert_stopped_sandbox(&backend, &previous).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let mut changed = previous.clone();
+        changed
+            .spec
+            .labels
+            .insert("team".into(), "requested".into());
+        let locks = lock_named_volumes(local, &changed, Some(&previous))
+            .await
+            .unwrap();
+        let saved_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        // The competing start arrives after modify saves the requested configuration.
+        let mut competing = Box::pin(backend.sandbox_ops().start_detached(backend.clone(), "api"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), competing.as_mut())
+                .await
+                .is_err()
+        );
+
+        let transition_timeout = Some(Duration::from_secs(1));
+        let attempts = std::cell::Cell::new(0);
+        let restart = start_or_restore(
+            &backend,
+            &handle,
+            saved_json,
+            DiskReservations::default(),
+            transition_timeout,
+            |disk_reservations, expected_config| {
+                attempts.set(attempts.get() + 1);
+                let backend = &backend;
+                let handle = &handle;
+                async move {
+                    start_after_modify(
+                        backend,
+                        handle,
+                        SpawnMode::Detached,
+                        SandboxStartOptions {
+                            transition_timeout,
+                            disk_reservations,
+                            expected_config: Some(&expected_config),
+                        },
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        assert_eq!(attempts.get(), 2, "rollback should reach its start attempt");
+        let Err(error) = restart else {
+            panic!("the test runtime should fail to start");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("previous configuration is saved"),
+            "{error}"
+        );
+        let current = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        assert_eq!(current.config_json(), handle.config_json());
+        assert_eq!(current.status_snapshot(), SandboxStatus::Stopped);
+
+        drop(locks);
+        let result = tokio::time::timeout(Duration::from_secs(5), competing)
+            .await
+            .expect("the competing start should resume after rollback");
+        assert!(result.is_err(), "the test runtime should fail to start");
     }
 
     #[tokio::test]

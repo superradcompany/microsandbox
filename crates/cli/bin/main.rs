@@ -443,33 +443,11 @@ fn main() {
         Commands::Machine(args) => {
             let mut args = *args;
             args.legacy_launch = legacy_launch;
-            if let Some(filters) = args.network_policy_event_filters.take() {
-                #[cfg(all(unix, feature = "net"))]
-                match serde_json::from_str(&filters) {
-                    Ok(filters) => microsandbox_network::POLICY_EVENTS.set_filters(filters),
-                    Err(error) => {
-                        eprintln!("invalid network event recording filters: {error}");
-                        std::process::exit(2);
-                    }
-                }
-                #[cfg(not(all(unix, feature = "net")))]
-                {
-                    let _ = filters;
-                    eprintln!(
-                        "network event recording filters require a Unix runtime with networking"
-                    );
-                    std::process::exit(2);
-                }
-            }
             let sandbox_level = args
                 .log_level
                 .or(log_level)
                 .or(Some(microsandbox_runtime::logging::LogLevel::Info));
             args.log_level = sandbox_level;
-            // The sandbox subprocess's stderr is redirected into
-            // runtime.log via setup_log_capture(), so disable ANSI —
-            // color escapes have nowhere useful to render.
-            log_args::init_sandbox_tracing(sandbox_level, args.network_policy_events);
             if args.require_storage_reader {
                 // The capability belongs to the compiled host/guest pair. Never consult a
                 // configured agent override for a VM receiving private recovery captures.
@@ -841,7 +819,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         restored_exec_limits: true,
         mount_host_path_encoding: true,
         network_policy_events: cfg!(all(unix, feature = "net")),
-        network_policy_event_filters: cfg!(all(unix, feature = "net")),
+        label_recording_policy: true,
     }
 }
 

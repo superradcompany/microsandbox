@@ -17,12 +17,15 @@
 //! disk size is bounded at 10 MiB × 3 rotated files (40 MiB ceiling).
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use chrono::Utc;
 use serde::Serialize;
 
+use super::capture::{ActiveLabels, Capture, TEXT_BYTES};
 use crate::RuntimeResult;
 use crate::logging::RotatingLog;
+use crate::logging::jsonl::{Data, Record};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -63,6 +66,7 @@ struct ExecLogEntry<'a> {
 /// lifecycle-marker call sites cannot interleave bytes mid-line.
 pub struct LogWriter {
     inner: Mutex<RotatingLog>,
+    structured: Option<Capture>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -75,7 +79,26 @@ impl LogWriter {
         let inner = RotatingLog::new(log_dir, "exec", EXEC_LOG_MAX_BYTES)?;
         Ok(Self {
             inner: Mutex::new(inner),
+            structured: None,
         })
+    }
+
+    pub(crate) fn with_structured_capture(
+        mut self,
+        log_dir: &Path,
+        labels: Arc<ActiveLabels>,
+    ) -> Self {
+        match Capture::open(log_dir, "exec.v1.jsonl", labels) {
+            Ok(writer) => self.structured = Some(writer),
+            Err(error) => tracing::warn!(%error, "could not open structured exec log"),
+        }
+        self
+    }
+
+    pub(crate) fn flush_structured(&self) {
+        if let Some(capture) = &self.structured {
+            capture.flush();
+        }
     }
 
     /// Write a captured chunk as one JSON line.
@@ -110,8 +133,10 @@ impl LogWriter {
     }
 
     fn write_entry(&self, source: LogSource, session_id: Option<u64>, data: &str) {
+        let timestamp = Utc::now();
+        let snapshot = self.structured.as_ref().and_then(Capture::snapshot);
         let entry = ExecLogEntry {
-            t: &now_rfc3339(),
+            t: &timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             s: source,
             d: data,
             id: session_id,
@@ -129,20 +154,34 @@ impl LogWriter {
         };
         line.push(b'\n');
 
-        if let Ok(mut guard) = self.inner.lock()
-            && let Err(err) = guard.write(&line)
-        {
-            tracing::warn!(error = %err, "exec_log: write failed");
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Err(err) = guard.write(&line) {
+                tracing::warn!(error = %err, "exec_log: write failed");
+            }
+            if let Some(writer) = &self.structured {
+                let mut remaining = data;
+                loop {
+                    // Even with JSON escaping, a chunk fits in a structured log record.
+                    let end = remaining.floor_char_boundary(TEXT_BYTES);
+                    let (text, rest) = remaining.split_at(end);
+                    writer.submit(Record {
+                        timestamp,
+                        data: Data::Exec {
+                            stream: source,
+                            session_id,
+                            text: text.into(),
+                        },
+                        labels: snapshot.clone(),
+                    });
+
+                    if rest.is_empty() {
+                        break;
+                    }
+                    remaining = rest;
+                }
+            }
         }
     }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Functions: Helpers
-//--------------------------------------------------------------------------------------------------
-
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -157,7 +196,106 @@ pub use microsandbox_types::LogSource;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
+    use crate::launch::LabelRecordingPolicy;
+    use crate::logging::jsonl::SegmentReader;
+
+    #[test]
+    fn versioned_exec_splits_large_output_without_changing_legacy_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels = Arc::new(ActiveLabels::new(Default::default(), Default::default()));
+        labels.initialize(BTreeMap::from([("team".into(), "dev".into())]));
+        let writer = LogWriter::open(dir.path())
+            .unwrap()
+            .with_structured_capture(dir.path(), labels);
+        let output = format!("a{}é", "\0🌱".repeat(180_000));
+        writer.write_chunk(LogSource::Stdout, 42, output.as_bytes());
+        writer.write_chunk(LogSource::Stderr, 42, b"later");
+        writer.flush_structured();
+
+        let legacy = std::fs::read_to_string(dir.path().join(EXEC_LOG_FILENAME)).unwrap();
+        let mut lines = legacy.lines();
+        let first: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(first["d"], output);
+        assert_eq!(lines.count(), 1);
+
+        let mut reader = SegmentReader::open(&dir.path().join("exec.v1.jsonl")).unwrap();
+        let mut offset = 0;
+        let mut joined = String::new();
+        let mut timestamp = None;
+        while let Some((end, record)) = reader.read(offset).unwrap() {
+            offset = end;
+            let Data::Exec {
+                stream,
+                session_id,
+                text,
+            } = record.data
+            else {
+                panic!("expected exec output");
+            };
+            assert_eq!(session_id, Some(42));
+            assert_eq!(record.labels.unwrap()["team"], "dev");
+            if stream == LogSource::Stderr {
+                assert_eq!(text, "later");
+                assert_eq!(joined, output);
+                assert!(reader.read(end).unwrap().is_none());
+                return;
+            }
+            assert_eq!(*timestamp.get_or_insert(record.timestamp), record.timestamp);
+            joined.push_str(&text);
+        }
+        panic!("capture stopped before the second entry");
+    }
+
+    #[test]
+    fn legacy_and_versioned_exec_logs_capture_the_same_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels = Arc::new(ActiveLabels::new(
+            Default::default(),
+            LabelRecordingPolicy {
+                exclude_label_prefixes: Some(BTreeSet::from(["private.".into()])),
+                retain_platform_label_keys: BTreeSet::from(["private.owner".into()]),
+            },
+        ));
+        labels.initialize(BTreeMap::from([
+            ("team".into(), "dev".into()),
+            ("private.owner".into(), "owner".into()),
+            ("private.internal".into(), "hidden".into()),
+        ]));
+        let writer = LogWriter::open(dir.path())
+            .unwrap()
+            .with_structured_capture(dir.path(), Arc::clone(&labels));
+        writer.write_chunk(LogSource::Stdout, 1, b"before\n");
+        labels.update(BTreeMap::from([
+            ("team".into(), "platform".into()),
+            ("private.owner".into(), "replacement".into()),
+            ("private.internal".into(), "hidden".into()),
+        ]));
+        writer.write_chunk(LogSource::Stdout, 1, b"after\n");
+        writer.write_chunk(LogSource::Stderr, 1, b"later\n");
+        writer.flush_structured();
+
+        let old = std::fs::read_to_string(dir.path().join(EXEC_LOG_FILENAME)).unwrap();
+        let mut new = SegmentReader::open(&dir.path().join("exec.v1.jsonl")).unwrap();
+        let mut offset = 0;
+        for (line, team) in old.lines().zip(["dev", "platform", "platform"]) {
+            let legacy: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (next, record) = new.read(offset).unwrap().unwrap();
+            let labels = record.labels.unwrap();
+            assert_eq!(labels["team"], team);
+            assert_eq!(labels["private.owner"], "owner");
+            assert!(!labels.contains_key("private.internal"));
+            let Data::Exec { text, .. } = record.data else {
+                panic!("expected exec output");
+            };
+            assert_eq!(legacy["d"], text);
+            offset = next;
+        }
+        assert_eq!(old.lines().count(), 3);
+        assert!(new.read(offset).unwrap().is_none());
+    }
 
     #[derive(serde::Deserialize)]
     struct Entry {

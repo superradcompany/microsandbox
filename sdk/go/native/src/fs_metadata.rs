@@ -95,10 +95,10 @@ pub unsafe extern "C" fn msb_fs_list_owned(
 }
 
 /// Serialize the full metadata list. An empty directory always yields `[]`.
-fn fs_list_metadata_json(entries: &[FsEntry]) -> Result<String, FfiError> {
+pub(crate) fn fs_list_metadata_json(entries: &[FsEntry]) -> Result<String, FfiError> {
     let out: Vec<_> = entries.iter().map(fs_entry_metadata_json).collect();
     serde_json::to_string(&out)
-        .map_err(|error| FfiError::internal(format!("serialize fs list response: {error}")))
+        .map_err(|error| FfiError::internal(format!("serialize fs entries response: {error}")))
 }
 
 //--------------------------------------------------------------------------------------------------

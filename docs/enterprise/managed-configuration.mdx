@@ -108,7 +108,9 @@ stopping it for restart.
 Use `msb events --category network --follow --json` to collect
 recorded events from the selected local home. See [Network policy events](/sandboxes/events#network-policy-events).
 
-### Limit event journal retention
+<span id="limit-event-journal-retention" />
+
+### Limit event retention
 
 ```json
 {
@@ -126,7 +128,33 @@ Each supplied field overrides the corresponding user setting. The next recording
 launch applies the resolved limits to the home. Running recorders keep their
 existing file reservations. After a decrease, new recorders can join when
 their reservations fit within the new budget.
-See the [event journal configuration reference](/configuration#events).
+See the [event retention configuration reference](/configuration#events).
+
+### Retain event labels
+
+Use `overrides.events.exclude_label_prefixes` to keep private labels out of
+retained events and versioned sandbox logs. Use `overrides.events.retain_platform_label_keys` to
+retain specific platform labels, including keys that match an excluded prefix.
+The runtime takes these platform values at launch and keeps them for that run.
+
+```json
+{
+  "version": 1,
+  "overrides": {
+    "events": {
+      "exclude_label_prefixes": ["platform."],
+      "retain_platform_label_keys": ["platform.owner"]
+    }
+  }
+}
+```
+
+Configure these settings in `managed.json` before the next sandbox launch.
+Editable labels that pass the filter follow live sandbox edits. Multi-tenant
+deployments without an exclusion list retain only the specified platform keys.
+If an older SDK launches a multi-tenant sandbox without passing a label policy,
+the current runtime records no labels for that run. A launcher configured with
+a managed label policy requires runtime support before starting the sandbox.
 
 ### Keep credentials separate
 

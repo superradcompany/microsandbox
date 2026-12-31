@@ -115,7 +115,12 @@ use microsandbox_image::progress_channel;
 use crate::context::local::creation::{CreationStorage, RemovalMode};
 #[cfg(feature = "local")]
 use crate::secret_store::ManagedSecretRefs;
-use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
+use crate::{
+    MicrosandboxResult,
+    agent::AgentClient,
+    context::sandbox::SandboxIdentity,
+    logs::{EventStreamOptions, EventStreamScope},
+};
 #[cfg(feature = "local")]
 use crate::{
     context::LocalContext,
@@ -891,6 +896,27 @@ impl Sandbox {
         self.backend
             .sandbox_ops()
             .follow_logs(self.backend.clone(), &self.name, opts)
+            .await
+    }
+
+    /// Subscribe to structured events recorded by this sandbox.
+    ///
+    /// Enable recording when creating the sandbox. A stopped sandbox can replay
+    /// retained events, and a following stream receives events as they are logged.
+    /// Backends without recorded events return [`crate::MicrosandboxError::Unsupported`].
+    pub async fn event_stream(
+        &self,
+        opts: &EventStreamOptions,
+    ) -> MicrosandboxResult<crate::logs::EventStream> {
+        self.backend
+            .sandbox_ops()
+            .event_stream(
+                EventStreamScope::Identified {
+                    name: &self.name,
+                    identity: &self.identity,
+                },
+                opts,
+            )
             .await
     }
 

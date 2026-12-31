@@ -1,7 +1,6 @@
 //! Shared constants and utilities for the microsandbox project.
 
 pub mod copy;
-pub mod event_retention;
 pub mod extent;
 pub mod format;
 pub mod log_text;
@@ -44,6 +43,9 @@ pub const SNAPSHOTS_SUBDIR: &str = "snapshots";
 
 /// Subdirectory for logs.
 pub const LOGS_SUBDIR: &str = "logs";
+
+/// Host-owned network policy journal directory relative to the home.
+pub const EVENTS_SUBDIR: &str = "events";
 
 /// Subdirectory for secrets.
 pub const SECRETS_SUBDIR: &str = "secrets";

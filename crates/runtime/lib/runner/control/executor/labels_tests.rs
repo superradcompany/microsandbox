@@ -267,6 +267,7 @@ async fn guest_defaults_apply_only_after_the_catalog_commits() {
                     labels_remove: &[],
                     exec_defaults: Some(&exec_defaults),
                     guest: Some(&guest),
+                    active_labels: None,
                 },
                 |journal, source| journal.confirm(source),
             ),
@@ -472,6 +473,7 @@ async fn compact_label_update_preserves_large_scripts_and_commits_mixed_desired_
             labels_remove: &["remove".into()],
             exec_defaults: None,
             guest: None,
+            active_labels: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -523,6 +525,7 @@ async fn compact_label_update_refuses_changed_desired_state_before_journaling() 
             labels_remove: &[],
             exec_defaults: None,
             guest: None,
+            active_labels: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -572,6 +575,7 @@ async fn caller_overrides_and_labels_commit_together_only_for_the_selected_docum
                 labels_remove: &[],
                 exec_defaults: None,
                 guest: None,
+                active_labels: None,
             },
             |journal, source| journal.confirm(source),
         )
@@ -672,6 +676,7 @@ async fn exec_defaults_update_commits_and_preserves_live_retention_evidence() {
             labels_remove: &[],
             exec_defaults: Some(&exec_defaults),
             guest: None,
+            active_labels: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -756,6 +761,7 @@ async fn mixed_label_and_exec_defaults_update_commits_atomically_with_retention(
             labels_remove: &["remove".into()],
             exec_defaults: Some(&exec_defaults),
             guest: None,
+            active_labels: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -835,6 +841,7 @@ async fn exec_defaults_update_refuses_invalid_or_mismatched_desired_before_journ
                 labels_remove: &[],
                 exec_defaults: Some(&exec_defaults),
                 guest: None,
+                active_labels: None,
             },
             |journal, source| journal.confirm(source),
         )

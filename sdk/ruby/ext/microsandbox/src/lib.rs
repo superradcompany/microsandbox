@@ -899,7 +899,6 @@ fn apply_builder_options(
         "allow_secret_placeholders_for",
         "quiet_logs",
         "record_events",
-        "record_event_filters",
         "entrypoint",
         "init",
         "pull_policy",
@@ -909,7 +908,7 @@ fn apply_builder_options(
     reject_unknown_keywords(ruby, kwargs, ALLOWED)?;
 
     if let Some(filters) = events::recording_option(ruby, kwargs)? {
-        builder = builder.record_event_filters(filters);
+        builder = builder.record_events(filters);
     }
     if let Some(v) = keyword::<String>(kwargs, "image")? {
         builder = builder.image(v);

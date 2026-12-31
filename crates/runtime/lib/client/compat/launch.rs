@@ -158,6 +158,7 @@ impl PreviousLaunch {
             .map(|network| network.into_current(self.deployment_profile))
             .transpose()?;
         let mut launch = LaunchConfig {
+            recording: None,
             retention_source: None,
             protected_guest_state: false,
             execution: ExecutionIntent::Boot,

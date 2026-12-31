@@ -54,7 +54,6 @@ pub struct ResolvedSandboxConfig {
     #[cfg(test)]
     input: SandboxConfigInput,
     config_patch: SandboxSpecPatch,
-    record_events: Option<Vec<EventRecordingSelector>>,
     explicit_max_cpus: Option<u8>,
     explicit_max_memory_mib: Option<u32>,
     config_scripts: BTreeMap<String, String>,
@@ -640,9 +639,6 @@ impl ResolvedSandboxConfig {
         let mut builder = builder
             .overlay(SandboxConfigPatch::new().spec(self.config_patch.clone()))
             .config_scripts(self.config_scripts.clone());
-        if let Some(selectors) = &self.record_events {
-            builder = builder.record_event_filters(selectors.iter().cloned());
-        }
         if let Some(auth) = self.registry_auth.clone() {
             builder = builder.registry(|registry| registry.auth(auth));
         }
@@ -1029,7 +1025,11 @@ fn resolve_config(
     }
 
     let inspect_host_sources = !matches!(mode, ConfigResolution::Check);
-    let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
+    let mut config_patch = materialize_config_patch(&input, inspect_host_sources)?;
+    config_patch.events.record = input
+        .events
+        .as_ref()
+        .and_then(|events| events.record.clone());
     #[cfg(feature = "net")]
     let config_patch = {
         let network = materialize_network_patch(
@@ -1039,15 +1039,13 @@ fn resolve_config(
         )?;
         config_patch.network(network)
     };
-    let record_events = input
-        .events
-        .as_ref()
-        .and_then(|events| events.record.clone());
     #[cfg(not(feature = "net"))]
     if input.network.is_some()
         || input.secrets.is_some()
         || input.secret_violation_action.is_some()
-        || record_events
+        || config_patch
+            .events
+            .record
             .as_ref()
             .is_some_and(|categories| !categories.is_empty())
     {
@@ -1055,7 +1053,6 @@ fn resolve_config(
     }
 
     Ok(ResolvedSandboxConfig {
-        record_events,
         explicit_max_cpus: input.max_cpus,
         explicit_max_memory_mib: input
             .max_memory
@@ -4168,7 +4165,7 @@ filesystem:
         let builder = resolved.apply(SandboxBuilder::new("nested")).unwrap();
         let config = builder.build().await.unwrap();
 
-        assert_eq!(resolved.record_events, Some(vec![]));
+        assert_eq!(resolved.config_patch.events.record, Some(vec![]));
         assert_eq!(config.spec.resources.cpus, 4);
         assert_eq!(config.spec.resources.max_cpus, 8);
         assert_eq!(config.spec.resources.memory_mib, 2048);

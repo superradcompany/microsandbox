@@ -192,6 +192,41 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 | `kernel.log` | Guest kernel and agent console output |
 | `boot-error.json` | Structured startup failure details, when boot fails early |
 
+### Versioned logs for collectors
+
+Enable structured log copies in `config.json`, or set the same option under
+`overrides` in `managed.json` to apply it across a host.
+
+```json
+{
+  "logs": {
+    "structured": true
+  }
+}
+```
+
+After the next launch, the runtime writes `exec.v1.jsonl`. On Linux and macOS
+it also writes `runtime.v1.jsonl` and `kernel.v1.jsonl`. These copies stay on
+the host. Each copy rotates
+independently and keeps up to four closed segments. A failed structured kernel
+capture falls back to the legacy `kernel.log` when that path can be opened safely.
+Read one format per source to avoid ingesting the same output twice.
+
+Each record has `v`, `ts`, `source`, and `data` fields. A record may include
+a `label_snapshot` with a full label set or a byte offset pointing to an
+earlier label set in the same file. Live edits affect newly captured records.
+For kernel output and raw stderr, capture time is when the host reads the
+output. Records captured before labels are available can omit the snapshot.
+Use [managed configuration](/enterprise/managed-configuration#retain-event-labels)
+to control which labels are retained.
+
+Versioned log copies are best effort. Runtime tracing can also drop records
+if its queue fills while the host log writer is stalled. Large exec chunks
+can span multiple versioned records with the same timestamp and session ID. The existing SDK
+and CLI log commands continue to read the legacy files.
+Rust collectors can open a segment with `microsandbox::logs::jsonl::SegmentReader`.
+Use [sandbox event streams](/sandboxes/events#read-events) to follow policy events.
+
 ## Reference
 
 For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). For local log retrieval and follow mode, see [`msb logs`](/cli/sandbox-commands#msb-logs).

@@ -2,7 +2,6 @@
 
 use clap::Args;
 use microsandbox_runtime::logging::LogLevel;
-use microsandbox_types::network_event::TARGET as NETWORK_POLICY_EVENT_TARGET;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::Directive;
 
@@ -35,53 +34,6 @@ pub struct LogArgs {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Install a tracing subscriber for the selected level.
-///
-/// `ansi` controls whether the formatter emits color escape sequences.
-/// Pass `true` for the user-facing CLI (colored output on a TTY) and
-/// `false` for the sandbox subprocess (whose stderr is captured into
-/// `runtime.log`, where escape codes would be junk).
-///
-/// If no level is selected, logging stays disabled.
-pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
-    init_with_policy_events(log_level, ansi, false);
-}
-
-/// Install runtime tracing with independent capture of network policy events.
-pub fn init_sandbox_tracing(log_level: Option<LogLevel>, network_policy_events: bool) {
-    init_with_policy_events(log_level, false, network_policy_events);
-}
-
-fn init_with_policy_events(log_level: Option<LogLevel>, ansi: bool, network_policy_events: bool) {
-    if let Some(level) = log_level {
-        let filter = tracing_filter(level, network_policy_events);
-
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .with_ansi(ansi)
-            .init();
-    }
-}
-
-fn tracing_filter(level: LogLevel, network_policy_events: bool) -> EnvFilter {
-    let policy_event_level = if network_policy_events {
-        "debug"
-    } else {
-        "off"
-    };
-    let policy_events = format!("{NETWORK_POLICY_EVENT_TARGET}={policy_event_level}");
-
-    // oci_client can emit authentication material at debug level.
-    EnvFilter::new(level.as_str())
-        .add_directive("oci_client=info".parse::<Directive>().unwrap())
-        .add_directive(policy_events.parse().expect("valid policy event filter"))
-}
-
-//--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
@@ -102,6 +54,31 @@ impl LogArgs {
             None
         }
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Install a tracing subscriber for the selected CLI level.
+///
+/// With no explicit level, show only warnings about unapplied CLI configuration.
+/// `ansi` controls whether the stderr formatter emits color escape sequences.
+pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_filter(log_level))
+        .with_ansi(ansi)
+        .init();
+}
+
+fn tracing_filter(level: Option<LogLevel>) -> EnvFilter {
+    let Some(level) = level else {
+        return EnvFilter::new("off,microsandbox::config_warning=warn");
+    };
+
+    // oci_client can emit authentication material at debug level.
+    EnvFilter::new(level.as_str()).add_directive("oci_client=info".parse::<Directive>().unwrap())
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -129,35 +106,31 @@ mod tests {
     }
 
     #[test]
-    fn policy_event_capture_is_independent_of_diagnostics() {
-        for (level, capture, diagnostics) in [
-            (LogLevel::Info, true, false),
-            (LogLevel::Debug, false, true),
-        ] {
-            let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(tracing_filter(level, capture))
-                .finish();
-
-            tracing::subscriber::with_default(subscriber, || {
-                assert_eq!(
-                    tracing::enabled!(target: NETWORK_POLICY_EVENT_TARGET, tracing::Level::DEBUG),
-                    capture,
-                );
-                assert_eq!(tracing::enabled!(tracing::Level::DEBUG), diagnostics);
-            });
-        }
-    }
-
-    #[test]
     fn test_global_log_flag_after_subcommand() {
         let cli = TestCli::parse_from(["msb", "run", "--debug"]);
         assert_eq!(cli.logs.selected_level(), Some(LogLevel::Debug));
     }
 
     #[test]
-    fn test_no_log_flag_means_silent() {
-        let cli = TestCli::parse_from(["msb", "machine"]);
+    fn no_log_flag_shows_config_warnings_only() {
+        let cli = TestCli::parse_from(["msb", "run"]);
         assert_eq!(cli.logs.selected_level(), None);
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_filter(cli.logs.selected_level()))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                tracing::enabled!(target: "microsandbox::config_warning", tracing::Level::WARN)
+            );
+            assert!(
+                !tracing::enabled!(target: "microsandbox::config_warning", tracing::Level::INFO)
+            );
+            assert!(
+                !tracing::enabled!(target: "microsandbox::context::cloud", tracing::Level::WARN)
+            );
+        });
     }
 
     #[test]

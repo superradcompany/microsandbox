@@ -202,6 +202,14 @@ export type EventStreamOptions = Omit<LogStreamOptions, "sources"> & {
   categories?: readonly EventCategory[];
 };
 
+/** @internal Convert the public time inputs without accepting log-only options. */
+export function eventStreamOptionsToNapi(opts?: EventStreamOptions) {
+  return opts === undefined ? undefined : {
+    ...logStreamOptionsToNapi(opts),
+    categories: opts.categories,
+  };
+}
+
 /** An async iterable of host-generated network policy decisions. */
 export class EventStream implements AsyncIterable<SandboxEvent>, AsyncDisposable {
   /** @internal */

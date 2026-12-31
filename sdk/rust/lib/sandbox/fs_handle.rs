@@ -12,7 +12,7 @@ use super::{
     fs::{self, AgentFsHandle, FsEntry, FsMetadata, FsReadStream, FsSetAttrs, FsWriteSink},
     state::RuntimeSession,
 };
-use crate::{MicrosandboxError, MicrosandboxResult, agent::AgentConnection};
+use crate::{MicrosandboxError, MicrosandboxResult, agent::AgentConnection, error::Operation};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -171,7 +171,32 @@ impl FsHandle {
 
     /// Update metadata on the original run.
     pub async fn set_stat(&self, attrs: FsSetAttrs) -> MicrosandboxResult<()> {
+        self.set_stat_on_run(attrs, false).await
+    }
+
+    /// Apply handle attributes, requiring descriptor-based updates when setting times.
+    #[doc(hidden)]
+    pub async fn set_stat_with_descriptor_times(
+        &self,
+        attrs: FsSetAttrs,
+    ) -> MicrosandboxResult<()> {
+        self.set_stat_on_run(attrs, true).await
+    }
+
+    async fn set_stat_on_run(
+        &self,
+        attrs: FsSetAttrs,
+        require_descriptor_times: bool,
+    ) -> MicrosandboxResult<()> {
         self.inner.check_open()?;
+        if require_descriptor_times && (attrs.atime.is_some() || attrs.mtime.is_some()) {
+            fs::require_fs_metadata_support(
+                &self.inner.client,
+                Operation::SandboxFsSetStatHandle,
+                "file handle timestamp updates",
+            )?;
+        }
+
         fs::agent::set_stat_handle(&self.inner.client, self.inner.raw, attrs).await
     }
 

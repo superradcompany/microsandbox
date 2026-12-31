@@ -115,8 +115,8 @@ func RestoreSandboxWithProgress[T SnapshotSeed](ctx context.Context, snapshot T,
 		return failedCreationProgress(err)
 	}
 	destination := selected.nativeContext()
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
+	if config.RecordEvents != nil {
+		if err := destination.Library().RequireEventRecording(); err != nil {
 			return failedCreationProgress(wrapFFI(err))
 		}
 	}
@@ -189,8 +189,8 @@ func (s *Sandboxes) createWithProgress(ctx context.Context, name string, config 
 	if err != nil {
 		return failedCreationProgress(err)
 	}
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
+	if config.recordEvents != nil {
+		if err := destination.Library().RequireEventRecording(); err != nil {
 			return failedCreationProgress(wrapFFI(err))
 		}
 	}
@@ -231,8 +231,8 @@ func (s *Sandboxes) RestoreWithProgress(ctx context.Context, snapshot string, na
 	if err := validateRestoreConfig(config); err != nil {
 		return failedCreationProgress(err)
 	}
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
+	if config.RecordEvents != nil {
+		if err := destination.Library().RequireEventRecording(); err != nil {
 			return failedCreationProgress(wrapFFI(err))
 		}
 	}
