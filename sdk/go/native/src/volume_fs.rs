@@ -109,10 +109,14 @@ impl VolumeWriteStreamState {
     async fn write(&mut self, data: &[u8]) -> Result<(), FfiError> {
         match self {
             #[cfg(feature = "local")]
-            Self::Local(file) => file
-                .write_all(data)
-                .await
-                .map_err(|error| local_error(MicrosandboxError::from(error))),
+            Self::Local(file) => {
+                file.write_all(data)
+                    .await
+                    .map_err(|error| local_error(MicrosandboxError::from(error)))?;
+                file.flush()
+                    .await
+                    .map_err(|error| local_error(MicrosandboxError::from(error)))
+            }
             Self::Cloud(sink) => sink.write(data).await.map_err(FfiError::from),
         }
     }
@@ -1698,7 +1702,10 @@ mod tests {
                 json!({"ok": true})
             );
         }
-        assert!(root.join("nested/data.bin").exists());
+        assert_eq!(
+            std::fs::read(root.join("nested/data.bin")).unwrap(),
+            expected
+        );
         assert_eq!(
             close_local_write_stream(write_handle).unwrap(),
             json!({"ok": true})
