@@ -345,12 +345,14 @@ impl RootedVolumeFs {
             return Ok(());
         }
         if dest_meta.is_file() {
-            dest_file.set_len(0)?;
-            // On Unix, apply source permissions before writing bytes so an
+            // On Unix, apply source permissions before truncating and writing
+            // bytes so a destination we cannot chmod (e.g. a group-writable
+            // file owned by another user) is not emptied on failure, and an
             // existing looser destination (e.g. 0644 overwritten by 0600) is
             // never readable under its old mode during or after a failed copy.
             #[cfg(unix)]
             dest_file.set_permissions(source_meta.permissions())?;
+            dest_file.set_len(0)?;
         }
         #[cfg(target_os = "macos")]
         {

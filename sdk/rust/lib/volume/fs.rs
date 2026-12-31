@@ -1308,6 +1308,21 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(std::fs::read(&ro_path).unwrap(), b"immutable");
+
+            // Copying a 0444 source over a larger existing 0644 destination
+            // applies 0444 before truncating and still writes through the open fd.
+            let ro_dst = root.join("overwrite-with-readonly");
+            std::fs::write(&ro_dst, b"longer existing destination content").unwrap();
+            std::fs::set_permissions(&ro_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+            local::copy(&backend, "vol", "readonly", "overwrite-with-readonly")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&ro_dst).unwrap(), b"immutable");
+            assert_eq!(
+                std::fs::metadata(&ro_dst).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+            std::fs::set_permissions(&ro_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
             // Overwriting a 0644 destination with a 0600 source applies 0600.
