@@ -1176,6 +1176,11 @@ bool msb_supports_fs_handle_dir_reads(void);
 bool msb_supports_fs_set_stat(void);
 
 /**
+ * Capability marker for volume filesystem streams in the Go bindings.
+ */
+bool msb_supports_volume_fs_streams(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1715,5 +1720,55 @@ char *msb_storage_prune(uint64_t cancel_id,
                         const char *options_json,
                         unsigned char *buf,
                         uintptr_t buf_len);
+
+/**
+ * Open a streaming read from a volume file.
+ */
+char *msb_volume_fs_read_stream(uint64_t cancel_id,
+                                Handle resource_handle,
+                                const char *name,
+                                const char *path,
+                                unsigned char *buf,
+                                uintptr_t buf_len);
+
+/**
+ * Receive the next chunk from a volume read stream.
+ */
+char *msb_volume_fs_read_stream_recv(uint64_t cancel_id,
+                                     Handle stream_handle,
+                                     unsigned char *buf,
+                                     uintptr_t buf_len);
+
+/**
+ * Close a volume read stream, dropping the file and removing its id.
+ */
+char *msb_volume_fs_read_stream_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
+
+/**
+ * Open a streaming write to a volume file.
+ */
+char *msb_volume_fs_write_stream(uint64_t cancel_id,
+                                 Handle resource_handle,
+                                 const char *name,
+                                 const char *path,
+                                 unsigned char *buf,
+                                 uintptr_t buf_len);
+
+/**
+ * Write a base64-encoded chunk to a volume write stream.
+ */
+char *msb_volume_fs_write_stream_write(uint64_t cancel_id,
+                                       Handle stream_handle,
+                                       const char *data_b64,
+                                       unsigned char *buf,
+                                       uintptr_t buf_len);
+
+/**
+ * Close a volume write stream, waiting for upload completion.
+ */
+char *msb_volume_fs_write_stream_close(uint64_t cancel_id,
+                                       Handle stream_handle,
+                                       unsigned char *buf,
+                                       uintptr_t buf_len);
 
 #endif  /* MICROSANDBOX_GO_FFI_H */
