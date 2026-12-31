@@ -681,6 +681,265 @@ func TestVolumeFsRetainedCopyRenamePathError(t *testing.T) {
 	}
 }
 
+type volumeFailWriter struct {
+	remaining int
+	err       error
+}
+
+func (w *volumeFailWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return 0, w.err
+	}
+	n := len(p)
+	if n > w.remaining {
+		n = w.remaining
+	}
+	w.remaining -= n
+	if n < len(p) {
+		return n, w.err
+	}
+	return n, nil
+}
+
+func TestVolumeFsStreamRoundTrip(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	fs := &VolumeFs{root: root}
+	data := bytes.Repeat([]byte("volume-stream-payload-"), 8000)
+
+	sink, err := fs.WriteStream(ctx, "nested/large.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	for offset := 0; offset < len(data); offset += 8192 {
+		end := offset + 8192
+		if end > len(data) {
+			end = len(data)
+		}
+		chunk := data[offset:end]
+		n, err := sink.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("Write(%d) = %d, %v", len(chunk), n, err)
+		}
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("write Close: %v", err)
+	}
+
+	stream, err := fs.ReadStream(ctx, "nested/large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	var got []byte
+	for {
+		chunk, err := stream.Recv(ctx)
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if chunk == nil {
+			break
+		}
+		if len(chunk) > 64*1024 {
+			t.Fatalf("local chunk = %d bytes, want <= 64 KiB", len(chunk))
+		}
+		got = append(got, chunk...)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("read Close: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("round-trip bytes = %d, want %d", len(got), len(data))
+	}
+
+	stream, err = fs.ReadStream(ctx, "nested/large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream for CopyTo: %v", err)
+	}
+	var copied bytes.Buffer
+	if n, err := stream.CopyTo(ctx, &copied); err != nil || n != int64(len(data)) {
+		t.Fatalf("CopyTo = %d, %v; want %d", n, err, len(data))
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("CopyTo read Close: %v", err)
+	}
+	if !bytes.Equal(copied.Bytes(), data) {
+		t.Fatalf("CopyTo bytes = %d, want %d", copied.Len(), len(data))
+	}
+
+	stream, err = fs.ReadStream(ctx, "nested/large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream for WriteTo: %v", err)
+	}
+	var written bytes.Buffer
+	if n, err := stream.WriteTo(&written); err != nil || n != int64(len(data)) {
+		t.Fatalf("WriteTo = %d, %v; want %d", n, err, len(data))
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("WriteTo read Close: %v", err)
+	}
+	if !bytes.Equal(written.Bytes(), data) {
+		t.Fatalf("WriteTo bytes = %d, want %d", written.Len(), len(data))
+	}
+
+	failErr := errors.New("writer failed")
+	stream, err = fs.ReadStream(ctx, "nested/large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream for partial CopyTo: %v", err)
+	}
+	writer := &volumeFailWriter{remaining: 64 * 1024, err: failErr}
+	if n, err := stream.CopyTo(ctx, writer); n != 64*1024 || !errors.Is(err, failErr) {
+		t.Fatalf("partial CopyTo = %d, %v; want %d, %v", n, err, 64*1024, failErr)
+	}
+	if chunk, err := stream.Recv(ctx); err != nil || chunk == nil {
+		t.Fatalf("Recv after partial CopyTo = %x, %v; want next chunk", len(chunk), err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("partial CopyTo Close: %v", err)
+	}
+}
+
+func TestVolumeFsStreamCloseSemantics(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	fs := &VolumeFs{root: root}
+	if err := os.WriteFile(filepath.Join(root, "read.txt"), []byte("stream-close"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := fs.ReadStream(ctx, "read.txt")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("first read Close: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("second read Close: %v", err)
+	}
+	if _, err := stream.Recv(ctx); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("Recv after Close = %v, want ErrInvalidHandle", err)
+	}
+
+	large := bytes.Repeat([]byte("early-close-"), 10000)
+	if err := os.WriteFile(filepath.Join(root, "large.bin"), large, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stream, err = fs.ReadStream(ctx, "large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream large: %v", err)
+	}
+	if chunk, err := stream.Recv(ctx); err != nil || len(chunk) != 64*1024 {
+		t.Fatalf("first large Recv = %d, %v", len(chunk), err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("early read Close: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("second early read Close: %v", err)
+	}
+	if _, err := stream.Recv(ctx); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("Recv after early Close = %v, want ErrInvalidHandle", err)
+	}
+
+	sink, err := fs.WriteStream(ctx, "visible.txt")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	if n, err := sink.Write([]byte("visible-before-close")); err != nil || n != len("visible-before-close") {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	visible, err := os.ReadFile(filepath.Join(root, "visible.txt"))
+	if err != nil {
+		t.Fatalf("read local file before close: %v", err)
+	}
+	if string(visible) != "visible-before-close" {
+		t.Fatalf("local data before close = %q", visible)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("first write Close: %v", err)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("second write Close: %v", err)
+	}
+	if _, err := sink.Write([]byte("late")); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("Write after Close = %v, want ErrInvalidHandle", err)
+	}
+	if err := sink.WriteCtx(ctx, []byte("late")); !IsKind(err, ErrInvalidHandle) {
+		t.Fatalf("WriteCtx after Close = %v, want ErrInvalidHandle", err)
+	}
+}
+
+func TestVolumeFsWriteStreamCreatesParentsAndTruncates(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	fs := &VolumeFs{root: root}
+
+	sink, err := fs.WriteStream(ctx, "nested/deep/created.txt")
+	if err != nil {
+		t.Fatalf("WriteStream missing parents: %v", err)
+	}
+	if n, err := sink.Write([]byte("created")); err != nil || n != len("created") {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "nested", "deep", "created.txt")); err != nil || string(got) != "created" {
+		t.Fatalf("created file = %q, %v", got, err)
+	}
+
+	existing := filepath.Join(root, "existing.txt")
+	if err := os.WriteFile(existing, []byte("longer existing content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sink, err = fs.WriteStream(ctx, "existing.txt")
+	if err != nil {
+		t.Fatalf("WriteStream existing: %v", err)
+	}
+	if n, err := sink.Write([]byte("short")); err != nil || n != len("short") {
+		t.Fatalf("Write short = %d, %v", n, err)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("Close existing: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "short" {
+		t.Fatalf("truncated file = %q, %v", got, err)
+	}
+
+	if err := os.WriteFile(existing, []byte("truncate on open"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sink, err = fs.WriteStream(ctx, "existing.txt")
+	if err != nil {
+		t.Fatalf("WriteStream truncate on open: %v", err)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("Close truncate on open: %v", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || len(got) != 0 {
+		t.Fatalf("file after open truncation = %q, %v", got, err)
+	}
+}
+
+func TestVolumeFsReadStreamMissingPath(t *testing.T) {
+	setupNative(t)
+	fs := &VolumeFs{root: t.TempDir()}
+	_, err := fs.ReadStream(context.Background(), "missing.txt")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadStream missing = %v, want not exist", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("ReadStream missing error = %T, want *os.PathError", err)
+	}
+	if pathErr.Path != "missing.txt" {
+		t.Fatalf("ReadStream missing path = %q, want missing.txt", pathErr.Path)
+	}
+}
+
 func snapshotVolumeTree(t *testing.T, root string) string {
 	t.Helper()
 	var out strings.Builder
@@ -727,9 +986,16 @@ func snapshotVolumeTree(t *testing.T, root string) string {
 func TestCloudVolumeFsRouting(t *testing.T) {
 	setupNative(t)
 	const (
-		originalID    = "11111111-1111-1111-1111-111111111111"
-		replacementID = "22222222-2222-2222-2222-222222222222"
+		originalID         = "11111111-1111-1111-1111-111111111111"
+		replacementID      = "22222222-2222-2222-2222-222222222222"
+		cloudStreamContent = "cloud-stream-content"
+		cloudWriteContent  = "cloud-stream-write"
 	)
+	writeBodyReceived := make(chan struct{}, 1)
+	releaseWriteResponse := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(releaseWriteResponse) }) }
+	defer releaseWrite()
 	type recordedRequest struct {
 		method        string
 		path          string
@@ -802,6 +1068,20 @@ func TestCloudVolumeFsRouting(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/rename"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files/content"):
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte(cloudStreamContent))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/files/content"):
+			select {
+			case writeBodyReceived <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseWriteResponse:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
 			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -862,6 +1142,62 @@ func TestCloudVolumeFsRouting(t *testing.T) {
 		t.Fatalf("cloud Rename: %v", err)
 	}
 
+	readStream, err := fs.ReadStream(ctx, "streamed-read.bin")
+	if err != nil {
+		t.Fatalf("cloud ReadStream: %v", err)
+	}
+	var streamedRead []byte
+	for {
+		chunk, err := readStream.Recv(ctx)
+		if err != nil {
+			t.Fatalf("cloud stream Recv: %v", err)
+		}
+		if chunk == nil {
+			break
+		}
+		streamedRead = append(streamedRead, chunk...)
+	}
+	if err := readStream.Close(); err != nil {
+		t.Fatalf("cloud read Close: %v", err)
+	}
+	if string(streamedRead) != cloudStreamContent {
+		t.Fatalf("cloud stream content = %q, want %q", streamedRead, cloudStreamContent)
+	}
+
+	writeStream, err := fs.WriteStream(ctx, "streamed-write.bin")
+	if err != nil {
+		t.Fatalf("cloud WriteStream: %v", err)
+	}
+	if n, err := writeStream.Write([]byte(cloudWriteContent)); err != nil || n != len(cloudWriteContent) {
+		t.Fatalf("cloud stream Write = %d, %v", n, err)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- writeStream.Close(ctx) }()
+	select {
+	case <-writeBodyReceived:
+	case err := <-closeDone:
+		t.Fatalf("cloud write Close returned before upload body arrived: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cloud upload body")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("cloud write Close returned before server confirmation: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseWrite()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("cloud write Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cloud write Close")
+	}
+	if err := writeStream.Close(ctx); err != nil {
+		t.Fatalf("second cloud write Close: %v", err)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	lookups := 0
@@ -881,8 +1217,8 @@ func TestCloudVolumeFsRouting(t *testing.T) {
 	if lookups != 2 {
 		t.Fatalf("volume lookups = %d, want 2", lookups)
 	}
-	if len(fileRequests) != 4 {
-		t.Fatalf("file requests = %d, want 4: %+v", len(fileRequests), fileRequests)
+	if len(fileRequests) != 6 {
+		t.Fatalf("file requests = %d, want 6: %+v", len(fileRequests), fileRequests)
 	}
 	originalPrefix := "/v1/volumes/" + originalID + "/files"
 	want := []struct {
@@ -891,11 +1227,14 @@ func TestCloudVolumeFsRouting(t *testing.T) {
 		filePath    string
 		contentType string
 		body        map[string]any
+		rawBody     string
 	}{
-		{http.MethodGet, originalPrefix, base64.RawURLEncoding.EncodeToString([]byte(".")), "", nil},
-		{http.MethodGet, originalPrefix + "/stat", base64.RawURLEncoding.EncodeToString([]byte("target.txt")), "", nil},
-		{http.MethodPost, originalPrefix + "/copy", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}},
-		{http.MethodPost, originalPrefix + "/rename", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}},
+		{http.MethodGet, originalPrefix, base64.RawURLEncoding.EncodeToString([]byte(".")), "", nil, ""},
+		{http.MethodGet, originalPrefix + "/stat", base64.RawURLEncoding.EncodeToString([]byte("target.txt")), "", nil, ""},
+		{http.MethodPost, originalPrefix + "/copy", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}, ""},
+		{http.MethodPost, originalPrefix + "/rename", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}, ""},
+		{http.MethodGet, originalPrefix + "/content", base64.RawURLEncoding.EncodeToString([]byte("streamed-read.bin")), "", nil, ""},
+		{http.MethodPut, originalPrefix + "/content", base64.RawURLEncoding.EncodeToString([]byte("streamed-write.bin")), "", nil, cloudWriteContent},
 	}
 	for i, expected := range want {
 		got := fileRequests[i]
@@ -920,5 +1259,64 @@ func TestCloudVolumeFsRouting(t *testing.T) {
 				}
 			}
 		}
+		if expected.rawBody != "" && got.body != expected.rawBody {
+			t.Errorf("request %d body = %q, want %q", i, got.body, expected.rawBody)
+		}
+	}
+}
+
+func TestCloudVolumeFsWriteStreamCloseFailure(t *testing.T) {
+	setupNative(t)
+	const volumeID = "33333333-3333-3333-3333-333333333333"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         volumeID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/"+volumeID+"/files/content":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "internal", "message": "upload failed"},
+			})
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	sink, err := volume.FS().WriteStream(ctx, "failed.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	if n, err := sink.Write([]byte("failed upload")); err != nil || n != len("failed upload") {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	closeErr := sink.Close(ctx)
+	if closeErr == nil {
+		t.Fatal("Close succeeded after rejected upload")
+	}
+	if second := sink.Close(ctx); second == nil || second.Error() != closeErr.Error() {
+		t.Fatalf("second Close = %v, want %v", second, closeErr)
+	}
+	if _, err := sink.Write([]byte("late")); err == nil || err.Error() != closeErr.Error() {
+		t.Fatalf("Write after failed Close = %v, want %v", err, closeErr)
 	}
 }

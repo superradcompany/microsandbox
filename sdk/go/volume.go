@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,6 +309,157 @@ func (fs *VolumeFs) Copy(ctx context.Context, src, dst string) error {
 // dst are created. The volume root cannot be renamed.
 func (fs *VolumeFs) Rename(ctx context.Context, src, dst string) error {
 	return fs.twoPath(ctx, "rename", src, dst)
+}
+
+// ReadStream opens a file for chunked reads. The returned stream must be
+// closed when done.
+func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsReadStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target := fs.target
+	if fs.root != "" {
+		if err := validateVolumePath(relPath); err != nil {
+			return nil, err
+		}
+		target = fs.root
+	}
+	stream, err := ffi.OpenVolumeFsReadStream(ctx, fs.resource, target, relPath)
+	if err != nil {
+		if fs.root != "" {
+			return nil, wrapLocalVolumeError(err, "read_stream", relPath)
+		}
+		return nil, wrapFFI(err)
+	}
+	return &VolumeFsReadStream{inner: stream}, nil
+}
+
+// WriteStream opens a file for chunked writes, creating parent directories.
+// The returned sink must be closed to finalize the write.
+func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsWriteSink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target := fs.target
+	if fs.root != "" {
+		if err := validateVolumePath(relPath); err != nil {
+			return nil, err
+		}
+		target = fs.root
+	}
+	stream, err := ffi.OpenVolumeFsWriteStream(ctx, fs.resource, target, relPath)
+	if err != nil {
+		if fs.root != "" {
+			return nil, wrapLocalVolumeError(err, "write_stream", relPath)
+		}
+		return nil, wrapFFI(err)
+	}
+	return &VolumeFsWriteSink{inner: stream}, nil
+}
+
+// VolumeFsReadStream is an open streaming read from a volume file. Obtain via
+// VolumeFs.ReadStream. Must be closed with Close when done.
+type VolumeFsReadStream struct {
+	inner *ffi.VolumeFsReadStreamHandle
+}
+
+// Recv returns the next chunk of data. Returns nil, nil at EOF.
+func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error) {
+	chunk, err := s.inner.Recv(ctx)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return chunk, nil
+}
+
+// WriteTo implements io.WriterTo: drains the stream into w using
+// context.Background and returns the total bytes written. The caller still
+// owns the stream — Close it when done. For ctx-controlled draining, use
+// CopyTo.
+//
+// On a write error, WriteTo returns the partial byte count and the error;
+// the underlying read stream is left open so the caller can decide how to
+// recover or release it.
+func (s *VolumeFsReadStream) WriteTo(w io.Writer) (int64, error) {
+	return s.CopyTo(context.Background(), w)
+}
+
+// CopyTo drains the stream into w, honouring ctx for per-chunk cancellation.
+// The caller still owns the stream — Close it when done.
+func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, error) {
+	var total int64
+	for {
+		chunk, err := s.Recv(ctx)
+		if err != nil {
+			return total, err
+		}
+		if chunk == nil {
+			return total, nil
+		}
+		n, err := w.Write(chunk)
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+// Close releases the read stream handle. A second call is a no-op.
+func (s *VolumeFsReadStream) Close() error {
+	return wrapFFI(s.inner.Close())
+}
+
+// VolumeFsWriteSink is an open streaming write to a volume file. Obtain via
+// VolumeFs.WriteStream. Must be closed with Close to finalize the write.
+type VolumeFsWriteSink struct {
+	inner    *ffi.VolumeFsWriteStreamHandle
+	closed   bool
+	closeErr error
+}
+
+// Write sends a chunk of data to the volume file. Implements io.Writer.
+func (s *VolumeFsWriteSink) Write(p []byte) (int, error) {
+	if err := s.WriteCtx(context.Background(), p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// WriteCtx sends a chunk of data with explicit context control.
+func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error {
+	if err := s.closedError(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return wrapFFI(err)
+	}
+	if err := s.inner.Write(ctx, data); err != nil {
+		return wrapFFI(err)
+	}
+	return nil
+}
+
+// closedError reports a failed close or ErrInvalidHandle after a successful
+// close, matching the sandbox stream idempotence contract.
+func (s *VolumeFsWriteSink) closedError() error {
+	if s.closeErr != nil {
+		return s.closeErr
+	}
+	if s.closed {
+		return &Error{Kind: ErrInvalidHandle, Message: "volume write stream already closed"}
+	}
+	return nil
+}
+
+// Close finalises the write and waits for confirmation. A second call returns
+// the first close's result without dispatching again.
+func (s *VolumeFsWriteSink) Close(ctx context.Context) error {
+	if s.closed {
+		return s.closeErr
+	}
+	s.closed = true
+	s.closeErr = wrapFFI(s.inner.Close(ctx))
+	return s.closeErr
 }
 
 // owned dispatches a metadata operation through the exact-size response symbol.
