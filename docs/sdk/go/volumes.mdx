@@ -558,6 +558,215 @@ Move a file or directory within the volume. Parent directories for `dst` are cre
   </div>
 </div>
 
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">ReadStream()</span>
+
+```go
+func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsReadStream, error)
+```
+
+<Accordion title="Example">
+
+```go
+stream, err := vfs.ReadStream(ctx, "logs/app.log")
+if err != nil {
+    return err
+}
+defer stream.Close()
+
+for {
+    chunk, err := stream.Recv(ctx)
+    if err != nil {
+        return err
+    }
+    if chunk == nil {
+        break // EOF
+    }
+    if _, err := os.Stdout.Write(chunk); err != nil {
+        return err
+    }
+}
+```
+
+</Accordion>
+
+Open a file for chunked reads. Local streams deliver 64 KiB chunks; cloud chunks follow the response stream. `Recv` reports EOF as `(nil, nil)`. The returned [`*VolumeFsReadStream`](#volumefsreadstream) must be closed when done; closing early releases the handle.
+
+Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Missing local paths return the existing not-found `*os.PathError`. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefsreadstream">*VolumeFsReadStream</a></div>
+    <div className="msb-param-desc">Open read stream; close it when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">WriteStream()</span>
+
+```go
+func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsWriteSink, error)
+```
+
+<Accordion title="Example">
+
+```go
+sink, err := vfs.WriteStream(ctx, "backups/large.bin")
+if err != nil {
+    return err
+}
+if _, err := sink.Write(firstChunk); err != nil {
+    return err
+}
+if err := sink.WriteCtx(ctx, secondChunk); err != nil {
+    return err
+}
+if err := sink.Close(ctx); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Open a file for chunked writes, creating missing parents and truncating an existing file. Local writes go directly to the file and are visible before close; cloud writes are finalized on `Close(ctx)`, which waits for upload confirmation. The returned [`*VolumeFsWriteSink`](#volumefswritesink) must be closed to finalize the write.
+
+Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefswritesink">*VolumeFsWriteSink</a></div>
+    <div className="msb-param-desc">Open write sink; call <code>Close(ctx)</code> to finalize.</div>
+  </div>
+</div>
+
+## VolumeFsReadStream
+
+An open streaming read from a volume file obtained from `VolumeFs.ReadStream`. Must be closed with `Close` when done. Local chunks are up to 64 KiB; cloud chunks follow the response stream. `Recv` returns `(nil, nil)` at EOF. Closing releases the handle, a second `Close` is a no-op, and `Recv` after `Close` returns `ErrInvalidHandle`.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">Recv()</span>
+
+```go
+func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error)
+```
+
+Receive the next chunk of data. `ctx` cancels the receive.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Next chunk; <code>nil</code> at EOF.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">WriteTo()</span>
+
+```go
+func (s *VolumeFsReadStream) WriteTo(w io.Writer) (int64, error)
+```
+
+Implement `io.WriterTo`: drain the stream into `w` using `context.Background()` and return the total bytes written. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open so you can recover or release it explicitly.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">Total bytes written to <code>w</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">CopyTo()</span>
+
+```go
+func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, error)
+```
+
+Drain the stream into `w`, honoring `ctx` for per-chunk cancellation. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">Total bytes written to <code>w</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">Close()</span>
+
+```go
+func (s *VolumeFsReadStream) Close() error
+```
+
+Release the read stream handle. A second call is a no-op. Closing before EOF releases the handle without reading the rest of the file.
+
+## VolumeFsWriteSink
+
+An open streaming write to a volume file obtained from `VolumeFs.WriteStream`. Must be closed with `Close(ctx)` to finalize the write. Local writes are visible as they are sent; cloud writes are finalized when `Close` succeeds. Closing early finalizes the bytes written so far. A failed `Close` is returned again by later writes and closes, and a successful `Close` makes later writes return `ErrInvalidHandle`.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Write()</span>
+
+```go
+func (s *VolumeFsWriteSink) Write(p []byte) (int, error)
+```
+
+Send a chunk of data, implementing `io.Writer` with `context.Background()`.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Bytes accepted, <code>len(p)</code> on success.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">WriteCtx()</span>
+
+```go
+func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error
+```
+
+Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHandle` after a successful close, or the first close error if closing failed.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Close()</span>
+
+```go
+func (s *VolumeFsWriteSink) Close(ctx context.Context) error
+```
+
+Finalize the write and wait for confirmation. On local volumes this flushes and closes the file; on cloud volumes it waits for the upload to complete. A second call returns the first call's result without dispatching again.
+
 ## Options
 
 Functional options passed to [`CreateVolume`](#createvolume), plus the [`Mount`](#mountconfig) factory helpers that attach a volume, bind mount, tmpfs, or disk image to a sandbox via [`WithMounts`](/sdk/go/sandbox#withmounts).
