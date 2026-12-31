@@ -15041,197 +15041,25 @@ mod tests {
     }
 
     #[cfg(all(feature = "net", unix))]
-    #[tokio::test]
-    async fn combined_live_network_and_label_modify_completes_without_deadlock() {
+    fn spawn_live_network_control_server(
+        listener: tokio::net::UnixListener,
+        fail_labels: bool,
+        delay: Option<Duration>,
+        applied_policies: Arc<tokio::sync::Mutex<Vec<microsandbox_types::NetworkPolicy>>>,
+        handled_network: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
         use microsandbox_protocol::codec::{encode_raw_to_buf, read_raw_frame};
         use microsandbox_protocol::control::{
             CONTROL_HANDSHAKE_GENERATION, CONTROL_PROTOCOL, ControlError, ControlHello,
             ControlWelcome, NetworkModify, NetworkModifyResult, PauseState, RuntimeCapabilities,
         };
+        use microsandbox_protocol::labels::{LabelsRequest, LabelsResponse};
         use microsandbox_protocol::wire::Envelope;
 
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let (local, backend) = label_backend(temp.path()).await;
-        let mut current = config(1, 1024);
-        current.spec.name = "net-label-live".into();
-        current.spec.network.enabled = true;
-        current.spec.network.strict = false;
-        current.spec.labels.insert("team".into(), "old".into());
-        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
-        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-            &local.config().run_dir(),
-            &current.spec.name,
-        )
-        .unwrap()
-        .unwrap();
-        seed_running_run(&local, sandbox_id).await;
-
-        let agent = local.agent_socket_paths(&current.spec.name).remove(0);
-        let path = control_socket_path_for(&agent);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-
-        let handled_network = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handled_network_peer = Arc::clone(&handled_network);
-        let server = tokio::spawn(async move {
-            // Connection 1: JSON-lines capability discovery advertising framed CBOR.
-            let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
-                "capabilities"
-            );
-            reader
-                .get_mut()
-                .write_all(
-                    b"{\"ok\":true,\"control_protocols\":[\"cbor\"],\"capabilities\":{\"network_modify\":true,\"network_guest_trust\":true,\"cpu_resize\":false,\"memory_resize\":false,\"secrets_update\":false}}\n",
-                )
-                .await
-                .unwrap();
-            drop(reader);
-
-            // Connection 2: persistent framed CBOR control session.
-            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut negotiated_gen = 3u8;
-            while let Ok(frame) = read_raw_frame(&mut stream).await {
-                let env = Envelope::decode(&frame.body).unwrap();
-                let reply_env = match env.t.as_str() {
-                    "control.hello" => {
-                        let hello: ControlHello = env.payload().unwrap();
-                        negotiated_gen = hello.max_generation.min(3);
-                        let welcome = ControlWelcome {
-                            protocol: CONTROL_PROTOCOL.into(),
-                            generation: negotiated_gen,
-                            max_frame_size: hello.max_frame_size,
-                            max_in_flight: hello.max_in_flight,
-                        };
-                        Envelope::new(CONTROL_HANDSHAKE_GENERATION, "control.welcome", &welcome)
-                            .unwrap()
-                    }
-                    "control.capabilities" => {
-                        let caps = RuntimeCapabilities {
-                            network_modify: true,
-                            network_guest_trust: true,
-                            ..Default::default()
-                        };
-                        Envelope::new(negotiated_gen, "control.capabilities.result", &caps).unwrap()
-                    }
-                    "control.pause.state" => {
-                        let state = PauseState {
-                            paused: false,
-                            recovery_required: false,
-                            capture_unavailable: None,
-                        };
-                        Envelope::new(negotiated_gen, "control.pause.state", &state).unwrap()
-                    }
-                    "control.labels" => {
-                        let error = ControlError::rejected(
-                            "unsupported_operation",
-                            "runtime does not serve control.labels",
-                        );
-                        Envelope::new(negotiated_gen, "control.error", &error).unwrap()
-                    }
-                    "control.network.modify" => {
-                        let req: NetworkModify = env.payload().unwrap();
-                        handled_network_peer.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let settings = req.modification.has_settings_changes();
-                        let res = NetworkModifyResult {
-                            policy: req.modification.replace,
-                            ports: req.modification.ports_replace,
-                            settings,
-                        };
-                        Envelope::new(negotiated_gen, "control.network.modify.result", &res)
-                            .unwrap()
-                    }
-                    other => panic!("unexpected framed control op: {other}"),
-                };
-                let reply_frame = reply_env.frame(frame.id, 1).unwrap();
-                let mut buf = Vec::new();
-                encode_raw_to_buf(&reply_frame, &mut buf).unwrap();
-                stream.write_all(&buf).await.unwrap();
-            }
-        });
-
-        let apply_result = tokio::time::timeout(
-            Duration::from_secs(5),
-            SandboxModificationBuilder::new(backend, &current.spec.name)
-                .label("team", "new")
-                .network(|n| n.strict(true))
-                .apply(),
-        )
-        .await
-        .expect("combined live network + label modify deadlocked");
-
-        server.abort();
-        let plan = apply_result.expect("combined live network + label modify failed");
-        assert!(plan.applied, "{plan:?}");
-        assert!(
-            handled_network.load(std::sync::atomic::Ordering::SeqCst),
-            "expected live control.network.modify call: {plan:?}"
-        );
-
-        let (saved, active) = saved_and_active(&local, sandbox_id).await;
-        let active = active.expect("active config persisted");
-        assert!(saved.spec.network.strict);
-        assert!(active.spec.network.strict);
-        assert_eq!(
-            saved.spec.labels.get("team").map(String::as_str),
-            Some("new")
-        );
-        assert_eq!(
-            active.spec.labels.get("team").map(String::as_str),
-            Some("new")
-        );
-    }
-
-    #[cfg(all(feature = "net", unix))]
-    #[tokio::test]
-    async fn concurrent_independent_network_modifies_serialize_and_preserve_both_rules() {
-        use microsandbox_protocol::codec::{encode_raw_to_buf, read_raw_frame};
-        use microsandbox_protocol::control::{
-            CONTROL_HANDSHAKE_GENERATION, CONTROL_PROTOCOL, ControlHello, ControlWelcome,
-            NetworkModify, NetworkModifyResult, PauseState, RuntimeCapabilities,
-        };
-        use microsandbox_protocol::wire::Envelope;
-        use microsandbox_types::{Action, Destination, NetworkPolicy};
-
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let (local, backend) = label_backend(temp.path()).await;
-        let mut current = config(1, 1024);
-        current.spec.name = "concurrent-net-modify".into();
-        current.spec.network.enabled = true;
-        current.spec.network.policy = Some(NetworkPolicy {
-            rules: Vec::new(),
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
-        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
-        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-            &local.config().run_dir(),
-            &current.spec.name,
-        )
-        .unwrap()
-        .unwrap();
-        seed_running_run(&local, sandbox_id).await;
-
-        let agent = local.agent_socket_paths(&current.spec.name).remove(0);
-        let path = control_socket_path_for(&agent);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-
-        let applied_policies = Arc::new(tokio::sync::Mutex::new(Vec::<NetworkPolicy>::new()));
-        let applied_policies_peer = Arc::clone(&applied_policies);
-        let server = tokio::spawn(async move {
+        tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let applied = Arc::clone(&applied_policies_peer);
+                let applied = Arc::clone(&applied_policies);
+                let handled = Arc::clone(&handled_network);
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     let first = match reader.fill_buf().await {
@@ -15289,10 +15117,46 @@ mod tests {
                                 Envelope::new(negotiated_gen, "control.pause.state", &state)
                                     .unwrap()
                             }
+                            "control.labels" => {
+                                if !fail_labels {
+                                    let error = ControlError::rejected(
+                                        "unsupported_operation",
+                                        "runtime does not serve control.labels",
+                                    );
+                                    Envelope::new(negotiated_gen, "control.error", &error).unwrap()
+                                } else {
+                                    let req: LabelsRequest = env.payload().unwrap();
+                                    match req {
+                                        LabelsRequest::Hello => Envelope::new(
+                                            negotiated_gen,
+                                            "control.labels.result",
+                                            &LabelsResponse::Supported {
+                                                runtime_boot_id: "boot-1".into(),
+                                                config_delta: true,
+                                                caller_overrides_delta: true,
+                                                exec_defaults: true,
+                                                guest_exec_defaults: true,
+                                            },
+                                        )
+                                        .unwrap(),
+                                        _ => Envelope::new(
+                                            negotiated_gen,
+                                            "control.error",
+                                            &ControlError::rejected(
+                                                "label_apply_failed",
+                                                "simulated label update failure",
+                                            ),
+                                        )
+                                        .unwrap(),
+                                    }
+                                }
+                            }
                             "control.network.modify" => {
                                 let req: NetworkModify = env.payload().unwrap();
-                                // Delay briefly so a concurrent independent caller overlaps.
-                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                handled.store(true, std::sync::atomic::Ordering::SeqCst);
+                                if let Some(delay) = delay {
+                                    tokio::time::sleep(delay).await;
+                                }
                                 if let Some(policy) = &req.modification.replace {
                                     applied.lock().await.push(policy.clone());
                                 }
@@ -15316,7 +15180,111 @@ mod tests {
                     }
                 });
             }
+        })
+    }
+
+    #[cfg(all(feature = "net", unix))]
+    #[tokio::test]
+    async fn combined_live_network_and_label_modify_completes_without_deadlock() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let mut current = config(1, 1024);
+        current.spec.name = "net-label-live".into();
+        current.spec.network.enabled = true;
+        current.spec.network.strict = false;
+        current.spec.labels.insert("team".into(), "old".into());
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
+        seed_running_run(&local, sandbox_id).await;
+
+        let agent = local.agent_socket_paths(&current.spec.name).remove(0);
+        let path = control_socket_path_for(&agent);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+
+        let handled_network = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = spawn_live_network_control_server(
+            listener,
+            false,
+            None,
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            Arc::clone(&handled_network),
+        );
+
+        let apply_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            SandboxModificationBuilder::new(backend, &current.spec.name)
+                .label("team", "new")
+                .network(|n| n.strict(true))
+                .apply(),
+        )
+        .await
+        .expect("combined live network + label modify deadlocked");
+
+        server.abort();
+        let plan = apply_result.expect("combined live network + label modify failed");
+        assert!(plan.applied, "{plan:?}");
+        assert!(
+            handled_network.load(std::sync::atomic::Ordering::SeqCst),
+            "expected live control.network.modify call: {plan:?}"
+        );
+
+        let (saved, active) = saved_and_active(&local, sandbox_id).await;
+        let active = active.expect("active config persisted");
+        assert!(saved.spec.network.strict);
+        assert!(active.spec.network.strict);
+        assert_eq!(
+            saved.spec.labels.get("team").map(String::as_str),
+            Some("new")
+        );
+        assert_eq!(
+            active.spec.labels.get("team").map(String::as_str),
+            Some("new")
+        );
+    }
+
+    #[cfg(all(feature = "net", unix))]
+    #[tokio::test]
+    async fn concurrent_independent_network_modifies_serialize_and_preserve_both_rules() {
+        use microsandbox_types::{Action, Destination, NetworkPolicy};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let (local, backend) = label_backend(temp.path()).await;
+        let mut current = config(1, 1024);
+        current.spec.name = "concurrent-net-modify".into();
+        current.spec.network.enabled = true;
+        current.spec.network.policy = Some(NetworkPolicy {
+            rules: Vec::new(),
+            default_egress: Action::Deny,
+            default_ingress: Action::Deny,
         });
+        let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
+        seed_running_run(&local, sandbox_id).await;
+
+        let agent = local.agent_socket_paths(&current.spec.name).remove(0);
+        let path = control_socket_path_for(&agent);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+
+        let applied_policies = Arc::new(tokio::sync::Mutex::new(Vec::<NetworkPolicy>::new()));
+        let server = spawn_live_network_control_server(
+            listener,
+            false,
+            Some(Duration::from_millis(40)),
+            Arc::clone(&applied_policies),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
 
         let allow_rule = |domain: &str| microsandbox_network::policy::Rule {
             direction: microsandbox_network::policy::Direction::Egress,
@@ -15340,65 +15308,37 @@ mod tests {
 
         let applied = applied_policies.lock().await;
         assert_eq!(applied.len(), 2, "both live network updates must run");
-        let last_runtime_domains: BTreeSet<&str> = applied
-            .last()
-            .unwrap()
-            .rules
-            .iter()
-            .filter_map(|r| match &r.destination {
-                Destination::Domain(domain) => Some(domain.as_str()),
-                _ => None,
-            })
-            .collect();
+        let domains_of = |policy: &NetworkPolicy| -> BTreeSet<String> {
+            policy
+                .rules
+                .iter()
+                .filter_map(|r| match &r.destination {
+                    Destination::Domain(domain) => Some(domain.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let last_runtime_domains = domains_of(applied.last().unwrap());
         assert_eq!(
             last_runtime_domains,
-            BTreeSet::from(["a.example.com", "b.example.com"]),
+            BTreeSet::from(["a.example.com".to_string(), "b.example.com".to_string()]),
             "second caller must build on first caller's saved policy instead of overwriting it"
         );
 
         let (saved, active) = saved_and_active(&local, sandbox_id).await;
-        let saved_domains: BTreeSet<&str> = saved
-            .spec
-            .network
-            .policy
-            .as_ref()
-            .unwrap()
-            .rules
-            .iter()
-            .filter_map(|r| match &r.destination {
-                Destination::Domain(domain) => Some(domain.as_str()),
-                _ => None,
-            })
-            .collect();
-        let active = active.unwrap();
-        let active_domains: BTreeSet<&str> = active
-            .spec
-            .network
-            .policy
-            .as_ref()
-            .unwrap()
-            .rules
-            .iter()
-            .filter_map(|r| match &r.destination {
-                Destination::Domain(domain) => Some(domain.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(saved_domains, last_runtime_domains);
-        assert_eq!(active_domains, last_runtime_domains);
+        assert_eq!(
+            domains_of(saved.spec.network.policy.as_ref().unwrap()),
+            last_runtime_domains
+        );
+        assert_eq!(
+            domains_of(active.unwrap().spec.network.policy.as_ref().unwrap()),
+            last_runtime_domains
+        );
     }
 
     #[cfg(all(feature = "net", unix))]
     #[tokio::test]
     async fn combined_live_network_and_failed_label_update_discloses_partial_effect() {
-        use microsandbox_protocol::codec::{encode_raw_to_buf, read_raw_frame};
-        use microsandbox_protocol::control::{
-            CONTROL_HANDSHAKE_GENERATION, CONTROL_PROTOCOL, ControlError, ControlHello,
-            ControlWelcome, NetworkModify, NetworkModifyResult, PauseState, RuntimeCapabilities,
-        };
-        use microsandbox_protocol::labels::{LabelsRequest, LabelsResponse};
-        use microsandbox_protocol::wire::Envelope;
-
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (local, backend) = label_backend(temp.path()).await;
         let mut current = config(1, 1024);
@@ -15420,98 +15360,13 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let listener = tokio::net::UnixListener::bind(path).unwrap();
 
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            reader
-                .get_mut()
-                .write_all(
-                    b"{\"ok\":true,\"control_protocols\":[\"cbor\"],\"capabilities\":{\"network_modify\":true,\"network_guest_trust\":true,\"cpu_resize\":false,\"memory_resize\":false,\"secrets_update\":false}}\n",
-                )
-                .await
-                .unwrap();
-            drop(reader);
-
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut negotiated_gen = 3u8;
-            while let Ok(frame) = read_raw_frame(&mut stream).await {
-                let env = Envelope::decode(&frame.body).unwrap();
-                let reply_env = match env.t.as_str() {
-                    "control.hello" => {
-                        let hello: ControlHello = env.payload().unwrap();
-                        negotiated_gen = hello.max_generation.min(3);
-                        let welcome = ControlWelcome {
-                            protocol: CONTROL_PROTOCOL.into(),
-                            generation: negotiated_gen,
-                            max_frame_size: hello.max_frame_size,
-                            max_in_flight: hello.max_in_flight,
-                        };
-                        Envelope::new(CONTROL_HANDSHAKE_GENERATION, "control.welcome", &welcome)
-                            .unwrap()
-                    }
-                    "control.capabilities" => {
-                        let caps = RuntimeCapabilities {
-                            network_modify: true,
-                            network_guest_trust: true,
-                            ..Default::default()
-                        };
-                        Envelope::new(negotiated_gen, "control.capabilities.result", &caps).unwrap()
-                    }
-                    "control.pause.state" => {
-                        let state = PauseState {
-                            paused: false,
-                            recovery_required: false,
-                            capture_unavailable: None,
-                        };
-                        Envelope::new(negotiated_gen, "control.pause.state", &state).unwrap()
-                    }
-                    "control.labels" => {
-                        let req: LabelsRequest = env.payload().unwrap();
-                        match req {
-                            LabelsRequest::Hello => Envelope::new(
-                                negotiated_gen,
-                                "control.labels.result",
-                                &LabelsResponse::Supported {
-                                    runtime_boot_id: "boot-1".into(),
-                                    config_delta: true,
-                                    caller_overrides_delta: true,
-                                    exec_defaults: true,
-                                    guest_exec_defaults: true,
-                                },
-                            )
-                            .unwrap(),
-                            _ => Envelope::new(
-                                negotiated_gen,
-                                "control.error",
-                                &ControlError::rejected(
-                                    "label_apply_failed",
-                                    "simulated label update failure",
-                                ),
-                            )
-                            .unwrap(),
-                        }
-                    }
-                    "control.network.modify" => {
-                        let req: NetworkModify = env.payload().unwrap();
-                        let settings = req.modification.has_settings_changes();
-                        let res = NetworkModifyResult {
-                            policy: req.modification.replace,
-                            ports: req.modification.ports_replace,
-                            settings,
-                        };
-                        Envelope::new(negotiated_gen, "control.network.modify.result", &res)
-                            .unwrap()
-                    }
-                    other => panic!("unexpected framed control op: {other}"),
-                };
-                let reply_frame = reply_env.frame(frame.id, 1).unwrap();
-                let mut buf = Vec::new();
-                encode_raw_to_buf(&reply_frame, &mut buf).unwrap();
-                stream.write_all(&buf).await.unwrap();
-            }
-        });
+        let server = spawn_live_network_control_server(
+            listener,
+            true,
+            None,
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
 
         let err = SandboxModificationBuilder::new(backend, &current.spec.name)
             .label("team", "new")

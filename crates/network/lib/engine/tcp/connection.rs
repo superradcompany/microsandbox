@@ -1147,9 +1147,44 @@ mod tests {
         assert_eq!(tracker.connections.len(), 300);
     }
 
+    fn allow_domains_policy(domains: &[&str]) -> Arc<NetworkPolicy> {
+        use crate::policy::{Action, Destination, Direction, Rule};
+
+        Arc::new(NetworkPolicy {
+            rules: domains
+                .iter()
+                .map(|domain| Rule {
+                    direction: Direction::Egress,
+                    destination: Destination::Domain(domain.parse().unwrap()),
+                    protocols: Vec::new(),
+                    ports: Vec::new(),
+                    action: Action::Allow,
+                })
+                .collect(),
+            default_egress: Action::Deny,
+            default_ingress: Action::Deny,
+        })
+    }
+
+    fn abort_denied_egress(
+        tracker: &mut TcpConnectionTracker,
+        sockets: &mut SocketSet<'_>,
+        shared: &SharedState,
+        policy: &Arc<NetworkPolicy>,
+    ) -> usize {
+        use crate::policy::{EgressEvaluation, Protocol};
+
+        tracker.abort_denied(sockets, policy, |destination, source| {
+            matches!(
+                policy.evaluate_egress_with_source(destination, Protocol::Tcp, shared, source),
+                EgressEvaluation::Deny
+            )
+        })
+    }
+
     #[test]
     fn verified_revalidated_hostname_survives_dns_expiry_across_policy_updates() {
-        use crate::policy::{Action, Destination, Direction, EgressEvaluation, Protocol, Rule};
+        use crate::policy::{EgressEvaluation, Protocol};
 
         let shared = SharedState::new(16);
         let dst: SocketAddr = "198.51.100.42:443".parse().unwrap();
@@ -1158,17 +1193,7 @@ mod tests {
 
         // Recording an unauthenticated SNI must NOT authorize an expired-DNS flow.
         state.record_hostname("api.example.com");
-        let allow_api = NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        };
+        let allow_api = allow_domains_policy(&["api.example.com"]);
         assert_eq!(
             allow_api.evaluate_egress_with_source(
                 dst,
@@ -1208,24 +1233,12 @@ mod tests {
 
     #[test]
     fn tracker_abort_denied_does_not_interrupt_pending_revalidation_before_hostname_is_committed() {
-        use crate::policy::{Action, Destination, Direction, EgressEvaluation, Protocol, Rule};
-
         let shared = SharedState::new(16);
         let mut tracker = TcpConnectionTracker::new(None);
         let mut sockets = SocketSet::new(Vec::new());
         let src: SocketAddr = "10.0.0.2:40001".parse().unwrap();
         let dst: SocketAddr = "198.51.100.42:443".parse().unwrap();
-        let allow_api = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
+        let allow_api = allow_domains_policy(&["api.example.com"]);
         assert!(tracker.create_socket(
             src,
             dst,
@@ -1246,64 +1259,27 @@ mod tests {
         // `identity_dirty` stays false and `abort_denied` must leave the connection open under both
         // the original policy and a newly allocated equivalent replacement policy.
         assert!(!tracker.take_identity_dirty());
-        let ended = tracker.abort_denied(&mut sockets, &allow_api, |destination, source| {
-            matches!(
-                allow_api.evaluate_egress_with_source(destination, Protocol::Tcp, &shared, source),
-                EgressEvaluation::Deny
-            )
-        });
-        assert_eq!(ended, 0);
-
-        let allow_api_replacement = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
-        assert!(!Arc::ptr_eq(&allow_api, &allow_api_replacement));
-        let ended = tracker.abort_denied(
-            &mut sockets,
-            &allow_api_replacement,
-            |destination, source| {
-                matches!(
-                    allow_api_replacement.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            },
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_api),
+            0
         );
-        assert_eq!(ended, 0);
+
+        let allow_api_replacement = allow_domains_policy(&["api.example.com"]);
+        assert!(!Arc::ptr_eq(&allow_api, &allow_api_replacement));
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_api_replacement),
+            0
+        );
 
         // Once revalidation completes, recording verified evidence BEFORE hostname marks
         // `identity_dirty` and keeps the connection alive even with an empty DNS cache.
         proxy_connect.retain_admission_dns_evidence(dst, &shared, &[], Some("api.example.com"));
         proxy_connect.record_hostname("api.example.com");
         assert!(tracker.take_identity_dirty());
-        let ended = tracker.abort_denied(
-            &mut sockets,
-            &allow_api_replacement,
-            |destination, source| {
-                matches!(
-                    allow_api_replacement.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            },
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_api_replacement),
+            0
         );
-        assert_eq!(ended, 0);
 
         // A pending deferred flow IS aborted immediately if a policy replacement removes
         // all matching domain allow rules (unconditional deny under HostnameSource::Deferred).
@@ -1317,13 +1293,10 @@ mod tests {
             Some(&shared),
         ));
         let deny_all = Arc::new(NetworkPolicy::none());
-        let ended = tracker.abort_denied(&mut sockets, &deny_all, |destination, source| {
-            matches!(
-                deny_all.evaluate_egress_with_source(destination, Protocol::Tcp, &shared, source),
-                EgressEvaluation::Deny
-            )
-        });
-        assert_eq!(ended, 2);
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &deny_all),
+            2
+        );
     }
 
     #[test]
@@ -1331,7 +1304,6 @@ mod tests {
         use std::time::Duration;
 
         use crate::netstack::shared::ResolvedHostnameFamily;
-        use crate::policy::{Action, Destination, Direction, EgressEvaluation, Protocol, Rule};
 
         let shared = SharedState::new(16);
         let src1: SocketAddr = "10.0.0.2:40010".parse().unwrap();
@@ -1344,28 +1316,8 @@ mod tests {
             Duration::from_secs(60),
         ));
 
-        let allow_api = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
-        let allow_other = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("other.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
+        let allow_api = allow_domains_policy(&["api.example.com"]);
+        let allow_other = allow_domains_policy(&["other.example.com"]);
 
         let mut tracker = TcpConnectionTracker::new(None);
         let mut sockets = SocketSet::new(Vec::new());
@@ -1394,19 +1346,9 @@ mod tests {
         assert!(flow1.hostname().is_none());
         assert!(tracker.take_identity_dirty());
 
-        let ended = tracker.abort_denied(&mut sockets, &allow_other, |destination, source| {
-            matches!(
-                allow_other.evaluate_egress_with_source(
-                    destination,
-                    Protocol::Tcp,
-                    &shared,
-                    source
-                ),
-                EgressEvaluation::Deny
-            )
-        });
         assert_eq!(
-            ended, 1,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_other),
+            1,
             "admitted no-SNI TLS flow must be revoked when policy narrows during guest handshake"
         );
 
@@ -1429,34 +1371,16 @@ mod tests {
             .unwrap()
             .proxy_connect
             .clone();
-        let ended = tracker.abort_denied(&mut sockets, &allow_other, |destination, source| {
-            matches!(
-                allow_other.evaluate_egress_with_source(
-                    destination,
-                    Protocol::Tcp,
-                    &shared,
-                    source
-                ),
-                EgressEvaluation::Deny
-            )
-        });
-        assert_eq!(ended, 0);
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_other),
+            0
+        );
 
         flow2.mark_admission_complete();
         assert!(tracker.take_identity_dirty());
-        let ended = tracker.abort_denied(&mut sockets, &allow_other, |destination, source| {
-            matches!(
-                allow_other.evaluate_egress_with_source(
-                    destination,
-                    Protocol::Tcp,
-                    &shared,
-                    source
-                ),
-                EgressEvaluation::Deny
-            )
-        });
         assert_eq!(
-            ended, 1,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_other),
+            1,
             "completing admission without SNI must trigger revocation under already-installed policy"
         );
     }
@@ -1468,22 +1392,12 @@ mod tests {
         use tokio::sync::watch;
 
         use crate::netstack::shared::ResolvedHostnameFamily;
-        use crate::policy::{Action, Destination, Direction, EgressEvaluation, Protocol, Rule};
+        use crate::policy::EgressEvaluation;
 
         let shared = SharedState::new(16);
         let src: SocketAddr = "10.0.0.2:40020".parse().unwrap();
         let dst: SocketAddr = "198.51.100.42:443".parse().unwrap();
-        let allow_api = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
+        let allow_api = allow_domains_policy(&["api.example.com"]);
 
         let mut tracker = TcpConnectionTracker::new(None);
         let mut sockets = SocketSet::new(Vec::new());
@@ -1543,50 +1457,18 @@ mod tests {
         // An equivalent newly allocated replacement policy must keep the connection open.
         let allow_api_replacement = Arc::new((*allow_api).clone());
         assert!(!Arc::ptr_eq(&allow_api, &allow_api_replacement));
-        let ended = tracker.abort_denied(
-            &mut sockets,
-            &allow_api_replacement,
-            |destination, source| {
-                matches!(
-                    allow_api_replacement.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            },
-        );
         assert_eq!(
-            ended, 0,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_api_replacement),
+            0,
             "cache-hit DNS evidence retained at admission must survive TTL expiry"
         );
 
         // Narrowing to a different domain still revokes the connection.
-        let allow_other = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("other.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
-        let ended = tracker.abort_denied(&mut sockets, &allow_other, |destination, source| {
-            matches!(
-                allow_other.evaluate_egress_with_source(
-                    destination,
-                    Protocol::Tcp,
-                    &shared,
-                    source
-                ),
-                EgressEvaluation::Deny
-            )
-        });
-        assert_eq!(ended, 1);
+        let allow_other = allow_domains_policy(&["other.example.com"]);
+        assert_eq!(
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_other),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1594,7 +1476,6 @@ mod tests {
         use std::time::Duration;
 
         use crate::netstack::shared::ResolvedHostnameFamily;
-        use crate::policy::{Action, Destination, Direction, EgressEvaluation, Protocol, Rule};
 
         let shared = SharedState::new(16);
         let src1: SocketAddr = "10.0.0.2:40030".parse().unwrap();
@@ -1602,26 +1483,7 @@ mod tests {
         let proxy_dst: SocketAddr = "198.51.100.10:8080".parse().unwrap();
         let tunnel_dst: SocketAddr = "0.0.0.0:443".parse().unwrap();
 
-        let allow_both = Arc::new(NetworkPolicy {
-            rules: vec![
-                Rule {
-                    direction: Direction::Egress,
-                    destination: Destination::Domain("proxy.internal".parse().unwrap()),
-                    protocols: Vec::new(),
-                    ports: Vec::new(),
-                    action: Action::Allow,
-                },
-                Rule {
-                    direction: Direction::Egress,
-                    destination: Destination::Domain("api.example.com".parse().unwrap()),
-                    protocols: Vec::new(),
-                    ports: Vec::new(),
-                    action: Action::Allow,
-                },
-            ],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
+        let allow_both = allow_domains_policy(&["proxy.internal", "api.example.com"]);
 
         let mut tracker = TcpConnectionTracker::new(None);
         let mut sockets = SocketSet::new(Vec::new());
@@ -1671,53 +1533,18 @@ mod tests {
         // An equivalent newly allocated replacement policy must keep both tunnels open.
         let allow_both_replacement = Arc::new((*allow_both).clone());
         assert!(!Arc::ptr_eq(&allow_both, &allow_both_replacement));
-        let ended = tracker.abort_denied(
-            &mut sockets,
-            &allow_both_replacement,
-            |destination, source| {
-                matches!(
-                    allow_both_replacement.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            },
-        );
         assert_eq!(
-            ended, 0,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_both_replacement),
+            0,
             "CONNECT tunnel proxy endpoint DNS evidence must survive TTL expiry across equivalent policy replacement"
         );
 
         // Removing the proxy endpoint allow rule (while still allowing the tunnel target)
         // must revoke the tunnels; tunnel target evidence must not authorize the endpoint.
-        let allow_target_only = Arc::new(NetworkPolicy {
-            rules: vec![Rule {
-                direction: Direction::Egress,
-                destination: Destination::Domain("api.example.com".parse().unwrap()),
-                protocols: Vec::new(),
-                ports: Vec::new(),
-                action: Action::Allow,
-            }],
-            default_egress: Action::Deny,
-            default_ingress: Action::Deny,
-        });
-        let ended =
-            tracker.abort_denied(&mut sockets, &allow_target_only, |destination, source| {
-                matches!(
-                    allow_target_only.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            });
+        let allow_target_only = allow_domains_policy(&["api.example.com"]);
         assert_eq!(
-            ended, 2,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_target_only),
+            2,
             "removing proxy endpoint authorization must revoke CONNECT tunnels"
         );
 
@@ -1799,40 +1626,22 @@ mod tests {
 
         // Equivalent replacement policy keeps both intercepted tunnels alive.
         let allow_both_replacement2 = Arc::new((*allow_both).clone());
-        let ended = tracker.abort_denied(
-            &mut sockets,
-            &allow_both_replacement2,
-            |destination, source| {
-                matches!(
-                    allow_both_replacement2.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            },
+        assert_eq!(
+            abort_denied_egress(
+                &mut tracker,
+                &mut sockets,
+                &shared,
+                &allow_both_replacement2
+            ),
+            0
         );
-        assert_eq!(ended, 0);
 
         // Removing proxy authorization (keeping target `api.example.com`) MUST revoke the
         // tunnels — target evidence must not leak into proxy endpoint authorization.
         let allow_target_only2 = Arc::new((*allow_target_only).clone());
-        let ended =
-            tracker.abort_denied(&mut sockets, &allow_target_only2, |destination, source| {
-                matches!(
-                    allow_target_only2.evaluate_egress_with_source(
-                        destination,
-                        Protocol::Tcp,
-                        &shared,
-                        source
-                    ),
-                    EgressEvaluation::Deny
-                )
-            });
         assert_eq!(
-            ended, 2,
+            abort_denied_egress(&mut tracker, &mut sockets, &shared, &allow_target_only2),
+            2,
             "intercepted CONNECT target DNS evidence must never authorize the proxy endpoint"
         );
     }

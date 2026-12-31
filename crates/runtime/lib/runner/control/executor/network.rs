@@ -1344,12 +1344,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn modify_network_fences_and_confirms_retention_journal() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let root = tempfile::tempdir().unwrap();
-        let vm = msb_krun::VmBuilder::new().build().unwrap();
-        let config = VmConfig {
+    fn test_vm_config() -> VmConfig {
+        VmConfig {
             libkrunfw_path: Default::default(),
             thp: Default::default(),
             nested_virt: Default::default(),
@@ -1389,8 +1385,21 @@ mod tests {
             multi_tenant: Default::default(),
             sandbox_slot: 1,
             checkpoint_restore: None,
-        };
-        let catalog_path = root.path().join("catalog.db");
+        }
+    }
+
+    #[cfg(unix)]
+    struct TestRetentionFixture {
+        db: DbWriteConnection,
+        owner: RetentionOwner,
+        retention: RetentionJournal,
+        initial_network: NetworkSpec,
+        initial_source: Value,
+    }
+
+    #[cfg(unix)]
+    async fn seed_test_retention(root: &Path) -> TestRetentionFixture {
+        let catalog_path = root.join("catalog.db");
         let db = DbWriteConnection::open(
             &catalog_path,
             Duration::from_secs(5),
@@ -1434,7 +1443,30 @@ mod tests {
         let owner = RetentionOwner::for_run(&db, &catalog_path, 1, 1, new_runtime_boot_id())
             .await
             .unwrap();
-        let retention = RetentionJournal::begin_start(root.path(), owner.clone()).unwrap();
+        let retention = RetentionJournal::begin_start(root, owner.clone()).unwrap();
+        TestRetentionFixture {
+            db,
+            owner,
+            retention,
+            initial_network,
+            initial_source,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn modify_network_fences_and_confirms_retention_journal() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = tempfile::tempdir().unwrap();
+        let vm = msb_krun::VmBuilder::new().build().unwrap();
+        let config = test_vm_config();
+        let TestRetentionFixture {
+            db,
+            owner,
+            retention,
+            initial_network,
+            initial_source,
+        } = seed_test_retention(root.path()).await;
         let policy_handle = NetworkPolicyHandle::new(EnginePolicy {
             rules: Vec::new(),
             default_egress: EngineAction::Deny,
@@ -1726,92 +1758,13 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let root = tempfile::tempdir().unwrap();
         let vm = msb_krun::VmBuilder::new().build().unwrap();
-        let config = VmConfig {
-            libkrunfw_path: Default::default(),
-            thp: Default::default(),
-            nested_virt: Default::default(),
-            guest_clock: Default::default(),
-            memory_cache_dir: None,
-            vcpus: 1,
-            memory_mib: 256,
-            max_cpus: 1,
-            max_memory_mib: 256,
-            cpu_placement: Default::default(),
-            placement_profile_name: None,
-            placement_profile: None,
-            fs_state_limit_bytes: None,
-            block_writeback_limit_bytes: None,
-            rootfs_path: None,
-            rootfs_follow_root_symlinks: false,
-            rootfs_disk: None,
-            rootfs_disk_format: None,
-            rootfs_disk_readonly: false,
-            rootfs_disk_spec: None,
-            rootfs_disk_runtime_owned: false,
-            rootfs_vmdk: None,
-            rootfs_upper: None,
-            rootfs_upper_spec: None,
-            mounts: Vec::new(),
-            file_mounts: Vec::new(),
-            owned_volumes: Vec::new(),
-            disks: Vec::new(),
-            vsock: Vec::new(),
-            backends: Vec::new(),
-            init_path: None,
-            bootstrap: Default::default(),
-            exec_path: None,
-            exec_args: Vec::new(),
-            network: Default::default(),
-            deployment_profile: Default::default(),
-            multi_tenant: Default::default(),
-            sandbox_slot: 1,
-            checkpoint_restore: None,
-        };
-
-        let catalog_path = root.path().join("catalog.db");
-        let db = DbWriteConnection::open(
-            &catalog_path,
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        let initial_network = NetworkSpec {
-            enabled: true,
-            ..Default::default()
-        };
-        let initial_source = json!({
-            "network": serde_json::to_value(&initial_network).unwrap()
-        });
-        let initial_source_json = serde_json::to_string(&initial_source).unwrap();
-        db.execute_unprepared(
-            "CREATE TABLE sandbox (id INTEGER PRIMARY KEY, created_at TEXT, status TEXT, config TEXT, active_config TEXT); \
-             CREATE TABLE run (id INTEGER PRIMARY KEY, sandbox_id INTEGER, started_at TEXT, status TEXT, terminated_at TEXT, pid INTEGER);",
-        )
-        .await
-        .unwrap();
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT INTO sandbox VALUES (1, 'created', 'Running', ?, ?)",
-            [
-                initial_source_json.clone().into(),
-                initial_source_json.into(),
-            ],
-        ))
-        .await
-        .unwrap();
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT INTO run VALUES (1, 1, 'started', 'Running', NULL, ?)",
-            [(std::process::id() as i64).into()],
-        ))
-        .await
-        .unwrap();
-
-        let owner = RetentionOwner::for_run(&db, &catalog_path, 1, 1, new_runtime_boot_id())
-            .await
-            .unwrap();
-        let retention = RetentionJournal::begin_start(root.path(), owner).unwrap();
+        let config = test_vm_config();
+        let TestRetentionFixture {
+            db,
+            retention,
+            initial_source,
+            ..
+        } = seed_test_retention(root.path()).await;
         let network = SmoltcpNetwork::new(
             ResolvedNetworkConfig::new(NetworkConfig::default(), None),
             1,
