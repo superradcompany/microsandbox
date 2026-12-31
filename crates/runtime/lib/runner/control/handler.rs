@@ -111,6 +111,7 @@ pub(crate) enum Reply {
     Capabilities(Capabilities),
     RuntimeCapabilities(RuntimeCapabilities),
     NetworkModify(NetworkModifyResult),
+    SecretsInstalled,
     Memory(MemoryState),
     Cpu(CpuState),
     Secrets(SecretsResult),
@@ -166,6 +167,9 @@ impl Reply {
             }
             Self::RuntimeCapabilities(value) => {
                 Envelope::new(generation, "control.capabilities.result", value)
+            }
+            Self::SecretsInstalled => {
+                Envelope::new(generation, "control.secrets.installed", &Empty {})
             }
             Self::NetworkModify(value) => {
                 Envelope::new(generation, "control.network.modify.result", value)
@@ -249,6 +253,18 @@ impl Handler for ControlContext {
         reply_limit: u32,
     ) -> Response {
         let request = match request {
+            ControlOperation::SecretsInstall(request) => {
+                return match self.executor.install_secrets(*request) {
+                    Ok(()) => Response {
+                        json: JsonControlResponse {
+                            ok: true,
+                            ..Default::default()
+                        },
+                        framed: Reply::SecretsInstalled,
+                    },
+                    Err(error) => Response::error(error, "secret installation failed"),
+                };
+            }
             ControlOperation::NetworkModify(request) => {
                 return match self.executor.modify_network(*request, reply_limit) {
                     Ok(result) => Response {
@@ -340,6 +356,7 @@ impl Handler for ControlContext {
                 disk_checkpoint_create: caps.disk_checkpoint_create,
                 network_modify: self.executor.network_modify_supported(),
                 network_guest_trust: self.executor.network_guest_trust_supported(),
+                secrets_install: caps.secrets_install,
             };
             if generation >= 3 {
                 Reply::RuntimeCapabilities(capabilities)
@@ -414,7 +431,7 @@ fn operation_to_legacy(
     };
 
     Ok(match operation {
-        ControlOperation::NetworkModify(_) => {
+        ControlOperation::NetworkModify(_) | ControlOperation::SecretsInstall(_) => {
             return Err(ControlError::rejected(
                 "unsupported_feature",
                 "network modification requires framed control generation three",

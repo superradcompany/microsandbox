@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use microsandbox_protocol::control::{SecretInstallBatch, SecretsInstall};
 use microsandbox_protocol::labels::{LabelsRequest, LabelsResponse};
 use sha2::{Digest, Sha256};
 
 use microsandbox_control_client::{
     CompatibleControlRequest, ControlClientError, ControlConnection, ControlMode, ErrorKind,
-    ManageLabels, RequestOptions,
+    InstallSecrets, ManageLabels, RequestOptions,
 };
 
 use super::registry::{Entry, SharedError};
@@ -51,6 +52,7 @@ pub(crate) struct ActiveSpecPatch {
     pub(crate) labels_set: BTreeMap<String, String>,
     pub(crate) labels_remove: Vec<String>,
     pub(crate) exec_defaults: Option<microsandbox_protocol::labels::ExecDefaultsUpdate>,
+    pub(crate) secrets: Option<SecretInstallBatch>,
 }
 
 impl LabelUpdateOwner {
@@ -131,7 +133,7 @@ impl ControlSession {
         }
     }
 
-    pub(crate) async fn update_labels(
+    pub(crate) async fn update_metadata(
         &self,
         owner: LabelUpdateOwner,
         expected_active: &str,
@@ -143,9 +145,23 @@ impl ControlSession {
             labels_set: set,
             labels_remove: remove,
             exec_defaults,
+            secrets,
         } = patch;
         let exec_defaults = exec_defaults.filter(|update| !update.is_empty());
         if exec_defaults.is_some() && !owner.supports_exec_defaults() {
+            return Err(Arc::new(ControlClientError::UnsupportedMode));
+        }
+        if secrets.is_some()
+            && !(self.capabilities().secrets_install
+                && owner.supports_guest_exec_defaults()
+                && matches!(
+                    owner.protocol,
+                    LabelUpdateProtocol::Delta {
+                        caller_overrides: true,
+                        ..
+                    }
+                ))
+        {
             return Err(Arc::new(ControlClientError::UnsupportedMode));
         }
         let runtime_boot_id = owner.boot_id;
@@ -196,14 +212,31 @@ impl ControlSession {
                 } else {
                     None
                 };
+                let expected_desired_sha256 =
+                    hex::encode(Sha256::digest(expected_desired.as_bytes()));
+                if let Some(batch) = secrets {
+                    let install = SecretsInstall {
+                        runtime_boot_id,
+                        expected_active_sha256,
+                        expected_desired_sha256,
+                        desired_delta_json,
+                        caller_overrides: caller_overrides.ok_or_else(invalid)?,
+                        batch,
+                        set,
+                        remove,
+                        exec_defaults,
+                    };
+                    return self
+                        .request_with_timeout(&InstallSecrets(install), Duration::from_secs(30))
+                        .await
+                        .map(|_| ());
+                }
                 LabelsRequest::UpdateDelta {
                     caller_overrides,
                     exec_defaults,
                     runtime_boot_id: runtime_boot_id.clone(),
                     expected_active_sha256,
-                    expected_desired_sha256: hex::encode(Sha256::digest(
-                        expected_desired.as_bytes(),
-                    )),
+                    expected_desired_sha256,
                     desired_delta_json,
                     set,
                     remove,

@@ -31,6 +31,11 @@ pub struct GetCapabilities;
 /// settings. The runtime applies all of it or none of it.
 #[derive(Debug, Clone)]
 pub struct ModifyNetwork(pub NetworkModify);
+
+/// Commit a runtime-owned secret installation on a capable generation-three peer.
+#[derive(Debug, Clone)]
+pub struct InstallSecrets(pub microsandbox_protocol::control::SecretsInstall);
+
 /// Query the complete generation-two runtime facility inventory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GetRuntimeCapabilities;
@@ -166,6 +171,33 @@ impl Request<ControlProtocol> for ModifyNetwork {
 }
 
 impl CompatibleControlRequest for ModifyNetwork {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+}
+
+impl Request<ControlProtocol> for InstallSecrets {
+    type Response = microsandbox_protocol::control::Empty;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.secrets.install", &self.0)
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 3, "control.secrets.installed")
+    }
+}
+
+impl CompatibleControlRequest for InstallSecrets {
     fn min_generation(&self) -> u8 {
         3
     }

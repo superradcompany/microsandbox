@@ -601,6 +601,77 @@ echo "status=$status"
     server.assert_no_valid_request("host/SNI mismatch").await;
 }
 
+/// Exercise the empty proxy and first managed trust update on the original VM.
+#[msb_test]
+async fn first_live_secret_on_ephemeral_sandbox() {
+    let mut server = HostHttps::start().await.expect("https fixture");
+    let port = server.port();
+    let name = "tls-first-live-secret";
+    let sb = Sandbox::builder(name)
+        .image(CURL_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .user("0")
+        .ephemeral(true)
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .expect("create sandbox");
+    let boot = sb
+        .shell("cat /proc/sys/kernel/random/boot_id")
+        .await
+        .unwrap();
+
+    sb.modify()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value("real-secret")
+                .allow("host.microsandbox.internal")
+        })
+        .apply()
+        .await
+        .expect("add first secret without restarting");
+    // The fixture has a self-signed upstream certificate on a dynamic port.
+    // The curl image pins CURL_CA_BUNDLE to its own bundle. Verify against the
+    // guest system bundle updated by the first secret installation.
+    sb.modify()
+        .network(|n| n.tls(|t| t.intercepted_ports(vec![port]).verify_upstream(false)))
+        .apply()
+        .await
+        .expect("select fixture port");
+
+    let out = sb
+        .shell(format!(
+            r#"set -eu
+cat /proc/sys/kernel/random/boot_id
+echo "$API_KEY"
+curl --cacert "$SSL_CERT_FILE" --http1.1 -m 15 -fsS -o /dev/null -w '%{{http_code}}' \
+  -H "Authorization: Bearer $API_KEY" --data probe https://host.microsandbox.internal:{port}/secret
+"#
+        ))
+        .await
+        .unwrap();
+    teardown(sb, name).await;
+
+    assert_eq!(
+        out.stdout().unwrap(),
+        format!("{}$MSB_API_KEY\n200", boot.stdout().unwrap()),
+        "curl failed: {}",
+        out.stderr().unwrap_or_default()
+    );
+    let request = tokio::time::timeout(Duration::from_secs(5), server.received_request())
+        .await
+        .expect("upstream timeout")
+        .expect("upstream request");
+    assert_eq!(request.body, b"probe");
+    let headers = String::from_utf8(request.headers).unwrap();
+    assert!(headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("authorization") && value.trim() == "Bearer real-secret"
+        })
+    }));
+}
+
 #[msb_test]
 async fn tls_intercept_substitutes_secret_for_host_alias() {
     let mut server = HostHttps::start().await.expect("https fixture");

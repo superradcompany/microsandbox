@@ -16,7 +16,8 @@ use microsandbox_control_client::{
     ControlClientError, Delivery, GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget,
     UpdateSecrets,
 };
-use microsandbox_protocol::{control::ErrorEffect, resize::ResizeTarget};
+use microsandbox_protocol::control::{ErrorEffect, SecretChange, SecretInstallBatch};
+use microsandbox_protocol::resize::ResizeTarget;
 use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
@@ -173,6 +174,8 @@ pub(super) struct LiveControl {
     pub(super) network: bool,
     /// The running guest can also change what it trusts: TLS interception and host CAs.
     pub(super) guest_trust: bool,
+    /// The runtime commits new proxy bindings and guest placeholders together.
+    pub(super) secrets_install: bool,
 }
 
 /// Shared planning state for port and network rules.
@@ -815,7 +818,29 @@ pub(super) async fn apply(
         },
     }
 
-    let live_spec_commit = if restart_required || !has_live_spec_change(&plan) {
+    let install_secrets = !restart_required
+        && plan.changes.iter().any(|row| {
+            matches!(
+                row,
+                PlannedChange::Secret(change)
+                    if change.change == SecretChangeKind::Added
+                        && change.disposition == ModificationDisposition::Live
+            )
+        });
+    let label_owner = if install_secrets && label_owner.is_none() {
+        label_update_owner(session.as_ref()).await?
+    } else {
+        label_owner
+    };
+    if install_secrets
+        && !label_owner
+            .as_ref()
+            .is_some_and(LabelUpdateOwner::supports_guest_exec_defaults)
+    {
+        return Err(MicrosandboxError::ControlStateChanged);
+    }
+    let live_spec_commit = if restart_required || (!has_live_spec_change(&plan) && !install_secrets)
+    {
         LiveSpecCommit::DesiredOnly
     } else {
         let include_exec_defaults = has_live_exec_default_change(&plan);
@@ -931,6 +956,12 @@ pub(super) async fn apply(
     let mut applied_live: Vec<&'static str> = Vec::new();
     let mut persisted_live: Vec<&'static str> = Vec::new();
     let mutation = Box::pin(async {
+    let secret_install = if install_secrets {
+        let store = local.map(LocalContext::secret_store).transpose()?;
+        Some(resolve_secret_install(&plan, &builder.patch, store.as_ref()).await?)
+    } else {
+        None
+    };
     if restart_required {
         if let (Some(local), SandboxIdentity::Local(id)) =
             (builder.backend.as_local(), handle.identity())
@@ -1138,7 +1169,7 @@ pub(super) async fn apply(
             persisted_live.push("memory");
         }
     }
-    if !restart_required {
+    if !restart_required && !install_secrets {
         let secret_store = local.map(LocalContext::secret_store).transpose()?;
         let updates =
             live_secret_updates_with_store(&plan, &builder.patch, secret_store.as_ref()).await?;
@@ -1336,6 +1367,9 @@ pub(super) async fn apply(
                     else {
                         return Err(MicrosandboxError::ControlStateChanged);
                     };
+                    if install_secrets {
+                        active.update_secrets(&builder.patch)?;
+                    }
                     active.update_live_settings(&builder.patch);
                     let exec_defaults = include_exec_defaults.then(|| {
                         microsandbox_protocol::labels::ExecDefaultsUpdate {
@@ -1360,12 +1394,13 @@ pub(super) async fn apply(
                         labels_set: builder.patch.labels.iter().cloned().collect(),
                         labels_remove: builder.patch.labels_remove.clone(),
                         exec_defaults,
+                        secrets: secret_install,
                     };
                     staged
                         .commit_with(
                             async move {
                                 session_clone
-                                    .update_labels(
+                                    .update_metadata(
                                         owner,
                                         &expected_json,
                                         &stored_state,
@@ -1667,20 +1702,56 @@ fn build_plan(
         secrets: &desired,
         secrets_remove: &patch.secrets_remove,
     });
-    planner.changes.extend(secrets.changes);
-    planner.warnings.extend(secrets.warnings);
-    // Surface the implied TLS enable as its own change rather than flipping
-    // a config field invisibly: it keeps the dry-run honest and routes the
-    // patch through the restart path, the only way interception can start.
-    // Check the post-patch secret set so removals, TLS-identity opt-outs, and
-    // mixed secret sets cannot make the plan disagree with persisted state.
+    // Only local runtimes with an active snapshot can install a brand-new binding.
+    // A pending removal may have freed the name in desired config while the old
+    // binding still exists in the proxy.
     let explicit_tls_change = patch
         .network
         .as_ref()
         .and_then(|network| network.tls.as_ref())
         .is_some_and(|tls| !tls.is_empty());
-    if secret_patch_requires_tls_enable(config, &patch) && !explicit_tls_change {
-        planner.changes.push(spec_change(
+    let has_additions = secrets.changes.iter().any(|change| {
+        matches!(change, PlannedChange::Secret(secret) if secret.change == SecretChangeKind::Added)
+    });
+    let needs_tls = secret_patch_requires_tls_enable(config, &patch)
+        || (has_additions
+            && policy != ModificationPolicy::NextStart
+            && active.is_some_and(|running| secret_patch_requires_tls_enable(running, &patch)));
+    let install = has_additions
+        && cfg!(feature = "net")
+        && live.secrets_install
+        && status == SandboxStatus::Running
+        && policy != ModificationPolicy::NextStart
+        && active.is_some_and(|running| running.spec.network.enabled)
+        && (!needs_tls || live.guest_trust)
+        && secrets.changes.iter().all(|change| match change {
+            PlannedChange::Secret(secret) if secret.change == SecretChangeKind::Added => {
+                running_secrets
+                    .as_ref()
+                    .is_some_and(|entries| !entries.contains_key(&secret.name))
+            }
+            PlannedChange::Secret(secret) => secret.disposition == ModificationDisposition::Live,
+            PlannedChange::Config(_) => false,
+        });
+    for mut change in secrets.changes {
+        if install
+            && let PlannedChange::Secret(secret) = &mut change
+            && secret.change == SecretChangeKind::Added
+        {
+            secret.disposition = ModificationDisposition::Live;
+            secret.reason = None;
+        }
+        planner.changes.push(change);
+    }
+    if install {
+        planner.warnings.push(ModificationWarning {
+            field: secret_plan::SECRET_FIELD.to_string(),
+            message: "New commands receive secret placeholders. Existing processes keep their environment and open connections keep their previous secret settings.".into(),
+        });
+    }
+    planner.warnings.extend(secrets.warnings);
+    if needs_tls && !explicit_tls_change {
+        let mut tls = spec_change(
             TLS_FIELD,
             ChangeKind::Updated,
             Some("interception disabled".to_string()),
@@ -1688,7 +1759,12 @@ fn build_plan(
             status,
             policy,
             TLS_INTERCEPTION_REQUIRES_RESTART,
-        ));
+        );
+        if install && let PlannedChange::Config(change) = &mut tls {
+            change.disposition = ModificationDisposition::Live;
+            change.reason = None;
+        }
+        planner.changes.push(tls);
     }
     planner.push_network_changes();
     if policy == ModificationPolicy::Restart
@@ -1974,6 +2050,7 @@ async fn live_control(
             secrets: caps.secrets_update,
             network: caps.network_modify,
             guest_trust: caps.network_modify && caps.network_guest_trust,
+            secrets_install: caps.secrets_install,
         },
         Some(session),
     ))
@@ -2101,6 +2178,49 @@ fn control_session(session: &Option<ControlSession>) -> MicrosandboxResult<&Cont
     })
 }
 
+/// Resolve the entire batch before any live mutation. Only references enter configuration.
+async fn resolve_secret_install(
+    plan: &SandboxModificationPlan,
+    patch: &SandboxModificationPatch,
+    store: Option<&SecretStore>,
+) -> MicrosandboxResult<SecretInstallBatch> {
+    let changes = live_secret_updates_with_store(plan, patch, store).await?;
+    let mut additions = BTreeMap::new();
+    for row in &plan.changes {
+        let PlannedChange::Secret(change) = row else {
+            continue;
+        };
+        if change.change != SecretChangeKind::Added {
+            continue;
+        }
+        let spec = patch
+            .secrets
+            .iter()
+            .find(|spec| spec.name == change.name)
+            .ok_or(MicrosandboxError::ControlStateChanged)?;
+        let value = resolve_secret_value(spec, store).await?;
+        additions.insert(spec.name.clone(), SecretValue(value));
+    }
+
+    Ok(SecretInstallBatch {
+        additions,
+        changes: control_secret_changes(changes),
+    })
+}
+
+fn control_secret_changes(changes: Vec<SecretLiveChange>) -> Vec<SecretChange> {
+    changes
+        .into_iter()
+        .map(|change| match change {
+            SecretLiveChange::Rotate { name, value } => SecretChange::Rotate { name, value },
+            SecretLiveChange::Remove { name } => SecretChange::Remove { name },
+            SecretLiveChange::SetAllowedHosts { name, hosts } => {
+                SecretChange::SetAllowedHosts { name, hosts }
+            }
+        })
+        .collect()
+}
+
 /// Send the value-bearing live secret batch to the sandbox process. The
 /// request travels only over the private per-sandbox control endpoint and is
 /// never logged; failures surface the runtime's error, which carries secret
@@ -2109,23 +2229,7 @@ async fn control_secrets_update(
     session: &ControlSession,
     changes: Vec<microsandbox_runtime::control::SecretLiveChange>,
 ) -> MicrosandboxResult<()> {
-    let changes = changes
-        .into_iter()
-        .map(|change| match change {
-            microsandbox_runtime::control::SecretLiveChange::Rotate { name, value } => {
-                microsandbox_protocol::control::SecretChange::Rotate {
-                    name,
-                    value: microsandbox_protocol::control::SecretValue(value.0.clone()),
-                }
-            }
-            microsandbox_runtime::control::SecretLiveChange::Remove { name } => {
-                microsandbox_protocol::control::SecretChange::Remove { name }
-            }
-            microsandbox_runtime::control::SecretLiveChange::SetAllowedHosts { name, hosts } => {
-                microsandbox_protocol::control::SecretChange::SetAllowedHosts { name, hosts }
-            }
-        })
-        .collect();
+    let changes = control_secret_changes(changes);
     match session
         .request(&UpdateSecrets::new(changes))
         .await
@@ -2443,7 +2547,7 @@ async fn live_secret_updates_with_store(
                     hosts: spec.allowed_hosts.clone(),
                 });
             }
-            // Added, renamed, and placeholder changes never classify live.
+            // Additions travel with the runtime-owned configuration transaction.
             SecretChangeKind::Added
             | SecretChangeKind::Renamed
             | SecretChangeKind::PlaceholderUpdated => {}
@@ -2797,23 +2901,22 @@ async fn persist_active_config_locked(
 /// credentials must be preserved rather than deleted. Only explicit pre-commit rejections allow
 /// rollback.
 fn should_preserve_staged_after_control_error(error: &MicrosandboxError) -> bool {
-    matches!(
-        error,
-        MicrosandboxError::ControlClient(err)
-            if !matches!(
-                err.as_ref(),
-                ControlClientError::Wire(_)
-                    | ControlClientError::UnsupportedMode
-                    | ControlClientError::RuntimeChanged
-            ) && !matches!(
-                err.as_ref(),
-                ControlClientError::Peer { error, .. }
-                    if matches!(
-                        error.code.as_str(),
-                        "invalid_request" | "runtime_changed" | "configuration_not_applied"
-                    )
-            )
-    )
+    let MicrosandboxError::ControlClient(err) = error else {
+        return false;
+    };
+    if let ControlClientError::Peer { error, .. } = err.as_ref() {
+        return error.effect != ErrorEffect::None
+            || !matches!(
+                error.code.as_str(),
+                "invalid_request"
+                    | "runtime_changed"
+                    | "configuration_not_applied"
+                    | "unsupported_feature"
+                    | "runtime_busy"
+                    | "guest_trust_failed"
+            );
+    }
+    err.delivery() != Delivery::NotSent
 }
 
 /// Check a planned workdir change before anything is saved: against the
@@ -13014,11 +13117,88 @@ mod tests {
         assert!(network.tls.enabled);
     }
 
-    /// Interception is restart-backed, so the first secret must show up in the
-    /// plan and drive the restart rather than flip silently under a running VM.
     #[cfg(feature = "net")]
     #[test]
-    fn first_secret_plans_tls_change_and_forces_restart() {
+    fn first_secret_on_ephemeral_sandbox_needs_live_install_and_trust() {
+        let mut config = config(2, 1024);
+        config.spec.lifecycle.ephemeral = true;
+        config.spec.network.enabled = true;
+        let mut spec = source_spec("TOKEN", &["service.example"]);
+        spec.placeholder = Some("custom-token".into());
+        let patch = patch_with_specs(vec![spec]);
+        let preview = |secrets_install, guest_trust| {
+            build_plan(
+                "worker".into(),
+                SandboxStatus::Running,
+                &config,
+                Some(&config),
+                LiveControl {
+                    secrets_install,
+                    guest_trust,
+                    network: true,
+                    ..Default::default()
+                },
+                false,
+                patch.clone(),
+                ModificationPolicy::NoRestart,
+            )
+        };
+        let plan = preview(true, true);
+        assert!(validate_apply_supported(&plan).is_ok(), "{plan:?}");
+        assert_eq!(plan.changes.len(), 2);
+        assert!(plan.changes.iter().any(|change| matches!(
+            change, PlannedChange::Secret(secret)
+                if secret.change == SecretChangeKind::Added
+                    && secret.disposition == ModificationDisposition::Live
+        )));
+        assert_eq!(
+            tls_plan_change(&plan).unwrap().disposition,
+            ModificationDisposition::Live
+        );
+        for plan in [preview(true, false), preview(false, true)] {
+            assert!(validate_apply_supported(&plan).is_err());
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn live_add_uses_existing_tls_and_preserves_deferred_removals() {
+        let config = config_with_secret("TOKEN", SECRET_SENTINEL);
+        let patch = patch_with_specs(vec![source_spec("SECOND", &["service.example"])]);
+        let plan = |active: &SandboxConfig, policy| {
+            build_plan(
+                "worker".into(),
+                SandboxStatus::Running,
+                &config,
+                Some(active),
+                LiveControl {
+                    secrets_install: true,
+                    ..Default::default()
+                },
+                false,
+                patch.clone(),
+                policy,
+            )
+        };
+        assert_eq!(
+            secret_plan_dispositions(&plan(&config, ModificationPolicy::NoRestart)),
+            [ModificationDisposition::Live]
+        );
+        assert_eq!(
+            secret_plan_dispositions(&plan(&config, ModificationPolicy::NextStart)),
+            [ModificationDisposition::NextStart]
+        );
+        let active = config_with_secret("SECOND", SECRET_SENTINEL);
+        assert!(plan_requires_restart(&plan(
+            &active,
+            ModificationPolicy::NoRestart
+        )));
+    }
+
+    /// Older runtimes need a restart to install the placeholder and enable TLS.
+    #[cfg(feature = "net")]
+    #[test]
+    fn first_secret_plans_tls_change_and_restart_on_older_runtimes() {
         let config = config(2, 1024);
         let patch = patch_with_specs(vec![source_spec("API_KEY", &["api.example.com"])]);
 
@@ -14101,6 +14281,11 @@ mod tests {
         assert!(should_preserve_staged_after_control_error(&peer_error(
             "future_ambiguous_code"
         )));
+        for code in ["unsupported_feature", "runtime_busy", "guest_trust_failed"] {
+            assert!(!should_preserve_staged_after_control_error(&peer_error(
+                code
+            )));
+        }
         assert!(!should_preserve_staged_after_control_error(&peer_error(
             "configuration_not_applied"
         )));

@@ -206,6 +206,26 @@ are separate: failure after mutation reports the live effect and does not replay
 back. Subsequent edits use the recorded configuration as their source of truth; they do not
 read the live policy first and can overwrite an unrecorded runtime change.
 
+### Adding secrets to a running local sandbox
+
+The SDK uses framed control generation 3 and the `secrets_install` capability to send
+`control.secrets.install` and receive `control.secrets.installed`. The runtime binds
+the update to the current boot and checks both configuration versions and caller
+overrides. New local values travel separately from the existing environment and
+host-store references saved in the catalog. No catalog migration is required.
+
+The guest receives only placeholders through generation 13 exec defaults. Enabling
+interception requires generation 16 managed trust. Restored guests retain their
+captured generation. Older runtimes cannot resume a full-memory checkpoint that
+requires generation 16. Disk-only restore boots the selected runtime's guest.
+
+Older clients keep their existing secret operations. In the absence of installation
+support, new clients report restart-required for a running sandbox and allow explicit
+restart or next-start policies where supported. Neither existing processes nor open
+connections acquire new values. If publication cannot be confirmed after the catalog
+commit, the client reports an unknown outcome without retrying. New commands remain
+blocked while guest defaults are unconfirmed. Restart to reconcile the saved state.
+
 ## 5. Launcher-to-Runtime Process Protocol
 
 In v0.7.0, the private launcher is `msb machine`; `msb sandbox` is the public command group and `sbx` is its alias. The current CLI also recognizes previous internal `msb sandbox` launches. The SDK selects the tested v0.6.x launch contract for previous executables and encodes the corresponding arguments and JSON. Public top-level verbs such as `msb run` remain supported.

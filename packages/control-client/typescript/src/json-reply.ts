@@ -73,6 +73,7 @@ export function jsonRuntimeCapabilities(value: JsonValue | undefined): RuntimeCa
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
     network_modify: optional("network_modify"),
     network_guest_trust: optional("network_guest_trust"),
+    secrets_install: optional("secrets_install"),
     disk_compact: optional("disk_compact"), disk_compact_owned: optional("disk_compact_owned"),
     cpu_resize: boolean("cpu_resize"), memory_resize: boolean("memory_resize"),
     secrets_update: boolean("secrets_update"), checkpoint_create: optional("checkpoint_create"),

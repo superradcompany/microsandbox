@@ -653,6 +653,8 @@ CPU and memory resize live within the [`max_cpus`](#modification-max_cpus) / [`m
 
 Labels update live. Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. On a stopped sandbox, changes are saved for the next boot.
 
+On compatible local runtimes, [new secrets](/sandboxes/secrets#add-or-remove-secrets) apply live to future commands. On managed cloud, save additions for the next start.
+
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `.restart()` to apply now, or `.next_start()` to save for the next start. Omitted options keep their current settings.
 
 For raw modification patches, use `NetworkAccessPolicy`, `NetworkAccessRule`, and

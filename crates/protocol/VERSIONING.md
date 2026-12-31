@@ -99,7 +99,9 @@ Hello identifies `msb.control`, offers generations 1 through 3, and supplies max
 
 Generation 1 is frozen at capabilities, memory state/target, CPU state/target, and secret updates. Generation 2 adds full checkpoints, disk-only checkpoints, direct local branching, pause/resume/state, root-disk growth, disk compaction, their typed results, and the complete runtime capability record. The released generation-1 Rust enum and TypeScript legacy request union remain unchanged so downstream exhaustive matches continue compiling; additive dispatch types own generation-2 operations.
 
-Generation 3 adds the framed-only `control.network.modify` operation and its `control.network.modify.result` reply.
+Generation 3 adds two framed-only operations. `control.network.modify` returns `control.network.modify.result`. `control.secrets.install` returns `control.secrets.installed` and requires the separate `secrets_install` capability. The latter carries the run identity, configuration preconditions and reference-only deltas separately from resolved values. It can include rotations, allowed hosts and removals alongside new bindings. The runtime stages the batch before publication. A lost acknowledgement is an unknown outcome and must never trigger replay.
+
+Installation reuses generation 13 exec defaults to publish placeholders to future commands. Turning on interception also requires generation 16 managed trust. An older guest with interception already enabled can accept placeholders if the runtime advertises installation. Generations 1 and 2 keep their existing secret operations and payloads.
 
 Control records use unsigned integers of their declared widths, text keys, and independently encoded payloads. Generated encoders emit definite containers, shortest integers, and the declared field order. Checked decoders accept other map orders and unknown optional fields, but reject duplicate record keys, missing required fields, invalid types, out-of-range integers, and trailing input. Optional fields are omitted rather than encoded as null. Raw paths retain original bytes and unknown fields without imposing checked-record interpretation.
 

@@ -374,17 +374,13 @@ impl SandboxModificationBuilder {
     /// start. When the policy is `restart`, the existing stop/start lifecycle
     /// path makes restart-required changes active; if that start fails, the
     /// previous saved config is restored and tried when it differs and the
-    /// sandbox still has the expected state. `apply` returns an error. Live secret rotation, removal, and allowed-host updates go
-    /// through the runtime control socket; the durable config records
-    /// host-side source references for source-based specs and persists the
-    /// value for value-based specs (the same at-rest property as create's
-    /// `secret_env`).
+    /// sandbox still has the expected state. `apply` returns an error. On compatible local runtimes, adding a
+    /// secret installs its placeholder for future commands. Existing processes keep
+    /// their environment. The runtime enables interception and updates guest trust
+    /// when the first TLS-dependent secret needs them. Older runtimes require
+    /// `restart` or `next_start` for additions. Local configuration stores references
+    /// to host environment variables or the host secret store, including for literals.
     ///
-    /// Configuring a secret that requires TLS identity on a sandbox with
-    /// interception off also turns interception on. That is planned as a
-    /// `tls` change and, like every other restart-backed change, needs
-    /// `restart` or `next_start` on a running sandbox. Existing secrets that
-    /// opt out of TLS identity continue to support live plain-HTTP updates.
     /// Changes to an existing secret's substitution, violation action, TLS
     /// identity requirement, or placeholder passthrough hosts require restart
     /// or next-start policy, even when combined with otherwise live edits.

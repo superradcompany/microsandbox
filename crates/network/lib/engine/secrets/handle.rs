@@ -67,6 +67,12 @@ impl SecretsHandle {
         Arc::make_mut(&mut active).violation_action = action;
     }
 
+    /// Publish a validated batch under the runtime's serialized mutation authority.
+    /// Connections that already loaded a snapshot retain it.
+    pub fn publish(&self, config: SecretsConfig) {
+        *self.inner.write().expect("secrets lock poisoned") = Arc::new(config);
+    }
+
     /// Replace the value of an existing secret. The guest-visible placeholder
     /// and host allow-list are unchanged.
     pub fn rotate_value(&self, name: &str, value: String) -> Result<(), SecretsUpdateError> {

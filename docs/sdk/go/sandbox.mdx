@@ -671,7 +671,7 @@ _, err = sb.Modify(ctx, m.ModifyOptions{
     RootDiskSizeMiB: 8192,
 })
 
-// Add or rotate a host-environment secret; restart if it is newly added
+// Add or rotate a secret from the host environment on a running local sandbox
 _, err = sb.Modify(ctx, m.ModifyOptions{
     Secrets: map[string]m.SecretModifySpec{
         "API_KEY": {
@@ -679,7 +679,6 @@ _, err = sb.Modify(ctx, m.ModifyOptions{
             AllowedHosts: []string{"api.example.com"},
         },
     },
-    Policy: m.ModificationPolicyRestart,
 })
 
 // Remove an existing secret
@@ -701,6 +700,8 @@ After a successful apply, this sandbox object uses the config the running VM now
 Labels update live. Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secret specs are keyed by stable secret name. Each `SecretModifySpec` selects at most one source (`Env`, `Value`, or `Store`) and may also set `Placeholder`, `AllowedHosts`, and the settings listed under [`SecretModifySpec`](#secretmodifyspec); omitting a source updates only the other supplied fields. Plans expose only safe references and metadata; raw secret values never appear in a plan. Removal is explicit through `SecretsRemove`.
+
+On compatible local runtimes, [new secrets](/sandboxes/secrets#add-or-remove-secrets) apply live to future commands. On managed cloud, save additions for the next start.
 
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `ModificationPolicyRestart` to apply now, or `ModificationPolicyNextStart` to save for the next start.
 

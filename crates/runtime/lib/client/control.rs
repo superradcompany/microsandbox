@@ -398,6 +398,10 @@ pub struct ControlCapabilities {
     /// `control.network.modify` can also update what the guest trusts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_guest_trust: bool,
+
+    /// Framed generation-three secret installation with guest placeholders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_install: bool,
 }
 
 /// Host-confirmed resident suspension state.
@@ -597,6 +601,7 @@ mod tests {
                 disk_compact_owned: true,
                 network_modify: false,
                 network_guest_trust: false,
+                secrets_install: false,
             }),
             ..Default::default()
         };

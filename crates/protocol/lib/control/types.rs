@@ -74,6 +74,9 @@ pub struct RuntimeCapabilities {
     /// accepts live trust updates; older guests need a restart for these settings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_guest_trust: bool,
+    /// Can install new secret bindings and publish placeholders for subsequent execs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_install: bool,
     /// Runtime supports online root-disk growth over its extended control API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_disk_grow: bool,
@@ -387,6 +390,47 @@ pub struct SecretsUpdate {
     pub changes: Vec<SecretChange>,
 }
 
+/// Host-only material for an atomic install, separate from the durable configuration.
+/// The runtime reads each new binding's policy and source from the checked desired delta.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SecretInstallBatch {
+    /// Newly bound names and their resolved values.
+    pub additions: std::collections::BTreeMap<String, SecretValue>,
+    /// Other edits in the same modification, evaluated against the original snapshot.
+    pub changes: Vec<SecretChange>,
+}
+
+/// Install secrets and commit the matching configuration for one identified runtime.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsInstall {
+    /// Boot identity returned by runtime discovery.
+    pub runtime_boot_id: String,
+    /// Digest of the selected active configuration.
+    pub expected_active_sha256: String,
+    /// Digest of the selected desired configuration.
+    pub expected_desired_sha256: String,
+    /// Desired changes with host-side references for new credentials.
+    pub desired_delta_json: String,
+    /// Caller intent bound to the resulting desired configuration.
+    pub caller_overrides: crate::labels::CallerOverridesDelta,
+    /// Host-only secret changes.
+    pub batch: SecretInstallBatch,
+    /// Labels to set in the same transaction.
+    pub set: std::collections::BTreeMap<String, String>,
+    /// Labels to remove in the same transaction.
+    pub remove: Vec<String>,
+    /// Other changes to command defaults in the same transaction.
+    pub exec_defaults: Option<crate::labels::ExecDefaultsUpdate>,
+}
+
+impl std::fmt::Debug for SecretsInstall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretsInstall").finish_non_exhaustive()
+    }
+}
+
 /// Apply one sparse network modification to the running sandbox.
 ///
 /// Omitted fields keep their current runtime values. Policy and published ports travel in their
@@ -531,6 +575,7 @@ impl RuntimeCapabilities {
     pub fn generation_two(mut self) -> Self {
         self.network_modify = false;
         self.network_guest_trust = false;
+        self.secrets_install = false;
         self
     }
 }

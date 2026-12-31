@@ -2944,12 +2944,8 @@ fn build_vm(
         network_policy_handle = Some(network.network_policy_handle());
         network_ports_handle = Some(network.port_publisher_handle());
         network_settings_handle = Some(network.settings_handle());
-        // Only sandboxes that booted with secrets can be live-reconfigured:
-        // new placeholders cannot be introduced into a running guest, so a
-        // secret-free boot never needs the secrets side of the control socket.
-        if !vm.network.config().secrets.secrets.is_empty() {
-            network_secrets_handle = Some(network.secrets_handle());
-        }
+        // An empty snapshot can receive its first secret after startup.
+        network_secrets_handle = Some(network.secrets_handle());
 
         if vm.checkpoint_restore.is_some() {
             network_activation_handle = Some(network.defer_activation());
