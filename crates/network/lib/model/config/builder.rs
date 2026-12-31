@@ -480,6 +480,8 @@ impl NetworkBuilder {
     }
 
     /// Set guest interface overrides.
+    ///
+    /// [`build`](Self::build) rejects an MTU below [`InterfaceOverrides::MIN_MTU`].
     pub fn interface(mut self, overrides: InterfaceOverrides) -> Self {
         self.config.interface = overrides;
         self
@@ -597,6 +599,7 @@ impl NetworkBuilder {
         {
             return Err(BuildError::IncompleteInterceptCaConfig);
         }
+        self.config.interface.validate()?;
         self.config.secrets.validate()?;
         Ok(self.config)
     }
@@ -1312,6 +1315,33 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, BuildError::InvalidNat64Prefix { .. }));
+    }
+
+    #[test]
+    fn network_builder_enforces_interface_mtu_range() {
+        for mtu in [0, 67] {
+            let err = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu: Some(mtu),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap_err();
+
+            assert!(err.to_string().contains("between 68 and 65535"), "{err}");
+        }
+
+        for mtu in [None, Some(68), Some(65535)] {
+            let config = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+
+            assert_eq!(config.interface.mtu, mtu);
+        }
     }
 
     #[test]

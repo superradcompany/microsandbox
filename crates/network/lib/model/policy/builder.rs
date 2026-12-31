@@ -34,7 +34,7 @@ use std::str::FromStr;
 use ipnetwork::IpNetwork;
 use microsandbox_types::{NetworkRateLimitDirection, RateLimitConfigError};
 
-use crate::config::InvalidTcpAcceptQueueSize;
+use crate::config::{InvalidInterfaceMtu, InvalidTcpAcceptQueueSize};
 use crate::secrets::config::SecretConfigError;
 
 use super::{
@@ -86,6 +86,14 @@ pub enum BuildError {
     /// The configured guest IPv6 pool cannot hold a `/64` sandbox prefix.
     #[error("invalid IPv6 pool `{raw}`: prefix must be /64 or shorter")]
     InvalidIpv6Pool { raw: String },
+
+    /// The guest interface MTU is below the Ethernet minimum.
+    #[error("{source}")]
+    InvalidInterfaceMtu {
+        /// Underlying range error.
+        #[from]
+        source: InvalidInterfaceMtu,
+    },
 
     /// The published-port TCP accept queue size is outside `1..=i32::MAX`.
     #[error("{source}")]

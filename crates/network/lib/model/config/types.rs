@@ -49,6 +49,14 @@ pub struct InvalidTcpAcceptQueueSize {
     pub value: u32,
 }
 
+/// A requested guest interface MTU below [`InterfaceOverrides::MIN_MTU`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("interface MTU must be between {min} and {max}, got {value}", min = InterfaceOverrides::MIN_MTU, max = u16::MAX)]
+pub struct InvalidInterfaceMtu {
+    /// The rejected value.
+    pub value: u16,
+}
+
 /// Complete network configuration for a sandbox.
 ///
 /// Narrowed for the smoltcp in-process engine. Gateway, prefix length, and
@@ -173,7 +181,7 @@ pub struct InterfaceOverrides {
     #[serde(default)]
     pub mac: Option<[u8; 6]>,
 
-    /// Interface MTU. Default: 1500.
+    /// Interface MTU, from 68 to 65535. Default: 1500.
     #[serde(default)]
     pub mtu: Option<u16>,
 
@@ -249,6 +257,19 @@ pub enum PortProtocol {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl InterfaceOverrides {
+    /// Smallest MTU the guest's Ethernet device accepts (Linux `ETH_MIN_MTU`).
+    pub const MIN_MTU: u16 = 68;
+
+    /// Validate the MTU, which the guest would otherwise reject during boot.
+    pub fn validate(&self) -> Result<(), InvalidInterfaceMtu> {
+        match self.mtu {
+            Some(value) if value < Self::MIN_MTU => Err(InvalidInterfaceMtu { value }),
+            _ => Ok(()),
+        }
+    }
+}
 
 impl DnsConfig {
     /// Validate user-configured nameservers.

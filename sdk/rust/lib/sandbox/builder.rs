@@ -2723,6 +2723,9 @@ impl SandboxBuilder {
             network.dns.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
+            network.interface.validate().map_err(|err| {
+                crate::MicrosandboxError::InvalidConfig(format!("invalid network interface: {err}"))
+            })?;
         }
 
         Ok(())
@@ -7486,5 +7489,49 @@ mod tests {
             from_patch.to_string().contains("port from 1 to 65535"),
             "{from_patch}"
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_enforces_interface_mtu_range_from_spec_json_and_patch() {
+        let base = SandboxBuilder::new("mtu-json")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+
+        for (mtu, valid) in [(67, false), (68, true), (65535, true)] {
+            let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+            spec_json["network"]["interface"] = serde_json::json!({ "mtu": mtu });
+            let from_json = SandboxBuilder::from_spec_json(&spec_json.to_string())
+                .unwrap()
+                .build()
+                .await;
+
+            let patch: crate::SandboxConfigPatch = serde_json::from_value(serde_json::json!({
+                "spec": { "network": { "interface": { "mtu": mtu } } }
+            }))
+            .unwrap();
+            let from_patch = SandboxBuilder::new("mtu-patch")
+                .image("alpine")
+                .overlay(patch)
+                .build()
+                .await;
+
+            for result in [from_json, from_patch] {
+                if valid {
+                    let interface = result.unwrap().spec.network.interface.unwrap();
+                    assert_eq!(interface.mtu, Some(mtu));
+                    continue;
+                }
+
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, crate::MicrosandboxError::InvalidConfig(_)),
+                    "{err}"
+                );
+                assert!(err.to_string().contains("between 68 and 65535"), "{err}");
+            }
+        }
     }
 }

@@ -46,12 +46,20 @@ impl JsInterfaceOverridesBuilder {
         self
     }
 
-    /// Set the interface MTU. Default: 1500.
+    /// Set the interface MTU, from 68 to 65535. Default: 1500.
     #[napi]
     pub fn mtu(&mut self, mtu: f64) -> Result<&Self> {
         let mtu = crate::numeric::uint32(mtu, "mtu")?;
         let mtu = u16::try_from(mtu)
-            .map_err(|_| napi::Error::from_reason("mtu out of range (0..=65535)"))?;
+            .ok()
+            .filter(|mtu| *mtu >= InterfaceOverrides::MIN_MTU)
+            .ok_or_else(|| {
+                napi::Error::from_reason(format!(
+                    "mtu out of range ({}..={})",
+                    InterfaceOverrides::MIN_MTU,
+                    u16::MAX
+                ))
+            })?;
         self.inner.mtu = Some(mtu);
         Ok(self)
     }

@@ -1919,7 +1919,7 @@ Set the interface MAC address.
 .mtu(mtu)
 ```
 
-Set the interface MTU.
+Set the interface MTU, from `68` to `65535`. Default: `1500`. Values outside this range throw. IPv6 needs at least `1280`.
 
 #### <span className="msb-recv">interface.</span><span className="msb-hn">ipv4()</span>
 
