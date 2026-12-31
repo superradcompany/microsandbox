@@ -772,6 +772,17 @@ char *msb_volume_fs_op(uint64_t cancel_id,
                        uintptr_t buf_len);
 
 /**
+ * Dispatch a metadata volume filesystem operation with an exact-size response.
+ */
+char *msb_volume_fs_op_owned(uint64_t cancel_id,
+                             uint64_t resource_handle,
+                             const char *name,
+                             const char *op,
+                             const char *args_json,
+                             unsigned char **out_ptr,
+                             uintptr_t *out_len);
+
+/**
  * Returns the upstream `microsandbox` crate version this FFI was built against.
  * Synchronous; no Rust-side state is touched. The Go SDK exposes this so callers
  * can verify the loaded library matches the expected runtime.
