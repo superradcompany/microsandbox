@@ -648,7 +648,7 @@ Commit with [`Destination::Cidr`](#destination). Invalid values surface as [`Bui
 fn domain(self, domain: impl Into<String>) -> &'a mut RuleBuilder
 ```
 
-Commit with [`Destination::Domain`](#destination). Matches only when a cached hostname for the remote IP equals this name (after canonicalization).
+Commit with [`Destination::Domain`](#destination). Matches only when a cached hostname for the remote IP equals this name (after canonicalization). Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`).
 
 #### <span className="msb-recv">destination.</span><span className="msb-hn">domain_suffix()</span>
 
@@ -1475,7 +1475,7 @@ Whether `port` falls within the range
 
 <p className="msb-backref">Held by <a href="#destination">Destination::Domain / DomainSuffix</a></p>
 
-A validated, canonical DNS name.
+A validated, canonical DNS name. Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`).
 
 
 #### <span className="msb-recv">name.</span><span className="msb-hn">as_str()</span>
@@ -1492,7 +1492,7 @@ Borrow the canonical string form
 try_into_suffix()
 ```
 
-Validate for use as a `DomainSuffix`; single-label names (e.g. `com`) are rejected
+Validate for use as a `DomainSuffix`; single-label names (e.g. `com`) are rejected, and labels made only of wildcards don't count (e.g. `*.com`)
 
 ## Types
 
@@ -1533,7 +1533,7 @@ Composable high-level access category accepted by [`NetworkPolicy::from_profiles
 |---------|-------------|
 | `Any` | Match any address |
 | `Cidr(IpNetwork)` | Match a CIDR range (e.g. `10.0.0.0/8`); single IPs are stored as `/32` or `/128` |
-| `Domain(`[`DomainName`](#domainname)`)` | Match an exact domain (e.g. `example.com`) when a cached hostname for the remote IP equals it |
+| `Domain(`[`DomainName`](#domainname)`)` | Match a domain (e.g. `example.com` or `crl*.example.com`) when a cached hostname for the remote IP equals it or fits its wildcards |
 | `DomainSuffix(`[`DomainName`](#domainname)`)` | Match the apex domain and every subdomain (e.g. `example.com` and `api.example.com`) |
 | `Group(`[`DestinationGroup`](#destinationgroup)`)` | Match a predefined address group |
 

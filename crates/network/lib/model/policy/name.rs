@@ -12,7 +12,8 @@
 //! only way to build one is via [`str::parse`] (or serde, which routes
 //! through the same parser), so the canonical form is a type-level
 //! invariant rather than a convention. Matching code then collapses
-//! to byte equality on the pre-canonicalized string.
+//! to byte equality on the pre-canonicalized string, or to a
+//! label-by-label comparison when the name holds wildcards.
 //!
 //! Validation is delegated to `hickory_proto::rr::Name`, which accepts
 //! the real-world DNS label grammar (RFC 2181 §11) rather than the
@@ -46,6 +47,11 @@ use serde::{Deserialize, Serialize};
 /// the DNS interceptor stores on the resolved-hostname cache, which
 /// lets match-time comparisons be byte-equal rather than
 /// case-insensitive.
+///
+/// A label may hold wildcards: `?` stands for exactly one character and
+/// `*` for zero or more. Neither stands for a dot, so a wildcard never
+/// spans labels: `crl*.example.com` covers `crl1.example.com` but not
+/// `crl.a.example.com`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct DomainName(String);
@@ -63,13 +69,14 @@ pub enum DomainNameError {
     Invalid(#[from] ProtoError),
 
     /// Suffix pattern resolves to a single DNS label (e.g. `com`,
-    /// `local`, `internal`). A label-aware suffix matcher treats this
-    /// as "match every subdomain under that TLD," which is almost
-    /// never the operator's intent. Add at least one parent label
-    /// (e.g. `corp.internal`, `myco.com`).
+    /// `local`, `internal`), not counting labels made only of wildcards
+    /// (`*.com`). A label-aware suffix matcher treats this as "match
+    /// every subdomain under that TLD," which is almost never the
+    /// operator's intent. Add at least one parent label (e.g.
+    /// `corp.internal`, `myco.com`).
     #[error(
-        "suffix `{raw}` is a single DNS label and would match every domain under that TLD; \
-         add at least one parent label to scope it (e.g. `myco.{raw}`)"
+        "suffix `{raw}` would match every domain under a TLD; \
+         add at least one parent label to scope it (e.g. `myco.com`)"
     )]
     SuffixTooBroad { raw: String },
 }
@@ -85,6 +92,47 @@ impl DomainName {
         &self.0
     }
 
+    /// Returns `true` if any label holds a `*` or `?` wildcard.
+    pub fn has_wildcard(&self) -> bool {
+        self.0.contains(is_wildcard)
+    }
+
+    /// Returns `true` if `hostname` is this name or fits its wildcards.
+    ///
+    /// `hostname` must be in the canonical form the DNS cache stores:
+    /// lowercase, without a trailing dot.
+    pub fn matches(&self, hostname: &str) -> bool {
+        if !self.has_wildcard() {
+            return hostname == self.0;
+        }
+
+        let mut labels = hostname.split('.');
+        let labels_match = self.0.split('.').all(|pattern| {
+            labels
+                .next()
+                .is_some_and(|label| label_matches(pattern, label))
+        });
+
+        labels_match && labels.next().is_none()
+    }
+
+    /// Returns `true` if `hostname` matches this name or is below a name
+    /// that does.
+    ///
+    /// The match is label-aligned, so `evilexample.com` is not below
+    /// `example.com`. Something must come before the dot, so the
+    /// leading-dot hostname `.example.com` does not match either.
+    pub fn matches_suffix(&self, hostname: &str) -> bool {
+        let parent_dots = self.0.matches('.').count();
+
+        // Split only at a dot: the SNI is guest input, and slicing it at a
+        // computed offset would panic inside a multi-byte character.
+        match hostname.rmatch_indices('.').nth(parent_dots) {
+            Some((dot, _)) => dot > 0 && self.matches(&hostname[dot + 1..]),
+            None => self.matches(hostname),
+        }
+    }
+
     /// Validate this name for use as a [`Destination::DomainSuffix`]
     /// target and return it unchanged on success.
     ///
@@ -93,14 +141,21 @@ impl DomainName {
     /// label-aware suffix matcher would otherwise treat such a name
     /// as "match every host under that TLD" which is almost certainly
     /// not what the operator meant. Use a multi-label suffix
-    /// (`myco.com`, `corp.internal`) instead.
+    /// (`myco.com`, `corp.internal`) instead. Labels made only of
+    /// wildcards don't count: `*.com` is as broad as `com`.
     ///
     /// Domains intended for exact-match rules are unaffected: use
     /// `Destination::Domain` for those.
     ///
     /// [`Destination::DomainSuffix`]: super::Destination::DomainSuffix
     pub fn try_into_suffix(self) -> Result<Self, DomainNameError> {
-        if self.0.contains('.') {
+        let scoping_labels = self
+            .0
+            .split('.')
+            .filter(|label| !label.chars().all(is_wildcard))
+            .count();
+
+        if scoping_labels > 1 {
             Ok(self)
         } else {
             Err(DomainNameError::SuffixTooBroad {
@@ -121,10 +176,23 @@ impl FromStr for DomainName {
         if trimmed.is_empty() {
             return Err(DomainNameError::Empty);
         }
+
+        // hickory accepts `*` only as a whole label, so check the name with
+        // a letter in place of each wildcard. Two forms are checked as they
+        // are: an escaped character (`\*`) is a literal one, and a name
+        // without letters (`10.0.0.1?`) is a mistyped address, which only a
+        // CIDR rule can match.
+        let is_literal = trimmed.contains('\\') || !trimmed.contains(char::is_alphabetic);
+        let checked = if is_literal {
+            trimmed.to_string()
+        } else {
+            trimmed.replace(is_wildcard, "a")
+        };
+
         // Validate via hickory. We discard the parsed Name and keep
         // the lowercased ASCII string so matching is a plain `==`
         // against the cache entries.
-        let _name: Name = trimmed.parse()?;
+        let _name: Name = checked.parse()?;
         Ok(Self(trimmed.to_ascii_lowercase()))
     }
 }
@@ -155,6 +223,47 @@ impl fmt::Display for DomainName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn is_wildcard(c: char) -> bool {
+    matches!(c, '*' | '?')
+}
+
+/// Match one hostname label against one label of a name with wildcards.
+fn label_matches(pattern: &str, label: &str) -> bool {
+    let (pattern, label) = (pattern.as_bytes(), label.as_bytes());
+    let (mut p, mut l) = (0, 0);
+
+    // The last `*` seen: the position after it, and where the text it covers ends.
+    let mut star: Option<(usize, usize)> = None;
+
+    while l < label.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, l));
+            }
+            Some(&c) if c == b'?' || c == label[l] => {
+                p += 1;
+                l += 1;
+            }
+            // Mismatch: let the last `*` cover one more character and try again.
+            _ => {
+                let Some((after_star, covered)) = star else {
+                    return false;
+                };
+                p = after_star;
+                l = covered + 1;
+                star = Some((after_star, l));
+            }
+        }
+    }
+
+    !label.is_empty() && pattern[p..].iter().all(|&c| c == b'*')
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -197,6 +306,43 @@ mod tests {
         // policy inputs.
         let name: DomainName = "_http._tcp.example.com".parse().unwrap();
         assert_eq!(name.as_str(), "_http._tcp.example.com");
+    }
+
+    #[test]
+    fn accepts_wildcards_inside_a_label() {
+        for raw in [
+            "lic0?.corp.example",
+            "crl*.example.com",
+            "ec2-*-api.example.com",
+            "?*.example.com",
+            "a.*.example.com",
+        ] {
+            let name: DomainName = raw.to_uppercase().parse().unwrap();
+            assert_eq!(name.as_str(), raw);
+
+            let json = serde_json::to_string(&name).unwrap();
+            assert_eq!(serde_json::from_str::<DomainName>(&json).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn wildcards_do_not_loosen_the_name_grammar() {
+        for bad in [
+            // Rules match addresses by CIDR, so this would never match.
+            "10.0.0.1?",
+            "192.168.1*.1",
+            // An escaped character is a literal one, not a wildcard.
+            r"crl\*.example.com",
+            "crl* .example.com",
+            "crl*.example.com:443",
+            "https://crl*.example.com",
+            "crl*..example.com",
+        ] {
+            assert!(
+                bad.parse::<DomainName>().is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -256,6 +402,25 @@ mod tests {
                 msg.contains("match every domain"),
                 "error message should explain blast radius, got: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn try_into_suffix_does_not_count_wildcard_only_labels() {
+        for raw in ["*.com", "?*.com", "*.*.com", "crl*"] {
+            let name: DomainName = raw.parse().unwrap();
+            assert!(
+                matches!(
+                    name.try_into_suffix(),
+                    Err(DomainNameError::SuffixTooBroad { .. })
+                ),
+                "expected `{raw}` to be too broad"
+            );
+        }
+
+        for raw in ["crl*.com", "*.corp.internal"] {
+            let name: DomainName = raw.parse().unwrap();
+            assert_eq!(name.try_into_suffix().unwrap().as_str(), raw);
         }
     }
 

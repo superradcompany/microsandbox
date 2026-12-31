@@ -304,6 +304,7 @@ HTTP CONNECT and SOCKS4 support TCP; SOCKS5 also supports non-DNS UDP. HTTP CONN
 | Domain (exact) | `example.com` | Use `domain=public` to disambiguate from the `public` group |
 | DNS | `dns` | Semantic gateway DNS target: UDP/53 + TCP/53. May be qualified with `tcp`, `udp`, or `any` |
 | Domain suffix | `*.example.com`, `suffix=example.com` | Matches the apex and any subdomain at any depth. Suffixes must be at least two labels: `*.com` and `suffix=local` are rejected to prevent accidental blast radius |
+| Domain wildcard | `lic0?.corp.example`, `crl*.example.com` | Inside a label, `?` matches exactly one character and `*` zero or more. Neither matches a dot, so `crl*.example.com` does not match `crl.a.example.com`. Also works in a suffix: `*.crl?.example.com` |
 | Group | `public`, `private`, `loopback`, `link-local`, `meta`, `multicast`, `host`, `any` | Pre-defined destination groups (`any` is the catch-all target) |
 
 Quote rule values so the shell does not interpret wildcard characters.

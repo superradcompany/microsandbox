@@ -564,7 +564,7 @@ Match a CIDR range.
 def domain(domain: str) -> NetworkDestination
 ```
 
-Match an exact domain. Domain strings are validated at sandbox creation; invalid names raise `ValueError`.
+Match a domain. Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`). Domain strings are validated at sandbox creation; invalid names raise `ValueError`.
 
 <p className="msb-label">Parameters</p>
 

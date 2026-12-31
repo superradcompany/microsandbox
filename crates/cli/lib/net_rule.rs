@@ -21,6 +21,10 @@
 //! never live in the target — `example.com:443` is rejected with a
 //! pointer at `example.com:tcp:443`.
 //!
+//! A label in `<fqdn>`, `<name>` or `<domain>` may hold wildcards: `?`
+//! matches one character and `*` zero or more, never a dot. A leading
+//! `*.` is the shorthand for `suffix=`, which matches at any depth.
+//!
 //! Tokens are parsed eagerly. Levenshtein-2 typo suggestions are
 //! emitted for unrecognized keywords. The parser produces fully-formed
 //! [`Rule`] values that `NetworkPolicy` consumes directly. Lives in
@@ -840,6 +844,46 @@ mod tests {
             msg.contains("match every domain"),
             "expected guard message in error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn wildcards_inside_a_label_parse_in_every_domain_form() {
+        for (token, expected) in [
+            ("allow@api-*.example.com", "api-*.example.com"),
+            ("allow@a?c.example.com:tcp:443", "a?c.example.com"),
+            ("allow@domain=lic0?", "lic0?"),
+        ] {
+            match parse_rule_token(token).unwrap().destination {
+                Destination::Domain(name) => assert_eq!(name.as_str(), expected),
+                other => panic!("expected Domain for `{token}`, got {other:?}"),
+            }
+        }
+
+        // A leading `*.` stays the suffix shorthand.
+        for token in ["deny@*.crl?.example.com", "deny@suffix=crl?.example.com"] {
+            match parse_rule_token(token).unwrap().destination {
+                Destination::DomainSuffix(name) => assert_eq!(name.as_str(), "crl?.example.com"),
+                other => panic!("expected DomainSuffix for `{token}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wildcards_do_not_widen_a_suffix_to_a_whole_tld_or_reach_addresses() {
+        for token in [
+            "allow@*.*.com",
+            "allow@suffix=?*.com",
+            "deny@10.0.0.1?",
+            "deny@192.168.1*.1:tcp:22",
+        ] {
+            assert!(
+                matches!(
+                    parse_rule_token(token),
+                    Err(RuleParseError::InvalidDomain { .. })
+                ),
+                "expected `{token}` to be rejected"
+            );
+        }
     }
 
     #[test]

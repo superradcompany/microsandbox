@@ -346,7 +346,7 @@ sb, err := m.CreateSandbox(ctx, "ci-runner",
 
 <p className="msb-member-group" id="destination-groups">Destination groups</p>
 
-The `Destination` field on [`PolicyRule`](#policyrule) accepts these well-known group names alongside literal CIDRs and domains. A domain prefixed with `.` becomes a suffix match: `.example.com` matches `api.example.com` but not `example.com`.
+The `Destination` field on [`PolicyRule`](#policyrule) accepts these well-known group names alongside literal CIDRs and domains. Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`). A domain prefixed with `.` becomes a suffix match: `.example.com` matches `api.example.com` but not `example.com`.
 
 - `"public"` — Every address not in any other group
 - `"private"` — Private/RFC 1918 addresses + ULA + CGN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`)
