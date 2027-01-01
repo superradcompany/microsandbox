@@ -52,7 +52,7 @@ pub struct CopyArgs {
     /// or separate with commas. A pattern without `/` matches an entry name at
     /// any depth; a pattern with `/` matches the path relative to the source
     /// root. Matching directories are skipped whole.
-    #[arg(long = "exclude", value_name = "PATTERN", value_delimiter = ',', action = clap::ArgAction::Append)]
+    #[arg(long = "exclude", value_name = "PATTERN", action = clap::ArgAction::Append)]
     pub exclude: Vec<String>,
 }
 
@@ -80,19 +80,22 @@ struct CopyFilter {
 
 impl CopyFilter {
     /// Compile the user's `--exclude` values, rejecting empty or malformed patterns.
-    fn new(patterns: &[String]) -> anyhow::Result<Self> {
-        let mut compiled = Vec::with_capacity(patterns.len());
-        for raw in patterns {
-            let trimmed = raw.trim().trim_end_matches('/');
-            if trimmed.is_empty() {
-                anyhow::bail!("--exclude pattern must not be empty");
+    fn new(raw_patterns: &[String]) -> anyhow::Result<Self> {
+        let mut compiled = Vec::new();
+        for raw in raw_patterns {
+            for pattern in split_exclude_list(raw) {
+                let without_slashes = pattern.trim_end_matches('/');
+                if without_slashes.trim().is_empty() {
+                    anyhow::bail!("--exclude pattern must not be empty");
+                }
+                let anchored = without_slashes.contains('/');
+                let text = without_slashes.strip_prefix('/').unwrap_or(without_slashes);
+                let text = text.strip_prefix("./").unwrap_or(text);
+                let pattern = glob::Pattern::new(text).map_err(|error| {
+                    anyhow::anyhow!("invalid --exclude pattern {pattern:?}: {error}")
+                })?;
+                compiled.push(ExcludePattern { pattern, anchored });
             }
-            let anchored = trimmed.contains('/');
-            let text = trimmed.strip_prefix('/').unwrap_or(trimmed);
-            let text = text.strip_prefix("./").unwrap_or(text);
-            let pattern = glob::Pattern::new(text)
-                .map_err(|error| anyhow::anyhow!("invalid --exclude pattern {raw:?}: {error}"))?;
-            compiled.push(ExcludePattern { pattern, anchored });
         }
         Ok(Self { patterns: compiled })
     }
@@ -109,6 +112,27 @@ impl CopyFilter {
             exclude.pattern.matches_with(subject, options)
         })
     }
+}
+
+/// Split a comma-separated `--exclude` value without splitting commas inside
+/// a glob character class such as `file[,_].txt`.
+fn split_exclude_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_class = false;
+    for (index, ch) in raw.char_indices() {
+        match ch {
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            ',' if !in_class => {
+                parts.push(&raw[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
 }
 
 /// Join an entry name onto a `/`-separated source-relative path.
@@ -1204,6 +1228,26 @@ mod tests {
         let filter = CopyFilter::new(&["./node_modules".to_string()]).unwrap();
         assert!(filter.excludes("node_modules", "node_modules"));
         assert!(!filter.excludes("a/node_modules", "node_modules"));
+    }
+
+    #[test]
+    fn exclude_preserves_trailing_spaces_in_patterns() {
+        let filter = CopyFilter::new(&["report ".to_string()]).unwrap();
+        assert!(filter.excludes("report ", "report "));
+        assert!(!filter.excludes("report", "report"));
+    }
+
+    #[test]
+    fn exclude_comma_splits_only_outside_character_classes() {
+        let filter =
+            CopyFilter::new(&["node_modules,*.log,file[,_].txt,src/*.rs".to_string()]).unwrap();
+        assert!(filter.excludes("node_modules", "node_modules"));
+        assert!(filter.excludes("out.log", "out.log"));
+        assert!(filter.excludes("file,.txt", "file,.txt"));
+        assert!(filter.excludes("file_.txt", "file_.txt"));
+        assert!(filter.excludes("src/main.rs", "main.rs"));
+        assert!(!filter.excludes("src/Cargo.toml", "Cargo.toml"));
+        assert!(!filter.excludes("out.log2", "out.log2"));
     }
 
     #[test]

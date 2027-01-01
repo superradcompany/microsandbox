@@ -61,6 +61,8 @@ fn write_host_tree(root: &Path) {
     std::fs::write(root.join("node_modules/pkg/index.js"), b"module\n").unwrap();
     std::fs::write(root.join("nested/node_modules/skip.js"), b"skip\n").unwrap();
     std::fs::write(root.join("nested/keep.txt"), b"keep\n").unwrap();
+    std::fs::write(root.join("file,.txt"), b"comma\n").unwrap();
+    std::fs::write(root.join("file_.txt"), b"underscore\n").unwrap();
 }
 
 fn assert_copied_tree(root: &Path) {
@@ -196,19 +198,22 @@ async fn copy_exclude_skips_matching_entries_in_every_direction() {
     // The top-level node_modules is not named by the anchored pattern.
     assert!(anchored.join("node_modules/pkg/index.js").is_file());
 
-    // Multiple patterns may be repeated or comma-separated.
+    // Multiple patterns may be repeated or comma-separated, and a comma inside
+    // a glob character class stays part of the pattern.
     let multiple = host.path().join("multiple");
     msb_ok(&[
         "copy",
         "--quiet",
         "--exclude",
-        "node_modules,*.md",
+        "node_modules,*.md,file[,_].txt",
         &format!("{name}:/full"),
         multiple.to_str().unwrap(),
     ])
     .await;
     assert!(!multiple.join("node_modules").exists());
     assert!(!multiple.join("README.md").exists());
+    assert!(!multiple.join("file,.txt").exists());
+    assert!(!multiple.join("file_.txt").exists());
     assert!(multiple.join("src/main.rs").is_file());
 
     cleanup(other).await;
