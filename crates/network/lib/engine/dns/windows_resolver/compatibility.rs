@@ -285,7 +285,7 @@ fn build_response(
         .map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
-fn response_code(status: i32) -> io::Result<ResponseCode> {
+pub(super) fn response_code(status: i32) -> io::Result<ResponseCode> {
     match status as u32 {
         ERROR_SUCCESS => Ok(ResponseCode::NoError),
         value if value == DNS_INFO_NO_RECORDS as u32 => Ok(ResponseCode::NoError),
