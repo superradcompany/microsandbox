@@ -78,6 +78,35 @@ struct CopyFilter {
     patterns: Vec<ExcludePattern>,
 }
 
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl Endpoint {
+    /// Parse a CLI endpoint.
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        if is_explicit_local_path(value) {
+            return Ok(Self::Local(PathBuf::from(value)));
+        }
+
+        if let Some((name, path)) = value.split_once(':') {
+            if !path.starts_with('/') {
+                anyhow::bail!(
+                    "ambiguous copy endpoint `{value}`; use SANDBOX:/absolute/path for sandbox paths or prefix local paths with ./"
+                );
+            }
+            microsandbox::validate_sandbox_name(name)
+                .map_err(|e| anyhow::anyhow!("invalid sandbox endpoint `{value}`: {e}"))?;
+            return Ok(Self::Sandbox {
+                name: name.to_string(),
+                path: path.to_string(),
+            });
+        }
+
+        Ok(Self::Local(PathBuf::from(value)))
+    }
+}
+
 impl CopyFilter {
     /// Compile the user's `--exclude` values, rejecting empty or malformed patterns.
     fn new(raw_patterns: &[String]) -> anyhow::Result<Self> {
@@ -111,65 +140,6 @@ impl CopyFilter {
             let subject = if exclude.anchored { relative } else { name };
             exclude.pattern.matches_with(subject, options)
         })
-    }
-}
-
-/// Split a comma-separated `--exclude` value without splitting commas inside
-/// a glob character class such as `file[,_].txt`.
-fn split_exclude_list(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_class = false;
-    for (index, ch) in raw.char_indices() {
-        match ch {
-            '[' if !in_class => in_class = true,
-            ']' if in_class => in_class = false,
-            ',' if !in_class => {
-                parts.push(&raw[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&raw[start..]);
-    parts
-}
-
-/// Join an entry name onto a `/`-separated source-relative path.
-fn join_relative(relative: &str, name: &str) -> String {
-    if relative.is_empty() {
-        name.to_string()
-    } else {
-        format!("{relative}/{name}")
-    }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Methods
-//--------------------------------------------------------------------------------------------------
-
-impl Endpoint {
-    /// Parse a CLI endpoint.
-    fn parse(value: &str) -> anyhow::Result<Self> {
-        if is_explicit_local_path(value) {
-            return Ok(Self::Local(PathBuf::from(value)));
-        }
-
-        if let Some((name, path)) = value.split_once(':') {
-            if !path.starts_with('/') {
-                anyhow::bail!(
-                    "ambiguous copy endpoint `{value}`; use SANDBOX:/absolute/path for sandbox paths or prefix local paths with ./"
-                );
-            }
-            microsandbox::validate_sandbox_name(name)
-                .map_err(|e| anyhow::anyhow!("invalid sandbox endpoint `{value}`: {e}"))?;
-            return Ok(Self::Sandbox {
-                name: name.to_string(),
-                path: path.to_string(),
-            });
-        }
-
-        Ok(Self::Local(PathBuf::from(value)))
     }
 }
 
@@ -1025,6 +995,36 @@ fn guest_join(parent: &str, child: &str) -> String {
         format!("{parent}{child}")
     } else {
         format!("{parent}/{child}")
+    }
+}
+
+/// Split a comma-separated `--exclude` value without splitting commas inside
+/// a glob character class such as `file[,_].txt`.
+fn split_exclude_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_class = false;
+    for (index, ch) in raw.char_indices() {
+        match ch {
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            ',' if !in_class => {
+                parts.push(&raw[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+/// Join an entry name onto a `/`-separated source-relative path.
+fn join_relative(relative: &str, name: &str) -> String {
+    if relative.is_empty() {
+        name.to_string()
+    } else {
+        format!("{relative}/{name}")
     }
 }
 
