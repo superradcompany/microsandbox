@@ -22,6 +22,43 @@ import (
 	"time"
 )
 
+// localTestHome allocates an isolated MSB_HOME for tests that open a local
+// SQLite catalog (msb.db). Native Context and PersistentResource handles are
+// released via Go finalizers (two GC cycles: PersistentResource then Context),
+// after which sqlx's background SQLite worker threads close msb.db. On Windows,
+// t.TempDir()'s immediate RemoveAll can race with that shutdown and fail with
+// a sharing violation on db/msb.db.
+func localTestHome(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "msb-volfs-home-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if runtime.GOOS != "windows" {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Errorf("RemoveAll(%s): %v", dir, err)
+			}
+			return
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		var lastErr error
+		for {
+			runtime.GC()
+			lastErr = os.RemoveAll(dir)
+			if lastErr == nil || errors.Is(lastErr, os.ErrNotExist) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("RemoveAll(%s): %v", dir, lastErr)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+	return dir
+}
+
 // Sanity: legitimate paths still work end-to-end.
 func TestVolumeFsHappyPath(t *testing.T) {
 	setupNative(t)
@@ -651,7 +688,7 @@ func TestVolumeFsCopyRenameValidateBothPaths(t *testing.T) {
 
 func TestVolumeFsRetainedCopyRenamePathError(t *testing.T) {
 	setupNative(t)
-	selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+	selected, err := NewLocalContext(LocalOptions{Home: localTestHome(t)})
 	if err != nil {
 		t.Fatalf("NewLocalContext: %v", err)
 	}
@@ -693,7 +730,7 @@ func TestVolumeFsRetainedCopyRenamePathError(t *testing.T) {
 
 func TestVolumeFsRetainedListStat(t *testing.T) {
 	setupNative(t)
-	selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+	selected, err := NewLocalContext(LocalOptions{Home: localTestHome(t)})
 	if err != nil {
 		t.Fatalf("NewLocalContext: %v", err)
 	}
@@ -926,7 +963,7 @@ func TestVolumeFsStreamRejectsAmbiguousParentAfterLink(t *testing.T) {
 		run(t, &VolumeFs{root: t.TempDir()})
 	})
 	t.Run("retained local volume", func(t *testing.T) {
-		selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+		selected, err := NewLocalContext(LocalOptions{Home: localTestHome(t)})
 		if err != nil {
 			t.Fatalf("NewLocalContext: %v", err)
 		}
@@ -1489,7 +1526,7 @@ func TestCloudVolumeFsWriteStreamCloseFailure(t *testing.T) {
 func TestVolumeFsCopySameFileAndAliases(t *testing.T) {
 	setupNative(t)
 	ctx := context.Background()
-	t.Setenv("MSB_HOME", t.TempDir())
+	t.Setenv("MSB_HOME", localTestHome(t))
 	t.Setenv("MSB_BACKEND", "local")
 
 	volume, err := CreateVolume(ctx, "copy-same-file")
