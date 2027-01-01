@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use clap::Args;
 use futures::future::BoxFuture;
+use glob::{MatchOptions, Pattern};
 use microsandbox::sandbox::{FsEntryKind, FsMetadata, FsSetAttrs, SandboxFsOps};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -66,7 +67,7 @@ enum Endpoint {
 /// One validated `--exclude` pattern.
 #[derive(Debug, Clone)]
 struct ExcludePattern {
-    pattern: glob::Pattern,
+    pattern: Pattern,
     /// Whether the pattern contains `/` and therefore matches the path
     /// relative to the copy root instead of a single entry name.
     anchored: bool,
@@ -120,7 +121,7 @@ impl CopyFilter {
                 let anchored = without_slashes.contains('/');
                 let text = without_slashes.strip_prefix('/').unwrap_or(without_slashes);
                 let text = text.strip_prefix("./").unwrap_or(text);
-                let pattern = glob::Pattern::new(text).map_err(|error| {
+                let pattern = Pattern::new(text).map_err(|error| {
                     anyhow::anyhow!("invalid --exclude pattern {pattern:?}: {error}")
                 })?;
                 compiled.push(ExcludePattern { pattern, anchored });
@@ -131,7 +132,7 @@ impl CopyFilter {
 
     /// Whether an entry with the given source-relative path and name is excluded.
     fn excludes(&self, relative: &str, name: &str) -> bool {
-        let options = glob::MatchOptions {
+        let options = MatchOptions {
             case_sensitive: true,
             require_literal_separator: true,
             require_literal_leading_dot: false,
