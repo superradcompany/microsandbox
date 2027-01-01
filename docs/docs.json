@@ -903,6 +903,10 @@
     {
       "source": "/pricing",
       "destination": "/cloud/pricing"
+    },
+    {
+      "source": "/cli/create",
+      "destination": "/cli/sandbox-commands#msb-create"
     }
   ],
   "integrations": {
