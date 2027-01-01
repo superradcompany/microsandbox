@@ -1,156 +1,185 @@
 ---
 title: OpenClaw
-"og:title": "OpenClaw Sandbox - Microsandbox"
-description: "Onboard OpenClaw and run its persistent gateway inside an isolated microVM sandbox."
+"og:title": "Run OpenClaw in an Isolated Sandbox - Microsandbox"
+description: "Install and run a persistent OpenClaw Gateway inside an isolated local or cloud sandbox with private SSH dashboard forwarding."
 icon: "/images/recipes/agents/openclaw.svg"
 ---
 
-OpenClaw combines an interactive agent with a long-running gateway. This guide persists its state in a named volume and maps the gateway only to host loopback.
+OpenClaw combines an interactive agent with a long-running Gateway. This guide persists OpenClaw state in a named volume, keeps the Gateway bound to loopback, and accesses the Control UI privately over SSH port forwarding.
+
+<Note>
+  These commands work locally by default and on [Microsandbox Cloud](/cloud/overview) when `MSB_BACKEND=remote` and `MSB_API_KEY` are set (or with `--remote`). On Cloud, persistent sandboxes require a paid plan; Free plan sandboxes are ephemeral with a 1-hour limit and are removed on stop. See [pricing](/cloud/pricing).
+</Note>
 
 ## Set up OpenClaw
 
 <Steps>
-<Step title="Run onboarding">
+<Step title="Create the volume and sandbox">
 
-<Tooltip tip="On our managed cloud, create the named volume first and omit replace-on-create from this command."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Note>
+  **Choose how to handle model provider keys before creating the sandbox.** Any key pasted during `openclaw onboard` can be stored inside `/root/.openclaw` on the volume. To keep raw keys out of guest files with [Microsandbox secrets](/sandboxes/secrets), export your provider key on your computer (for example `ANTHROPIC_API_KEY`) and add `--secret 'ANTHROPIC_API_KEY@api.anthropic.com'` to `msb create` below. On hosted sandboxes, the CLI sends `--secret` values to Microsandbox's control plane at creation time so the host proxy can inject them on outbound TLS requests to the allowed API. During onboarding, select your provider's API-key auth option and accept the existing environment variable (or pass `--secret-input-mode ref`) instead of pasting the real key.
+</Note>
+
+Create a named volume first so OpenClaw config, sessions, and workspace survive sandbox replacement, then create the sandbox:
 
 <CodeGroup>
 ```sh macOS & Linux
-msb run -t --name openclaw-setup --replace \
-  --cpus 2 --memory 2G --root-disk 4G \
-  --mount-named openclaw-data:/root/.openclaw \
-  node:24-bookworm-slim -- sh -lc '
-    apt-get update &&
-    apt-get install -y --no-install-recommends ca-certificates git &&
-    npm install -g openclaw@2026.7.1-2 &&
-    exec openclaw onboard --mode local
-  '
+msb volume create openclaw-data
+msb create node:24-bookworm --name openclaw --cpus 2 --memory 4G --root-disk 8G --mount-named openclaw-data:/root/.openclaw
 ```
 
 ```powershell Windows
-msb run -t --name openclaw-setup --replace `
-  --cpus 2 --memory 2G --root-disk 4G `
-  --mount-named openclaw-data:/root/.openclaw `
-  node:24-bookworm-slim -- sh -lc '
-    apt-get update &&
-    apt-get install -y --no-install-recommends ca-certificates git &&
-    npm install -g openclaw@2026.7.1-2 &&
-    exec openclaw onboard --mode local
-  '
+msb volume create openclaw-data
+msb create node:24-bookworm --name openclaw --cpus 2 --memory 4G --root-disk 8G --mount-named openclaw-data:/root/.openclaw
 ```
 </CodeGroup>
 
-Complete the provider and channel prompts. The `openclaw-data` volume retains the workspace, configuration, credentials, sessions, and gateway state after the setup sandbox is removed.
-
-Verify the installed version before removing the setup sandbox:
-
-<CodeGroup>
-```sh Shell
-msb exec openclaw-setup -- openclaw --version
-```
-</CodeGroup>
-
-The pinned package reports `OpenClaw 2026.7.1-2`.
+`node:24-bookworm` includes Node.js 24, `npm`, `git`, and `curl`. Allocating `4G` of memory gives the OpenClaw Gateway and its workers comfortable headroom.
 
 </Step>
 
-<Step title="Run the gateway">
+<Step title="Install and onboard OpenClaw">
 
-<Tooltip tip="Publishing the gateway to a port on the computer running the client is not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
-
-Generate a token in the host shell:
-
-<CodeGroup>
-```sh macOS & Linux
-export OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 32)"
-```
-
-```powershell Windows
-$bytes = New-Object byte[] 32
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($bytes)
-$rng.Dispose()
-$env:OPENCLAW_GATEWAY_TOKEN = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-```
-</CodeGroup>
-
-Start a fresh gateway sandbox using the persisted state:
-
-<CodeGroup>
-```sh macOS & Linux
-msb run -d --name openclaw-gateway --replace \
-  --cpus 2 --memory 2G --root-disk 4G \
-  -p 127.0.0.1:18789:18789 \
-  -e OPENCLAW_GATEWAY_TOKEN="$OPENCLAW_GATEWAY_TOKEN" \
-  --mount-named openclaw-data:/root/.openclaw \
-  node:24-bookworm-slim -- sh -lc '
-    apt-get update &&
-    apt-get install -y --no-install-recommends ca-certificates git &&
-    npm install -g openclaw@2026.7.1-2 &&
-    exec openclaw gateway run --bind lan --port 18789 --auth token
-  '
-```
-
-```powershell Windows
-msb run -d --name openclaw-gateway --replace `
-  --cpus 2 --memory 2G --root-disk 4G `
-  -p 127.0.0.1:18789:18789 `
-  -e "OPENCLAW_GATEWAY_TOKEN=$env:OPENCLAW_GATEWAY_TOKEN" `
-  --mount-named openclaw-data:/root/.openclaw `
-  node:24-bookworm-slim -- sh -lc '
-    apt-get update &&
-    apt-get install -y --no-install-recommends ca-certificates git &&
-    npm install -g openclaw@2026.7.1-2 &&
-    exec openclaw gateway run --bind lan --port 18789 --auth token
-  '
-```
-</CodeGroup>
-
-The gateway listens inside the guest on port 18789, while microsandbox exposes it only at `127.0.0.1:18789` on the host. Follow its output with:
+Open an interactive shell inside the sandbox:
 
 <CodeGroup>
 ```sh Shell
-msb logs -f openclaw-gateway
+msb ssh openclaw
 ```
 </CodeGroup>
 
-<Warning>
-  `OPENCLAW_GATEWAY_TOKEN` is visible to the guest and to processes that can inspect the host command environment. Use the microsandbox [secrets workflow](/sandboxes/secrets) for production credentials. Do not change the host bind address to `0.0.0.0` without adding transport security and understanding the exposure.
-</Warning>
+Install the current OpenClaw release, check the version, and run onboarding without a daemon (OCI sandboxes do not run systemd):
+
+<CodeGroup>
+```sh Guest shell
+curl -fsSL https://openclaw.ai/install.sh | bash -s -- --no-onboard
+openclaw --version
+openclaw onboard --no-install-daemon --skip-health --skip-ui
+```
+</CodeGroup>
+
+Complete the prompts to finish setup. Onboarding writes a Gateway token into `/root/.openclaw`. Print it inside this interactive `msb ssh openclaw` terminal before opening the dashboard:
+
+<CodeGroup>
+```sh Guest shell
+openclaw gateway auth-token --show
+```
+</CodeGroup>
 
 </Step>
 
-<Step title="Clean up">
+<Step title="Start the Gateway">
 
-Remove the setup and gateway sandboxes:
+Keep the Gateway bound to loopback and start it in a detached session (`setsid`) so it stays running after you disconnect from `msb ssh`:
 
 <CodeGroup>
-```sh Shell
-msb rm -f openclaw-setup openclaw-gateway
+```sh Guest shell
+openclaw config set gateway.bind loopback
+setsid openclaw gateway run </dev/null >/tmp/gateway.log 2>&1 &
 ```
 </CodeGroup>
 
-Remove persisted OpenClaw state only when you no longer need it:
+Wait a few seconds for startup, then verify health:
+
+<CodeGroup>
+```sh Guest shell
+openclaw gateway health
+```
+</CodeGroup>
+
+Check logs anytime with `tail -20 /tmp/gateway.log`.
+
+</Step>
+
+<Step title="Open the dashboard privately">
+
+Forward port `18789` strictly on local loopback (`127.0.0.1`) with `ExitOnForwardFailure=yes` so OpenSSH exits instead of leaving a session open if `18789` is already bound locally.
+
+<Tabs>
+  <Tab title="Microsandbox Cloud">
+    Add your SSH public key under the sandbox's **SSH Keys** tab in the [dashboard](https://dashboard.microsandbox.dev/ssh-keys) and copy the sandbox slug shown in its SSH command (`<sandbox-slug>@msb.run`). See [Hosted SSH](/sandboxes/ssh#hosted-ssh).
+
+    From a local terminal, open the tunnel:
+
+    <CodeGroup>
+    ```sh Shell
+    ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18789:127.0.0.1:18789 <sandbox-slug>@msb.run
+    ```
+    </CodeGroup>
+  </Tab>
+  <Tab title="Local sandbox">
+    Authorize your public key and start the local SSH listener (see [External SSH clients](/sandboxes/ssh#external-clients)):
+
+    <CodeGroup>
+    ```sh Shell
+    msb ssh authorize --file ~/.ssh/id_ed25519.pub
+    msb ssh serve openclaw
+    ```
+    </CodeGroup>
+
+    In a second terminal on your computer, forward port `18789`:
+
+    <CodeGroup>
+    ```sh Shell
+    ssh -p 2222 -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18789:127.0.0.1:18789 root@127.0.0.1
+    ```
+    </CodeGroup>
+  </Tab>
+</Tabs>
+
+If local port `18789` is already in use on your computer, pick another local port (for example `-L 127.0.0.1:18790:127.0.0.1:18789`) and open `http://127.0.0.1:18790/`. Pass `-i ~/.ssh/id_ed25519` if your key is not your default SSH identity.
+
+While the tunnel stays open, open `http://127.0.0.1:18789/` and sign in with the token from `openclaw gateway auth-token --show`. If the first browser connection requests device pairing, approve only the browser request you recognize inside `msb ssh openclaw`:
+
+<CodeGroup>
+```sh Guest shell
+openclaw devices list
+openclaw devices approve <REQUEST_ID>
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Stop, restart, and clean up">
+
+Stop compute usage while preserving the sandbox disk and named volume, and start it again later (pass `--remote` on Cloud so a fresh shell cannot target a same-named local resource):
 
 <CodeGroup>
 ```sh Shell
+msb stop openclaw
+msb start openclaw
+```
+</CodeGroup>
+
+After `msb start openclaw`, reconnect with `msb ssh openclaw`, start the Gateway again (`setsid openclaw gateway run </dev/null >/tmp/gateway.log 2>&1 &`), and reopen your SSH tunnel.
+
+Before deleting the sandbox or volume, create a verified [OpenClaw backup](https://docs.openclaw.ai/install/backups) inside `msb ssh openclaw` and copy that archive off the VM (archives written to `/root/Backups/openclaw` live on the root disk and are removed with the sandbox):
+
+<CodeGroup>
+```sh Guest shell
+mkdir -p /root/Backups/openclaw
+openclaw backup create --output /root/Backups/openclaw/ --verify
+```
+</CodeGroup>
+
+Copy the exact `.tar.gz` archive printed above to your computer and verify it lists cleanly before removing either resource:
+
+<CodeGroup>
+```sh Shell
+msb copy openclaw:/root/Backups/openclaw/<archive-name>.tar.gz ./<archive-name>.tar.gz
+tar -tzf ./<archive-name>.tar.gz
+```
+</CodeGroup>
+
+Only after the backup is verified outside the sandbox, stop and remove the sandbox and volume (`msb volume rm openclaw-data` permanently deletes your OpenClaw workspace, sessions, and credentials):
+
+<CodeGroup>
+```sh Shell
+msb stop openclaw
+msb rm openclaw
 msb volume rm openclaw-data
 ```
 </CodeGroup>
-
-Clear the token from the host shell:
-
-<CodeGroup>
-```sh macOS & Linux
-unset OPENCLAW_GATEWAY_TOKEN
-```
-
-```powershell Windows
-Remove-Item Env:OPENCLAW_GATEWAY_TOKEN
-```
-</CodeGroup>
-
-Keep `openclaw-data` if you want the configured agent to survive sandbox replacement.
 
 </Step>
 </Steps>
@@ -159,3 +188,6 @@ Keep `openclaw-data` if you want the configured agent to survive sandbox replace
 
 - [OpenClaw getting started](https://docs.openclaw.ai/getting-started)
 - [OpenClaw gateway CLI](https://docs.openclaw.ai/cli/gateway)
+- [OpenClaw backups](https://docs.openclaw.ai/install/backups)
+- [Microsandbox SSH](/sandboxes/ssh)
+- [Microsandbox secrets](/sandboxes/secrets)
