@@ -345,13 +345,9 @@ impl RootedVolumeFs {
             return Ok(());
         }
         if dest_meta.is_file() {
-            // On Unix, apply source permissions before truncating and writing
-            // bytes so a destination we cannot chmod (e.g. a group-writable
-            // file owned by another user) is not emptied on failure, and an
-            // existing looser destination (e.g. 0644 overwritten by 0600) is
-            // never readable under its old mode during or after a failed copy.
             #[cfg(unix)]
-            dest_file.set_permissions(source_meta.permissions())?;
+            prepare_unix_copy_destination(&dest_file, &source_meta, &dest_meta)?;
+            #[cfg(not(unix))]
             dest_file.set_len(0)?;
         }
         #[cfg(target_os = "macos")]
@@ -544,6 +540,55 @@ impl MissingRoot {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn prepare_unix_copy_destination(
+    dest_file: &cap_std::fs::File,
+    source_meta: &cap_std::fs::Metadata,
+    dest_meta: &cap_std::fs::Metadata,
+) -> std::io::Result<()> {
+    use cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
+
+    let source_bits = source_meta.mode() & 0o7777;
+    let dest_bits = dest_meta.mode() & 0o7777;
+    let source_special = source_bits & 0o7000;
+    let adds_special = (source_special & !(dest_bits & 0o7000)) != 0;
+    let mut restricted_bits = if adds_special {
+        // When source adds special bits (S_ISUID/S_ISGID/S_ISVTX), include
+        // them in the pre-truncation fchmod while stripping execute and
+        // group/other bits so OS checks (such as XNU rejecting S_ISGID for an
+        // unowned group) fail before set_len(0) without exposing old contents
+        // or making the old file executable with elevated bits.
+        ((source_bits & dest_bits) & 0o0600) | source_special
+    } else {
+        source_bits & dest_bits
+    };
+    // On XNU (macOS), fchmod only checks WRITE_SECURITY (inode ownership) and
+    // S_ISGID group membership when the requested mode differs from the
+    // inode's current mode. Whenever a post-truncation chmod or special-bit
+    // update will run and restricted_bits equals dest_bits (e.g. 0666 over
+    // 0660, 0644 over 0600, 02755 over 02600, or an ACL-writable 0000 file),
+    // force a real mode transition before set_len(0) without granting read,
+    // execute, or group/other access.
+    if (source_special != 0 || restricted_bits != source_bits) && restricted_bits == dest_bits {
+        if (restricted_bits & 0o0777) != 0 {
+            let clear_bit = 1u32 << (restricted_bits & 0o0777).trailing_zeros();
+            restricted_bits &= !clear_bit;
+        } else {
+            restricted_bits |= 0o0200;
+        }
+    }
+    // Restrict before truncating: verifies fchmod ownership/special-bit rules
+    // before emptying an existing destination, tightens looser modes
+    // immediately, and never widens a private destination while its old
+    // contents are still present.
+    dest_file.set_permissions(Permissions::from_mode(restricted_bits))?;
+    dest_file.set_len(0)?;
+    if restricted_bits != source_bits {
+        dest_file.set_permissions(source_meta.permissions())?;
+    }
+    Ok(())
+}
 
 fn same_open_file(
     _source_meta: &cap_std::fs::Metadata,
@@ -759,6 +804,128 @@ mod tests {
                 .unwrap(),
             b"outside"
         );
+    }
+
+    #[test]
+    fn prepare_unix_copy_destination_never_widens_on_truncation_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let public_src = temp.path().join("public.txt");
+        let private_dst = temp.path().join("private.txt");
+        std::fs::write(&public_src, b"public").unwrap();
+        std::fs::set_permissions(&public_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&private_dst, b"top-secret").unwrap();
+        std::fs::set_permissions(&private_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let root = RootedVolumeFs::open(temp.path()).unwrap();
+        let source_meta = root.dir.metadata("public.txt").unwrap();
+        // Opening read-only lets fchmod succeed while forcing ftruncate(0) to fail.
+        let readonly_dst = root.dir.open("private.txt").unwrap();
+        let dest_meta = readonly_dst.metadata().unwrap();
+
+        let err = prepare_unix_copy_destination(&readonly_dst, &source_meta, &dest_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Widening forces a strictly tighter pre-truncation mode transition
+        // (0600 -> 0400) so XNU checks WRITE_SECURITY before set_len(0) without
+        // exposing private contents.
+        assert_eq!(
+            std::fs::metadata(&private_dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(std::fs::read(&private_dst).unwrap(), b"top-secret");
+        std::fs::set_permissions(&private_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Tightening still happens before truncation fails.
+        let secret_src = temp.path().join("secret.txt");
+        let loose_dst = temp.path().join("loose.txt");
+        std::fs::write(&secret_src, b"secret").unwrap();
+        std::fs::set_permissions(&secret_src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&loose_dst, b"old-public").unwrap();
+        std::fs::set_permissions(&loose_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let secret_meta = root.dir.metadata("secret.txt").unwrap();
+        let readonly_loose = root.dir.open("loose.txt").unwrap();
+        let loose_meta = readonly_loose.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_loose, &secret_meta, &loose_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&loose_dst).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Adding S_ISGID over an executable destination strips execute and
+        // group/other bits before truncation so old contents are never exposed
+        // or executable with elevated bits if truncation fails.
+        let sgid_src = temp.path().join("sgid.txt");
+        let exec_dst = temp.path().join("exec.txt");
+        std::fs::write(&sgid_src, b"sgid").unwrap();
+        std::fs::set_permissions(&sgid_src, std::fs::Permissions::from_mode(0o2755)).unwrap();
+        std::fs::write(&exec_dst, b"old-bin").unwrap();
+        std::fs::set_permissions(&exec_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sgid_meta = root.dir.metadata("sgid.txt").unwrap();
+        let sgid_preserved =
+            (std::fs::metadata(&sgid_src).unwrap().permissions().mode() & 0o2000) != 0;
+        let readonly_exec = root.dir.open("exec.txt").unwrap();
+        let exec_meta = readonly_exec.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_exec, &sgid_meta, &exec_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let exec_after = std::fs::metadata(&exec_dst).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(exec_after & 0o0177, 0);
+        if sgid_preserved {
+            assert_eq!(exec_after, 0o2600);
+        }
+        assert_eq!(std::fs::read(&exec_dst).unwrap(), b"old-bin");
+
+        // Copying an S_ISGID source over an existing S_ISGID destination (02600)
+        // must still force a mode transition before truncation (02600 -> 02400)
+        // so XNU evaluates S_ISGID group membership before set_len(0).
+        let existing_sgid_dst = temp.path().join("existing-sgid.txt");
+        std::fs::write(&existing_sgid_dst, b"keep-sgid").unwrap();
+        std::fs::set_permissions(&existing_sgid_dst, std::fs::Permissions::from_mode(0o2600))
+            .unwrap();
+        let readonly_sgid = root.dir.open("existing-sgid.txt").unwrap();
+        let existing_sgid_meta = readonly_sgid.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_sgid, &sgid_meta, &existing_sgid_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        if sgid_preserved {
+            assert_eq!(
+                std::fs::metadata(&existing_sgid_dst)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o2400
+            );
+        }
+        assert_eq!(std::fs::read(&existing_sgid_dst).unwrap(), b"keep-sgid");
+
+        // Widening a 0000 destination (e.g. ACL-writable) forces a 0000 -> 0200
+        // owner-write-only transition before truncation without granting read,
+        // execute, or group/other bits.
+        let zero_dst = temp.path().join("zero-mode.txt");
+        std::fs::write(&zero_dst, b"zero-secret").unwrap();
+        let readonly_zero = root.dir.open("zero-mode.txt").unwrap();
+        std::fs::set_permissions(&zero_dst, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let zero_meta = readonly_zero.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_zero, &source_meta, &zero_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&zero_dst).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+        std::fs::set_permissions(&zero_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&zero_dst).unwrap(), b"zero-secret");
     }
 }
 

@@ -673,10 +673,12 @@ func (fs *VolumeFs) twoPath(ctx context.Context, op, src, dst string) error {
 		target = fs.root
 	}
 	args := map[string]any{
-		"path":       src,
-		"dst":        dst,
-		"clean_path": filepath.Clean(src),
-		"clean_dst":  filepath.Clean(dst),
+		"path": src,
+		"dst":  dst,
+	}
+	if fs.root != "" {
+		args["clean_path"] = filepath.Clean(src)
+		args["clean_dst"] = filepath.Clean(dst)
 	}
 	var err error
 	if fs.resource != nil {

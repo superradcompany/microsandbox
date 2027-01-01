@@ -1339,6 +1339,27 @@ mod tests {
                 std::fs::metadata(&open_dst).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+
+            // Overwriting a 0600 private destination with a 0644 source replaces
+            // contents and widens to 0644 only after truncating.
+            let public_src = root.join("wide-src.txt");
+            let private_dst = root.join("narrow-dst.txt");
+            std::fs::write(&public_src, b"public").unwrap();
+            std::fs::set_permissions(&public_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(&private_dst, b"private").unwrap();
+            std::fs::set_permissions(&private_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+            local::copy(&backend, "vol", "wide-src.txt", "narrow-dst.txt")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&private_dst).unwrap(), b"public");
+            assert_eq!(
+                std::fs::metadata(&private_dst)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
         }
 
         #[cfg(target_os = "macos")]
