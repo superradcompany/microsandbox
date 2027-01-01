@@ -93,6 +93,12 @@ impl GlobalConfig {
             ));
         }
 
+        if cfg!(not(windows)) && self.runtime.share_elevated_sandboxes {
+            return Err(MicrosandboxError::InvalidConfig(
+                "runtime.share_elevated_sandboxes is supported only on Windows hosts".into(),
+            ));
+        }
+
         if let Some(limit) = self.runtime.patches.max_concurrent_batches
             && limit.get() > Semaphore::MAX_PERMITS
         {
@@ -1143,6 +1149,35 @@ mod tests {
                 #[cfg(not(target_os = "linux"))]
                 assert!(result.err().unwrap().to_string().contains(expected_error));
             }
+        }
+    }
+
+    #[test]
+    fn local_preparation_accepts_elevated_sandbox_sharing_only_on_windows() {
+        let json = r#"{"runtime":{"share_elevated_sandboxes":true}}"#;
+        for (user, managed) in [(json, "{}"), ("{}", json)] {
+            let layers = BackendConfig::new(
+                serde_json::from_str(user).unwrap(),
+                serde_json::from_str(managed).unwrap(),
+            );
+            let result = layers.prepare_for_local_backend(Default::default());
+
+            #[cfg(windows)]
+            assert!(
+                result
+                    .unwrap()
+                    .resolved_config()
+                    .runtime
+                    .share_elevated_sandboxes
+            );
+            #[cfg(not(windows))]
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("runtime.share_elevated_sandboxes is supported only on Windows")
+            );
         }
     }
 

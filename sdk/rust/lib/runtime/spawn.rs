@@ -3285,7 +3285,7 @@ mod tests {
         volume::VolumeKind,
     };
     use crate::{
-        MicrosandboxError, MicrosandboxResult, SandboxConfigPatch,
+        MicrosandboxResult, SandboxConfigPatch,
         config::{GlobalConfigPatch, layers::BackendConfig},
         context::ContextSelectionSource,
     };
@@ -4392,7 +4392,8 @@ mod tests {
     /// The launch carries the opt-in exactly when the setting is on and the launcher is the
     /// elevated half of a split token, asks the launcher only when the setting is on, and
     /// fails when the launcher cannot tell. The launcher's elevation is injected, since
-    /// GitHub's runners are not split tokens.
+    /// GitHub's runners are not split tokens. Other hosts reject the setting at config load.
+    #[cfg(windows)]
     #[tokio::test]
     async fn launch_carries_the_elevated_sandbox_sharing_opt_in() {
         let config = SandboxBuilder::new("test")
@@ -4425,6 +4426,7 @@ mod tests {
 
     /// With the setting on, a launcher that cannot read its own token fails the launch
     /// instead of silently dropping the opt-in.
+    #[cfg(windows)]
     #[tokio::test]
     async fn launch_fails_when_the_launcher_cannot_tell_whether_it_can_share() {
         let config = SandboxBuilder::new("test")
@@ -4436,7 +4438,7 @@ mod tests {
             serde_json::from_str(r#"{"runtime":{"share_elevated_sandboxes":true}}"#).unwrap();
 
         let error = try_render_launch_on(&test_local_backend_with(opted_in), &config, || {
-            Err(MicrosandboxError::Runtime("injected".into()))
+            Err(crate::MicrosandboxError::Runtime("injected".into()))
         })
         .unwrap_err();
 

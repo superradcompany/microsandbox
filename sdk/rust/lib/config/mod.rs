@@ -479,7 +479,7 @@ pub struct RuntimeConfig {
     /// On Windows, let non-elevated runs in the same sign-in session reach sandboxes that an
     /// elevated (administrator) run starts: they can connect to, exec in and stop them. Off
     /// keeps the UAC boundary, and a non-elevated run gets an access-denied error explaining
-    /// it.
+    /// it. Windows only; other hosts reject it.
     pub share_elevated_sandboxes: bool,
 }
 
