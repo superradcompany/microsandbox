@@ -791,6 +791,27 @@ pub(crate) async fn validate_runtime_config(
     config: &SandboxConfig,
     global: &GlobalConfig,
 ) -> MicrosandboxResult<()> {
+    #[cfg(windows)]
+    let requires_rotation = WindowsLogRotation::configured()? == WindowsLogRotation::Required;
+    #[cfg(not(windows))]
+    let requires_rotation = false;
+    validate_config(config, global, requires_rotation).await
+}
+
+/// Recovery and saved edits still need storage and configuration checks, but
+/// they do not start a VM or consume the launcher's log rotation setting.
+pub(crate) async fn validate_offline_config(
+    config: &SandboxConfig,
+    global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    validate_config(config, global, false).await
+}
+
+async fn validate_config(
+    config: &SandboxConfig,
+    global: &GlobalConfig,
+    requires_rotation: bool,
+) -> MicrosandboxResult<()> {
     #[cfg(feature = "net")]
     let network = config.local_network_config()?;
     #[cfg(feature = "net")]
@@ -798,10 +819,6 @@ pub(crate) async fn validate_runtime_config(
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
-    #[cfg(windows)]
-    let requires_rotation = WindowsLogRotation::configured()? == WindowsLogRotation::Required;
-    #[cfg(not(windows))]
-    let requires_rotation = false;
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
     let needs_runtime = needs_guard || requires_rotation;
     let runtime = match crate::setup::resolve_runtime(global) {
@@ -2718,8 +2735,19 @@ mod tests {
         let file = File::open(&canonical).unwrap();
         let mut legacy = all_capabilities();
         legacy.windows_runtime_log_rotation = false;
+        // Offline admission also validates the saved launch contract. Seed
+        // both caches so this fixture never needs to execute the dummy file.
+        CONTRACTS.lock().await.insert(
+            canonical.clone(),
+            CachedContract {
+                identity: FileIdentity::capture(&file).unwrap(),
+                contract: LaunchContract::from_capabilities(&Version::new(0, 8, 7), &legacy)
+                    .unwrap(),
+                _file: file.try_clone().unwrap(),
+            },
+        );
         CAPABILITIES.lock().await.insert(
-            canonical,
+            canonical.clone(),
             CachedCapabilities {
                 identity: FileIdentity::capture(&file).unwrap(),
                 capabilities: Arc::new(legacy),
@@ -2733,11 +2761,21 @@ mod tests {
         };
         global.paths.msb = Some(msb);
         global.paths.libkrunfw = Some(library);
+        let expected = if std::env::var("MSB_WINDOWS_RUNTIME_LOG_ROTATION").unwrap() == "1" {
+            "Windows runtime log rotation"
+        } else {
+            "MSB_WINDOWS_RUNTIME_LOG_ROTATION must be 0 or 1"
+        };
+        let mut config = SandboxConfig::default();
+        let name = "restart-rotation";
+        config.spec.name = name.into();
+        validate_offline_config(&config, &global).await.unwrap();
+        let error = validate_runtime_config(&config, &global).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        CONTRACTS.lock().await.remove(&canonical);
+
         let local = Arc::new(crate::test_support::local_backend(global));
         let db = local.db().await.unwrap();
-        let name = "restart-rotation";
-        let mut config = SandboxConfig::default();
-        config.spec.name = name.into();
         let id = sandbox::Entity::insert(sandbox::ActiveModel {
             name: Set(name.into()),
             status: Set(SandboxStatus::Running),
@@ -2770,11 +2808,6 @@ mod tests {
 
         let record = local.sandbox_ops().get(local.clone(), name).await.unwrap();
         assert_eq!(record.status_snapshot(), SandboxStatus::Running);
-        let expected = if std::env::var("MSB_WINDOWS_RUNTIME_LOG_ROTATION").unwrap() == "1" {
-            "Windows runtime log rotation"
-        } else {
-            "MSB_WINDOWS_RUNTIME_LOG_ROTATION must be 0 or 1"
-        };
         for force in [false, true] {
             let result = record
                 .restart_with(RestartOptions {
@@ -2850,15 +2883,18 @@ mod tests {
                     },
                 );
 
-                let result = validate_runtime_config(config, &global).await;
-
-                let refused = result
-                    .as_ref()
-                    .is_err_and(|error| error.to_string().contains(refusal));
-                assert_eq!(
-                    refused, !advertised,
-                    "{field} advertised {advertised}: {result:?}"
-                );
+                for result in [
+                    validate_runtime_config(config, &global).await,
+                    validate_offline_config(config, &global).await,
+                ] {
+                    let refused = result
+                        .as_ref()
+                        .is_err_and(|error| error.to_string().contains(refusal));
+                    assert_eq!(
+                        refused, !advertised,
+                        "{field} advertised {advertised}: {result:?}"
+                    );
+                }
             }
         }
     }

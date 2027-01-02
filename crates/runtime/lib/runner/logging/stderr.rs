@@ -208,16 +208,23 @@ pub(crate) fn capture(
     configuration: Option<&Value>,
 ) -> io::Result<()> {
     let directory = std::path::absolute(directory)?;
-    let (reader, writer) = io::pipe()?;
-    let mut marker = rand::random::<Marker>();
-    marker[0] = 0xff;
-
     let limit = if rotate_runtime_log {
         MAX_FILE_BYTES
     } else {
         u64::MAX
     };
     let log = RotatingLog::new(&directory, "runtime", limit).ok();
+    // Windows already has a usable stderr from the launcher or caller.
+    // Leave it intact for startup errors if the text file cannot be opened.
+    #[cfg(windows)]
+    if log.is_none() {
+        return Ok(());
+    }
+
+    let (reader, writer) = io::pipe()?;
+    let mut marker = rand::random::<Marker>();
+    marker[0] = 0xff;
+
     let capture = Arc::new(Capture {
         marker,
         snapshot: Mutex::new(LabelSnapshot::new(
@@ -641,6 +648,39 @@ mod tests {
                 usize::from(!block_publication)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_startup_errors_reach_stderr_when_the_log_directory_is_unavailable() {
+        if let Some(directory) = std::env::var_os("MSB_TEST_UNAVAILABLE_LOG_DIR") {
+            let directory = Path::new(&directory);
+            install_tracing();
+            capture(directory, true, 1, "startup", "boot_test", None).unwrap();
+            let error = RuntimeError::Custom("startup fixture failed".into());
+            progress::report_startup_error(directory, &error);
+            std::process::exit(1);
+        }
+
+        // A regular file blocks both runtime.log and boot-error.json even
+        // when this test runs with elevated permissions.
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("logs");
+        fs::write(&directory, b"occupied").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "windows_startup_errors_reach_stderr_when_the_log_directory_is_unavailable",
+                "--nocapture",
+            ])
+            .env("MSB_TEST_UNAVAILABLE_LOG_DIR", &directory)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains("failed to write boot-error.json"), "{text}");
+        assert_eq!(text.matches("startup fixture failed").count(), 1, "{text}");
+        assert_eq!(fs::read(directory).unwrap(), b"occupied");
     }
 
     #[test]
