@@ -181,6 +181,12 @@ impl RestoreBuilder {
         self
     }
 
+    /// Remove the restored sandbox when it stops. Defaults to false.
+    pub fn ephemeral(mut self, ephemeral: bool) -> Self {
+        self.inner = self.inner.ephemeral(ephemeral);
+        self
+    }
+
     /// Default guest working directory for new commands, including after full resume.
     pub fn workdir(mut self, path: impl Into<String>) -> Self {
         self.inner = self.inner.workdir(path);

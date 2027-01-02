@@ -907,6 +907,8 @@ export declare class RestoreBuilder {
   security(profile: 'default' | 'restricted'): this
   /** Explicit wall-clock policy; omission preserves the snapshot/default policy. */
   guestClock(policy: string): this
+  /** Remove the restored sandbox when it stops. Defaults to false. */
+  ephemeral(ephemeral: boolean): this
   /** Apply the destination host's maximum runtime in seconds; zero expires immediately. */
   maxDurationSeconds(secs: number): this
   /** Apply the destination host's idle timeout in seconds; zero expires immediately. */

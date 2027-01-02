@@ -67,6 +67,7 @@ describe("native Sandbox lifecycle contract", () => {
 
   it("exposes narrow destination controls on the dedicated restore builder", () => {
     const builder = new napi.RestoreBuilder("snapshot").name("destination");
+    expect(builder.ephemeral(true).ephemeral(false)).toBe(builder);
     expect(builder.cpus(2).memory(512).maxTcpConnections(0).maxUdpConnections(7).disableNetwork()
       .security("default").maxDurationSeconds(0).idleTimeoutSeconds(0)).toBe(builder);
     expect(builder.maxConnections(64).maxUdpConnections(0)).toBe(builder);

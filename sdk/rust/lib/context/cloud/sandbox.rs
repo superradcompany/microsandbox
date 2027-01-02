@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 
-use super::{RemoteContext, snapshot::cloud_reference};
+use super::{RemoteContext, http::CloudLaunch, snapshot::cloud_reference};
 use crate::context::{
     Context,
     sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
@@ -151,57 +151,84 @@ struct CloudSpecLifecycleProjection {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl CloudLaunch {
+    fn into_sandbox(
+        self,
+        backend: Arc<dyn Context>,
+        config: SandboxConfig,
+        start: bool,
+    ) -> MicrosandboxResult<Sandbox> {
+        if start {
+            ensure_cloud_sandbox_ready(&self.sandbox)?;
+        }
+        Ok(self.bind(backend, config))
+    }
+
+    fn bind(self, backend: Arc<dyn Context>, config: SandboxConfig) -> Sandbox {
+        let sandbox = Sandbox::from_cloud(backend, self.sandbox, config);
+        if let Some(cloud) = sandbox.backend().as_cloud()
+            && let Some(identity) = &cloud.agent_identity
+        {
+            identity.install_ticket(self.generation, self.ticket);
+        }
+        sandbox
+    }
+}
+
 impl RemoteContext {
     /// Stop the captured cloud identity and observe completion, including ephemeral deletion.
-    pub(crate) async fn stop_complete(&self, id: &str) -> MicrosandboxResult<()> {
-        let current = self.get_sandbox_by_id(id).await?;
-        let unrecognized_status = || {
-            MicrosandboxError::Runtime(format!(
-                "cloud sandbox {:?} reported a status this SDK does not recognize; upgrade the SDK",
-                current.name
-            ))
+    pub(crate) async fn stop_complete(
+        &self,
+        id: &str,
+        known_ephemeral: bool,
+    ) -> MicrosandboxResult<()> {
+        let (mut observed, rejection) = match self.stop_sandbox_by_id(id, true).await {
+            Ok(current) => (current, None),
+            // Older providers reject a duplicate stop. Observe the same ID without
+            // resubmitting the request or waiting for a different run to finish.
+            Err(error @ MicrosandboxError::CloudHttp { status: 409, .. })
+                if is_cloud_code(&error, "invalid_state_transition") =>
+            {
+                match self.get_sandbox_by_id(id).await {
+                    Ok(current) => (current, Some(error)),
+                    Err(MicrosandboxError::SandboxNotFound(_)) if known_ephemeral => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
         };
-        match current.status {
-            CloudSandboxStatus::Stopped | CloudSandboxStatus::Failed => return Ok(()),
-            // A stop is already in flight. Poll it without submitting a duplicate.
-            CloudSandboxStatus::Stopping | CloudSandboxStatus::SavingState => {}
-            CloudSandboxStatus::Created
-            | CloudSandboxStatus::Starting
-            | CloudSandboxStatus::Running
-            | CloudSandboxStatus::TemporarilyUnavailable
-            | CloudSandboxStatus::RecoveryDecisionRequired => {
-                self.stop_sandbox_by_id(id).await?;
-            }
-            CloudSandboxStatus::Unknown => return Err(unrecognized_status()),
-            _ => return Err(unrecognized_status()),
-        }
+        let ephemeral = observed.ephemeral;
         loop {
-            match self.get_sandbox_by_id(id).await {
-                Ok(observed) => match observed.status {
-                    CloudSandboxStatus::Stopped | CloudSandboxStatus::Failed => return Ok(()),
-                    CloudSandboxStatus::RecoveryDecisionRequired => {
-                        return Err(MicrosandboxError::Runtime(format!(
-                            "cloud sandbox {:?} needs a recovery decision before it can stop",
-                            current.name
-                        )));
-                    }
-                    CloudSandboxStatus::Unknown => return Err(unrecognized_status()),
-                    CloudSandboxStatus::Created
-                    | CloudSandboxStatus::Starting
-                    | CloudSandboxStatus::Running
-                    | CloudSandboxStatus::Stopping
-                    | CloudSandboxStatus::SavingState
-                    | CloudSandboxStatus::TemporarilyUnavailable => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    _ => return Err(unrecognized_status()),
-                },
-                // Only disappearance after a successful stop of a confirmed ephemeral
-                // sandbox is completion. Missing persistent sandboxes and failed stop
-                // requests still surface their errors, and a reused name is never followed.
-                Err(MicrosandboxError::SandboxNotFound(_)) if current.ephemeral => return Ok(()),
-                Err(error) => return Err(error),
+            match observed.status {
+                CloudSandboxStatus::Stopped | CloudSandboxStatus::Failed => return Ok(()),
+                CloudSandboxStatus::Stopping | CloudSandboxStatus::SavingState => {}
+                _ if let Some(error) = rejection => return Err(error),
+                CloudSandboxStatus::RecoveryDecisionRequired => {
+                    return Err(MicrosandboxError::Runtime(format!(
+                        "cloud sandbox {:?} needs a recovery decision before it can stop",
+                        observed.name
+                    )));
+                }
+                CloudSandboxStatus::Created
+                | CloudSandboxStatus::Starting
+                | CloudSandboxStatus::Running
+                | CloudSandboxStatus::TemporarilyUnavailable => {}
+                _ => {
+                    return Err(MicrosandboxError::Runtime(format!(
+                        "cloud sandbox {:?} reported a status this SDK does not recognize; upgrade the SDK",
+                        observed.name
+                    )));
+                }
             }
+
+            // The stop was accepted or already in progress. A confirmed ephemeral
+            // sandbox can disappear before the next observation.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            observed = match self.get_sandbox_by_id(id).await {
+                Ok(current) => current,
+                Err(MicrosandboxError::SandboxNotFound(_)) if ephemeral => return Ok(()),
+                Err(error) => return Err(error),
+            };
         }
     }
 
@@ -213,12 +240,9 @@ impl RemoteContext {
         start: bool,
     ) -> MicrosandboxResult<Sandbox> {
         let (req, config) = self.build_create_request(builder).await?;
-        let cloud = self.create_sandbox(&req, start).await?;
-        if start {
-            ensure_cloud_sandbox_ready(&cloud)?;
-        }
-
-        Ok(Sandbox::from_cloud(backend, cloud, config))
+        self.create_sandbox(&req, start)
+            .await?
+            .into_sandbox(backend, config, start)
     }
 
     /// Resolve the request body and runtime config for a cloud create.
@@ -323,7 +347,7 @@ impl RemoteContext {
         }
 
         let id = cloud_identity(identity.clone())?;
-        let cloud = self
+        let launch = self
             .restart_sandbox_by_id(&id, options.force, timeout_secs)
             .await
             .map_err(|error| match error {
@@ -336,10 +360,10 @@ impl RemoteContext {
                 }
                 error => error,
             })?;
-        ensure_cloud_sandbox_ready(&cloud)?;
+        ensure_cloud_sandbox_ready(&launch.sandbox)?;
 
-        let config = sandbox_config_from_cloud(&cloud)?;
-        Ok(Sandbox::from_cloud(backend, cloud, config))
+        let config = sandbox_config_from_cloud(&launch.sandbox)?;
+        Ok(launch.bind(backend, config))
     }
 }
 
@@ -383,9 +407,9 @@ impl SandboxOps for RemoteContext {
         Box::pin(async move {
             let current = RemoteContext::get_sandbox(self, name).await?;
             let config = sandbox_config_from_cloud(&current)?;
-            let cloud = RemoteContext::start_sandbox(self, name).await?;
-            ensure_cloud_sandbox_ready(&cloud)?;
-            Ok(Sandbox::from_cloud(backend, cloud, config))
+            self.start_sandbox_by_name(name)
+                .await?
+                .into_sandbox(backend, config, true)
         })
     }
 
@@ -396,13 +420,7 @@ impl SandboxOps for RemoteContext {
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         // Cloud start is detached by definition — the sandbox keeps running
         // after this process exits. Same code path as `start`.
-        Box::pin(async move {
-            let current = RemoteContext::get_sandbox(self, name).await?;
-            let config = sandbox_config_from_cloud(&current)?;
-            let cloud = RemoteContext::start_sandbox(self, name).await?;
-            ensure_cloud_sandbox_ready(&cloud)?;
-            Ok(Sandbox::from_cloud(backend, cloud, config))
-        })
+        self.start(backend, name)
     }
 
     fn start_identified<'a>(
@@ -415,9 +433,9 @@ impl SandboxOps for RemoteContext {
             let id = cloud_identity(identity)?;
             let current = RemoteContext::get_sandbox_by_id(self, &id).await?;
             let config = sandbox_config_from_cloud(&current)?;
-            let cloud = RemoteContext::start_sandbox_by_id(self, &id).await?;
-            ensure_cloud_sandbox_ready(&cloud)?;
-            Ok(Sandbox::from_cloud(backend, cloud, config))
+            self.start_sandbox_by_id(&id)
+                .await?
+                .into_sandbox(backend, config, true)
         })
     }
 
@@ -501,7 +519,7 @@ impl SandboxOps for RemoteContext {
         identity: SandboxIdentity,
     ) -> BoxFuture<'a, MicrosandboxResult<()>> {
         Box::pin(async move {
-            RemoteContext::stop_sandbox_by_id(self, &cloud_identity(identity)?).await?;
+            RemoteContext::stop_sandbox_by_id(self, &cloud_identity(identity)?, false).await?;
             Ok(())
         })
     }
@@ -2321,6 +2339,47 @@ mod tests {
 
         assert!(json.get("slug").is_none());
         assert!(json.get("registry").is_none());
+    }
+
+    #[tokio::test]
+    async fn cloud_disk_snapshot_restore_preserves_ephemeral_policy() {
+        use crate::test_support::fake_server::{FakeServer, respond};
+
+        for ephemeral in [None, Some(true), Some(false)] {
+            let mut fixture: serde_json::Value =
+                serde_json::from_str(CLOUD_SANDBOX_RESPONSE_FIXTURE).unwrap();
+            let expected = ephemeral.unwrap_or(false);
+            fixture["name"] = "restored".into();
+            fixture["ephemeral"] = expected.into();
+            fixture["spec"]["lifecycle"]["ephemeral"] = expected.into();
+            let server = FakeServer::scripted(vec![respond(201, None, &fixture.to_string())]).await;
+            let mut builder = server
+                .backend()
+                .sandboxes()
+                .restore_ref(SnapshotReference::id(
+                    "00000000-0000-0000-0000-000000000301",
+                ))
+                .name("restored");
+            if let Some(value) = ephemeral {
+                builder = builder.ephemeral(value);
+            }
+            let sandbox = builder.restore().await.unwrap();
+            assert_eq!(
+                sandbox
+                    .prepared_runtime()
+                    .unwrap()
+                    .config
+                    .spec
+                    .lifecycle
+                    .ephemeral,
+                expected
+            );
+
+            let request = server.only_request();
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(body["source"], "disk_snapshot");
+            assert_eq!(body["lifecycle"]["ephemeral"], expected);
+        }
     }
 
     #[test]

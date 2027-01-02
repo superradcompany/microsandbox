@@ -1104,6 +1104,14 @@ Cross-version behavior: no SQLite migration, launch JSON change, or agent protoc
 
 `--dry-run` previews eligible rows (including `Starting` and replacement skips) without modifying catalog rows, permissions, or secret stores (SQLite may create temporary `-shm`/`-wal` read-lock sidecars on WAL-mode catalogs). Non-dry-run migrations automatically compact the catalog (`VACUUM` followed by `PRAGMA wal_checkpoint(TRUNCATE)`) to reclaim historical pages from `msb.db` and `msb.db-wal`; if an active reader blocks compaction while sandboxes are running, row migrations stay committed and the report sets `compacted: false` with a warning so re-running `msb secret migrate` after stopping sandboxes finishes compaction. Rewriting or compacting the live catalog does not alter external backups, filesystem snapshots, or previously exported artifacts. Converted rows carry standard `kind: "store"` references and remain subject to the `<= 0.8.4` downgrade refusal above. `msb secret migrate` requires a local context and rejects cloud contexts; `msb secret set`, `msb secret remove`, and `msb doctor`'s read-only legacy-secret advisory (resolving the configured local home without repairing file permissions) remain context-independent. Missing-reference lookups stay fail-closed and hint if the reference exists in the alternate host store.
 
+## Remote sandbox lifecycle and restore options
+
+The SDK requests an optional agent ticket on remote restart and on create or start when waiting for the sandbox to run. The bound handle sends the ticket at most once alongside bearer authentication. Start, restart and stop discard the previous ticket and prevent earlier launch responses from installing a ticket on the same bound handle. The SDK evicts unused tickets after ten seconds. Older servers can ignore the request header.
+
+Stop completion requests `wait_for=stopped`, retries without the query on HTTP 400 and polls by ID for nonterminal responses. On HTTP 409 `invalid_state_transition`, the SDK checks the same ID for a completed or ongoing shutdown. Other conflicts, including superseded runs, remain errors. For ephemeral sandboxes, destroy accepts a missing destination on refresh after observing `stopping` or `saving_state`, or on removal after a successful stop.
+
+Restore uses the existing destination lifecycle policy. Omission preserves the default. Go checks the native library's `restore_boot_options` for explicit `ephemeral` values, and Node checks for the native setter. No snapshot, launch or guest protocol format changes.
+
 ## Remote snapshot groups and restore disk sizing
 
 Remote snapshot requests add optional `group` on `CloudSnapshotSpec`, optional `sandbox_id` for group appends, optional `disk_size_mib` on `CloudSandboxResources`, and `/snapshot-groups` endpoints. Flat captures still send `sandbox_id` and omit `group`. Default restores omit `disk_size_mib`. Older servers keep handling both unchanged.

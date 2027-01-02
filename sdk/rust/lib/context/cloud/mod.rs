@@ -84,7 +84,7 @@ fn default_user_agent() -> String {
 pub struct RemoteContext {
     inner: Arc<RemoteContextInner>,
     // A resource-bound view must keep the original ID when a name is reused.
-    agent_identity: Option<(String, String)>,
+    agent_identity: Option<Arc<agent::AgentIdentity>>,
 }
 
 #[derive(Clone)]

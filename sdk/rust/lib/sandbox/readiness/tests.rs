@@ -598,12 +598,6 @@ async fn config_returns_fresh_typed_remote_observations_without_preparation() {
 async fn remote_stop_waits_through_checkpoint_save() {
     let (context, server) = provider(vec![
         (
-            "GET",
-            "/v1/sandboxes/original",
-            200,
-            sandbox("original", "running"),
-        ),
-        (
             "POST",
             "/v1/sandboxes/original/stop",
             200,
@@ -633,16 +627,22 @@ async fn remote_stop_waits_through_checkpoint_save() {
     context
         .as_cloud()
         .unwrap()
-        .stop_complete("original")
+        .stop_complete("original", false)
         .await
         .unwrap();
     server.await.unwrap();
 }
 
 #[tokio::test]
-async fn remote_stop_observes_in_progress_shutdown_without_resubmitting_stop() {
+async fn remote_stop_polls_in_progress_shutdown_without_resubmitting_stop() {
     for status in ["stopping", "saving_state"] {
         let (context, server) = provider(vec![
+            (
+                "POST",
+                "/v1/sandboxes/original/stop",
+                409,
+                json!({"error":{"code":"invalid_state_transition","message":"already stopping"}}),
+            ),
             (
                 "GET",
                 "/v1/sandboxes/original",
@@ -660,7 +660,7 @@ async fn remote_stop_observes_in_progress_shutdown_without_resubmitting_stop() {
         context
             .as_cloud()
             .unwrap()
-            .stop_complete("original")
+            .stop_complete("original", false)
             .await
             .unwrap();
         server.await.unwrap();
@@ -671,8 +671,8 @@ async fn remote_stop_observes_in_progress_shutdown_without_resubmitting_stop() {
 async fn remote_save_failure_propagates_without_inventing_completion() {
     let (context, server) = provider(vec![
         (
-            "GET",
-            "/v1/sandboxes/original",
+            "POST",
+            "/v1/sandboxes/original/stop",
             200,
             sandbox("original", "saving_state"),
         ),
@@ -688,7 +688,7 @@ async fn remote_save_failure_propagates_without_inventing_completion() {
         context
             .as_cloud()
             .unwrap()
-            .stop_complete("original")
+            .stop_complete("original", false)
             .await
             .is_err()
     );

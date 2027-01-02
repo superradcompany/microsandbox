@@ -59,6 +59,8 @@ type RestoreConfig struct {
 	DNSRebindProtection *bool
 	// Explicit guest security requires disk scope or SnapshotDiskOnly.
 	SecurityProfile SecurityProfile
+	// Ephemeral removes the restored sandbox when it stops. Nil keeps the default.
+	Ephemeral *bool
 	// Nil omits a lifetime override; explicit zero requests immediate expiry.
 	MaxDuration *time.Duration
 	IdleTimeout *time.Duration
@@ -285,6 +287,11 @@ func WithRestoreSecurityProfile(profile SecurityProfile) RestoreOption {
 	return func(o *RestoreConfig) { o.SecurityProfile = profile }
 }
 
+// WithRestoreEphemeral controls whether the restored sandbox is removed when it stops.
+func WithRestoreEphemeral(ephemeral bool) RestoreOption {
+	return func(o *RestoreConfig) { o.Ephemeral = &ephemeral }
+}
+
 // WithRestoreMaxDuration sets the destination runtime limit in whole seconds. Zero requests immediate expiry.
 func WithRestoreMaxDuration(duration time.Duration) RestoreOption {
 	return func(o *RestoreConfig) { o.MaxDuration = &duration }
@@ -373,6 +380,7 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		DisableNetwork:      config.DisableNetwork,
 		DNSRebindProtection: config.DNSRebindProtection,
 		SecurityProfile:     string(config.SecurityProfile),
+		Ephemeral:           config.Ephemeral,
 		GuestClock:          string(config.GuestClock),
 		MaxDurationSecs:     seconds(config.MaxDuration), IdleTimeoutSecs: seconds(config.IdleTimeout),
 		// Keep the native wire spelling stable across SDK/runtime versions.

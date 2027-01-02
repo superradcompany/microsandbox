@@ -14,8 +14,9 @@ impl Sandbox {
     pub(crate) fn from_cloud(
         backend: Arc<dyn crate::context::Context>,
         cloud: crate::context::CloudCreateSandboxResponse,
-        config: SandboxConfig,
+        mut config: SandboxConfig,
     ) -> Self {
+        config.spec.lifecycle.ephemeral = cloud.ephemeral;
         let confirmed_running = cloud.status == microsandbox_types::CloudSandboxStatus::Running;
         let state = crate::context::SandboxRemoteState {
             id: cloud.id,

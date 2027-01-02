@@ -35,6 +35,7 @@ type RestoreOptions struct {
 	DisableNetwork              bool                  `json:"disable_network,omitempty"`
 	GuestClock                  string                `json:"guest_clock,omitempty"`
 	SecurityProfile             string                `json:"security_profile,omitempty"`
+	Ephemeral                   *bool                 `json:"ephemeral,omitempty"`
 	MaxDurationSecs             *uint64               `json:"max_duration_secs,omitempty"`
 	IdleTimeoutSecs             *uint64               `json:"idle_timeout_secs,omitempty"`
 	CreationProgress            uint64                `json:"creation_progress,omitempty"`
@@ -97,6 +98,9 @@ func CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error 
 
 func (library *Library) CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error {
 	var requested []string
+	if options.Ephemeral != nil {
+		requested = append(requested, "ephemeral")
+	}
 	if options.PullPolicy != "" {
 		requested = append(requested, "pull_policy")
 	}

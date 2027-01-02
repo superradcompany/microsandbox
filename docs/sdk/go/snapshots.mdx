@@ -1395,6 +1395,10 @@ Restore rejects missing external filesystems (and, for full restore, additional 
     <div className="msb-param-desc">Guest security profile. Disk boot only, including an explicit default profile.</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>WithRestoreEphemeral</code></div>
+    <div className="msb-param-desc">Set to <code>true</code> to remove the restored sandbox when it stops. By default the sandbox persists. The source snapshot is unchanged.</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>WithRestoreMaxDuration, WithRestoreIdleTimeout</code></div>
     <div className="msb-param-desc">Lifetime and idle limits. Omitted means unlimited; zero expires immediately.</div>
   </div>

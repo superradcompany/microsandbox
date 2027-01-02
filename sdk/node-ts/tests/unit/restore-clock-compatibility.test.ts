@@ -65,6 +65,13 @@ describe("restore resource ceiling capabilities", () => {
 
 
 describe("restore destination policy capabilities", () => {
+  it("refuses explicit ephemeral restore on an older addon", () => {
+    delete native.ephemeral;
+    const builder = Sandbox.restore("saved");
+    expect(() => builder.ephemeral(true)).toThrow(UnsupportedError);
+    expect(typeof builder.restore).toBe("function");
+  });
+
   for (const option of ["label", "labels", "workdir", "shell", "entrypoint", "cmd", "env", "envs", "proxy", "pullPolicy"] as const) {
     it(`refuses missing ${option} before dispatch and preserves recognized setters`, () => {
       delete native[option];
