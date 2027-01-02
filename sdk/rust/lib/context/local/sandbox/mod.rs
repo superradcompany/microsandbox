@@ -35,6 +35,7 @@ use microsandbox_db::{
 use microsandbox_image::{Digest, GlobalCache};
 #[cfg(unix)]
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -47,6 +48,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, Term
 
 use self::inventory::{RuntimeInspection, SandboxInventoryRow};
 use super::{LocalContext, creation};
+use crate::context::local::control_lookup::visible_run_pid;
 use crate::context::local::creation::CreationStorage;
 use crate::context::local::volume::named_volume_mount_names;
 use crate::context::{
@@ -783,7 +785,13 @@ impl LocalContext {
             transition_owned,
         )
         .await?;
-        let run = Self::load_active_run(pools.read(), model.id).await?;
+        let lifecycle = lifecycle_lock_path(&self.config().run_dir(), name);
+        let run = Self::load_active_run(pools.read(), model.id)
+            .await?
+            .map(|mut run| {
+                run.pid = run.pid.map(|pid| visible_run_pid(&lifecycle, run.id, pid));
+                run
+            });
         Ok((
             model,
             run.filter(|run| run.pid.is_some_and(Self::pid_is_alive)),
@@ -1536,7 +1544,7 @@ impl LocalContext {
     ) -> MicrosandboxResult<bool> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let lock = microsandbox_runtime::ipc::lifecycle_lock_path(run_dir, name);
+            let lock = lifecycle_lock_path(run_dir, name);
             match signals::capture_run_exit(run, &lock) {
                 Ok(Some(observer)) => {
                     if !observer.has_exited()? {
