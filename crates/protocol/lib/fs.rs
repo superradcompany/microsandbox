@@ -17,6 +17,9 @@ pub const FS_CHUNK_SIZE: usize = 3 * 1024 * 1024;
 /// (`core.fs.read_file` and `core.fs.write_file`).
 pub const FS_INLINE_MAX_BYTES: usize = 256 * 1024;
 
+/// Generation that introduced the typed error fields of [`FsResponse`].
+pub const FS_ERROR_CODES_PROTOCOL_VERSION: u8 = 16;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -393,6 +396,9 @@ pub struct FsResponse {
     pub data: Option<FsResponseData>,
 
     /// Classification of the failure when it came from an OS-level error.
+    ///
+    /// Like the other typed error fields, only sent to clients at
+    /// [`FS_ERROR_CODES_PROTOCOL_VERSION`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<FsErrorKind>,
 

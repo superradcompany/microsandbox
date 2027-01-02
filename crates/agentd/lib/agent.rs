@@ -3312,7 +3312,7 @@ async fn handle_message_with_charge(
             else {
                 return Ok(());
             };
-            let rs = fs::handle_read_file(msg.id, req, &session_tx);
+            let rs = fs::handle_read_file(msg.id, msg.v, req, &session_tx);
             state.read_sessions.insert(msg.id, rs);
         }
 
@@ -3323,6 +3323,7 @@ async fn handle_message_with_charge(
             };
             match fs::handle_write_file(
                 msg.id,
+                msg.v,
                 req,
                 &state.fs,
                 out_buf,
@@ -8231,6 +8232,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_fs_failures_are_typed_only_from_generation_16() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").to_string_lossy().into_owned();
+
+        for version in [15, 16] {
+            for (stage, op) in [
+                (
+                    "stat",
+                    FsOp::Stat {
+                        path: path.clone(),
+                        follow_symlink: true,
+                    },
+                ),
+                ("open", open_file(&path, false)),
+            ] {
+                let mut ctx = MessageTestContext::new();
+                let (mut sender, _output) = SessionOutputSender::channel();
+
+                let out = ctx
+                    .handle(fs_request_at(version, 10, op, None), &mut sender)
+                    .await;
+
+                let reply = decode_reply_skipping_credit(&mut BytesMut::from(out.as_slice()));
+                assert_fs_failure_at(version, &reply, stage, FsErrorKind::NotFound, libc::ENOENT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_fs_failures_are_typed_only_from_generation_16() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/file");
+        let path = path.to_string_lossy().into_owned();
+        let read = FsReadFileRequest {
+            path: path.clone(),
+            max_bytes: 4096,
+        };
+        let write = FsWriteFileRequest {
+            path,
+            data: b"data".to_vec(),
+        };
+
+        for version in [15, 16] {
+            for message in [
+                Message::with_payload(MessageType::FsReadFile, 10, &read).unwrap(),
+                Message::with_payload(MessageType::FsWriteFile, 10, &write).unwrap(),
+            ] {
+                let mut ctx = MessageTestContext::new();
+                let (mut sender, mut output) = SessionOutputSender::channel();
+
+                let message = Message {
+                    v: version,
+                    ..message
+                };
+                let out = ctx.handle(message, &mut sender).await;
+                assert!(out.is_empty());
+
+                let (reply, _) = recv_fs_reply(&mut output).await;
+                assert_fs_failure_at(version, &reply, "open", FsErrorKind::NotFound, libc::ENOENT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_read_failures_are_typed_only_from_generation_16() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy();
+
+        for version in [15, 16] {
+            for bulk in [None, Some(BulkOffer::filesystem_read())] {
+                let mut ctx = MessageTestContext::new();
+                let (mut sender, mut output) = SessionOutputSender::channel();
+                let handle = open_fs_handle(&mut ctx, &mut sender, version, &path, false).await;
+
+                // Reading a directory opens normally and then fails inside the stream task.
+                let op = FsOp::Read {
+                    handle,
+                    offset: 0,
+                    len: None,
+                };
+                ctx.handle(fs_request_at(version, 10, op, bulk), &mut sender)
+                    .await;
+
+                let (reply, _) = recv_fs_reply(&mut output).await;
+                assert_fs_failure_at(
+                    version,
+                    &reply,
+                    "read",
+                    FsErrorKind::IsDirectory,
+                    libc::EISDIR,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_write_failures_are_typed_only_from_generation_16() {
+        for version in [15, 16] {
+            let mut ctx = MessageTestContext::new();
+            let (mut sender, _output) = SessionOutputSender::channel();
+            let handle = open_fs_handle(&mut ctx, &mut sender, version, "/dev/full", true).await;
+            let op = FsOp::Write {
+                handle,
+                offset: 0,
+                len: None,
+            };
+            ctx.handle(fs_request_at(version, 10, op, None), &mut sender)
+                .await;
+
+            // Tokio buffers the chunk, so the device error surfaces when EOF flushes it.
+            let mut out = Vec::new();
+            for data in [b"data".to_vec(), Vec::new()] {
+                let message =
+                    Message::with_payload(MessageType::FsData, 10, &FsData { data }).unwrap();
+                let message = Message {
+                    v: version,
+                    ..message
+                };
+                out = ctx.handle(message, &mut sender).await;
+            }
+
+            let reply = decode_reply_skipping_credit(&mut BytesMut::from(out.as_slice()));
+            assert_fs_failure_at(version, &reply, "flush", FsErrorKind::NoSpace, libc::ENOSPC);
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_write_failures_are_typed_only_from_generation_16() {
+        for version in [15, 16] {
+            let mut ctx = MessageTestContext::new();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+            let handle = open_fs_handle(&mut ctx, &mut sender, version, "/dev/full", true).await;
+            let op = FsOp::Write {
+                handle,
+                offset: 0,
+                len: None,
+            };
+            let offer = Some(BulkOffer::filesystem_write());
+            ctx.handle(fs_request_at(version, 10, op, offer), &mut sender)
+                .await;
+
+            send_fs_bulk_record(&mut ctx, &sender, 10, 0, Bytes::from_static(b"data")).await;
+            send_fs_bulk_finish(&mut ctx, &mut sender, 10, 4).await;
+
+            let (reply, _) = recv_fs_reply(&mut output).await;
+            assert_fs_failure_at(version, &reply, "flush", FsErrorKind::NoSpace, libc::ENOSPC);
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_remove_dir_failures_are_typed_only_from_generation_16() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for version in [15, 16] {
+            let mut ctx = MessageTestContext::new();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+
+            let message = Message {
+                v: version,
+                ..recursive_remove_message(10, &dir.path().join("missing"))
+            };
+            let out = ctx.handle(message, &mut sender).await;
+            assert!(out.is_empty());
+
+            let (reply, _) = recv_fs_reply(&mut output).await;
+            assert_fs_failure_at(
+                version,
+                &reply,
+                "remove_dir",
+                FsErrorKind::NotFound,
+                libc::ENOENT,
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recursive_remove_dir_with_embedded_nul_is_invalid_input() {
         let mut ctx = MessageTestContext::new();
         let (mut sender, mut output) = SessionOutputSender::channel();
@@ -8349,16 +8526,98 @@ mod tests {
         Message::with_payload(MessageType::FsRequest, id, &request).unwrap()
     }
 
-    async fn recv_fs_response(
+    fn open_file(path: &str, write: bool) -> FsOp {
+        FsOp::OpenFile {
+            path: path.to_string(),
+            options: FsOpenOptions {
+                read: !write,
+                write,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Builds a filesystem request as sent by a client at protocol generation `version`.
+    fn fs_request_at(version: u8, id: u32, op: FsOp, bulk: Option<BulkOffer>) -> Message {
+        let request = FsRequest { op, bulk };
+        Message {
+            v: version,
+            ..Message::with_payload(MessageType::FsRequest, id, &request).unwrap()
+        }
+    }
+
+    async fn open_fs_handle(
+        ctx: &mut MessageTestContext,
+        sender: &mut SessionOutputSender,
+        version: u8,
+        path: &str,
+        write: bool,
+    ) -> u64 {
+        let message = fs_request_at(version, 1, open_file(path, write), None);
+        let out = ctx.handle(message, sender).await;
+        let reply = decode_reply_skipping_credit(&mut BytesMut::from(out.as_slice()));
+        let response: FsResponse = reply.payload().unwrap();
+        let Some(FsResponseData::Handle(handle)) = response.data else {
+            panic!("expected a file handle, got {response:?}");
+        };
+        handle
+    }
+
+    /// Asserts that an OS failure keeps its message for every client, while the encoded payload
+    /// has the typed error fields only for clients at generation 16 or later.
+    #[track_caller]
+    fn assert_fs_failure_at(
+        version: u8,
+        reply: &Message,
+        stage: &str,
+        kind: FsErrorKind,
+        errno: i32,
+    ) {
+        let typed = version >= 16;
+        let response: FsResponse = reply.payload().unwrap();
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert!(!response.ok);
+        assert_eq!(response.error, Some(format!("{stage}: {error}")));
+        assert_eq!(
+            response.error_kind,
+            typed.then_some(kind),
+            "generation {version}"
+        );
+        assert_eq!(response.errno, typed.then_some(errno));
+        assert_eq!(response.errno_name.is_some(), typed);
+
+        let payload: ciborium::Value = reply.payload().unwrap();
+        let keys: Vec<_> = payload
+            .as_map()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_text().unwrap())
+            .collect();
+        let mut expected = vec!["ok", "error", "data"];
+        if typed {
+            expected.extend(["error_kind", "errno", "errno_name"]);
+        }
+        assert_eq!(keys, expected);
+    }
+
+    async fn recv_fs_reply(
         output: &mut tokio::sync::mpsc::Receiver<SessionOutputEnvelope>,
-    ) -> (u32, FsResponse, Option<RawSessionCompletion>) {
+    ) -> (Message, Option<RawSessionCompletion>) {
         let envelope = test_timeout(output.recv()).await.unwrap();
         let SessionOutput::Raw(mut raw) = envelope.output else {
             panic!("expected a raw filesystem response");
         };
         let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
         assert_eq!(reply.t, MessageType::FsResponse);
-        (envelope.id, reply.payload().unwrap(), raw.completion)
+        assert_eq!(reply.id, envelope.id);
+        (reply, raw.completion)
+    }
+
+    async fn recv_fs_response(
+        output: &mut tokio::sync::mpsc::Receiver<SessionOutputEnvelope>,
+    ) -> (u32, FsResponse, Option<RawSessionCompletion>) {
+        let (reply, completion) = recv_fs_reply(output).await;
+        (reply.id, reply.payload().unwrap(), completion)
     }
 
     async fn send_fs_bulk_record(
