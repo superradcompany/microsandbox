@@ -4,7 +4,7 @@
 mod owned;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io::{self, Read},
     os::{
@@ -14,8 +14,6 @@ use std::{
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
 };
 
-#[cfg(target_os = "linux")]
-use std::collections::HashSet;
 #[cfg(target_os = "macos")]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "macos")]
@@ -234,7 +232,7 @@ pub(super) fn capture(fs: &PassthroughFs) -> io::Result<Vec<u8>> {
             let tracked = inodes
                 .get(&saved.inode)
                 .ok_or_else(|| invalid_state("captured inode disappeared"))?;
-            if (identity.device, identity.inode) != (tracked.dev, tracked.ino) {
+            if (identity.device, identity.inode) != (tracked.dev, tracked.host_ino()) {
                 return Err(invalid_state(
                     "external pathname no longer names the guest's captured object",
                 ));
@@ -574,7 +572,11 @@ fn capture_inodes(
     excluded: &BTreeSet<u64>,
     mut invalid_inodes: Option<&mut BTreeSet<u64>>,
 ) -> io::Result<Vec<InodeState>> {
-    let root_path = fd_path(fs.root_fd.as_raw_fd())?;
+    let root_path = if fs.anchor_mode() {
+        None
+    } else {
+        Some(fd_path(fs.root_fd.as_raw_fd())?)
+    };
     let tracked = fs
         .inodes
         .read()
@@ -594,7 +596,7 @@ fn capture_inodes(
         }
         let components = if inode_id == 1 {
             Vec::new()
-        } else {
+        } else if let Some(root_path) = &root_path {
             let fd = match open_macos_inode_for_path(fs, inode_id) {
                 Ok(fd) => fd,
                 Err(err) => {
@@ -610,7 +612,22 @@ fn capture_inodes(
                 }
             };
             let path = fd_path(fd.as_raw_fd())?;
-            relative_components(&root_path, &path)?
+            relative_components(root_path, &path)?
+        } else {
+            if let Err(err) = inode::anchor_parent_name_stat_macos(fs, inode_id) {
+                if err.kind() == io::ErrorKind::NotFound
+                    && let Some(invalid) = invalid_inodes.as_deref_mut()
+                {
+                    invalid.insert(inode_id);
+                    continue;
+                }
+                return Err(err);
+            }
+            inode::build_anchor_components_locked(
+                &fs.inodes.read().unwrap(),
+                inode_id,
+                &mut HashSet::new(),
+            )?
         };
         states.push(InodeState {
             inode: inode_id,
@@ -909,23 +926,53 @@ fn inode_data_from_fd(
 
 #[cfg(target_os = "macos")]
 fn inode_data_from_fd(
-    _fs: &PassthroughFs,
+    fs: &PassthroughFs,
     _inodes: &MultikeyBTreeMap<u64, InodeAltKey, Arc<InodeData>>,
     saved: &InodeState,
-    _path_ids: &BTreeMap<Vec<Vec<u8>>, u64>,
+    path_ids: &BTreeMap<Vec<Vec<u8>>, u64>,
     fd: RawFd,
 ) -> io::Result<(InodeAltKey, Arc<InodeData>)> {
     let stat = platform::fstat(fd)?;
     let ino = platform::stat_ino(&stat);
     let dev = platform::stat_dev(&stat);
+    // A share without volfs reopens every inode by its anchor, so the restored
+    // table needs the anchors back, built from the saved paths as on Linux. A
+    // volfs share reopens by identity and keeps them empty.
+    let anchor_mode = fs.anchor_mode();
+    let (anchor_parent, anchor_name, aliases) = if !anchor_mode || saved.inode == 1 {
+        (0, Vec::new(), BTreeSet::new())
+    } else {
+        let mut parent_path = saved.components.clone();
+        let name = parent_path.pop().expect("non-root path validated above");
+        let parent = *path_ids
+            .get(&parent_path)
+            .ok_or_else(|| invalid_state("passthrough inode parent was not captured"))?;
+        let alias = crate::backends::shared::inode_table::NamespaceAlias::new(parent, &name);
+        (parent, name, BTreeSet::from([alias]))
+    };
+    let anchor_children = if anchor_mode {
+        path_ids
+            .keys()
+            .filter(|components| {
+                !components.is_empty() && components[..components.len() - 1] == saved.components[..]
+            })
+            .count() as u64
+    } else {
+        0
+    };
     Ok((
         InodeAltKey::new(ino, dev),
         Arc::new(InodeData {
             inode: saved.inode,
-            ino,
+            ino: ino.into(),
             dev,
             refcount: std::sync::atomic::AtomicU64::new(saved.refcount),
+            anchor_parent: std::sync::atomic::AtomicU64::new(anchor_parent),
+            anchor_name: RwLock::new(anchor_name),
+            aliases: RwLock::new(aliases),
+            anchor_children: std::sync::atomic::AtomicU64::new(anchor_children),
             unlinked_fd: std::sync::atomic::AtomicI64::new(-1),
+            ino_unstable: (anchor_mode && inode::has_unstable_ino_macos(&stat)).into(),
         }),
     ))
 }
@@ -1035,7 +1082,7 @@ fn fd_path(fd: RawFd) -> io::Result<PathBuf> {
 /// file or directory handle refers to it.
 #[cfg(target_os = "macos")]
 fn host_object_gone(fs: &PassthroughFs, inode_id: u64, data: &InodeData) -> bool {
-    let path = inode::vol_path(data.dev, data.ino);
+    let path = inode::vol_path(data.dev, data.host_ino());
     let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
     let missing = unsafe { libc::lstat(path.as_ptr(), &mut st) } < 0
         && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
@@ -1054,7 +1101,7 @@ fn open_macos_inode_for_path(fs: &PassthroughFs, inode_id: u64) -> io::Result<Ow
     let (dev, ino) = {
         let inodes = fs.inodes.read().unwrap();
         let data = inodes.get(&inode_id).ok_or_else(platform::ebadf)?;
-        (data.dev, data.ino)
+        (data.dev, data.host_ino())
     };
     let mut failures = Vec::new();
     for flags in [
@@ -1387,37 +1434,70 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn external_macos_backend(root: &std::path::Path, volfs: bool) -> PassthroughFs {
+        let fs = external_backend(root, false, false);
+        fs.volfs_supported.store(volfs, Ordering::Release);
+        fs
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
-    fn external_restore_marks_host_deleted_inode_stale() {
+    fn external_capture_repairs_missing_anchor_from_surviving_link() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = external_backend(root.path(), false, false);
+        let first = root.path().join("data");
+        std::fs::write(&first, b"content").unwrap();
+        std::fs::hard_link(&first, root.path().join("alias")).unwrap();
+        let source = external_macos_backend(root.path(), false);
         source.init(FsOptions::empty()).unwrap();
         let entry = source.lookup(context(), 1, c"data").unwrap();
-        std::fs::remove_file(root.path().join("data")).unwrap();
+        let alias = source.lookup(context(), 1, c"alias").unwrap();
+        assert_eq!(entry.inode, alias.inode);
+        std::fs::remove_file(first).unwrap();
 
         let encoded = capture(&source).unwrap();
-        let destination = external_backend(root.path(), false, false);
+        let destination = external_macos_backend(root.path(), false);
         restore(&destination, &encoded).unwrap();
-        assert_eq!(destination.request_error(entry.inode), Some(116));
+        assert_eq!(destination.request_error(entry.inode), None);
+        let restored = destination.lookup(context(), 1, c"alias").unwrap();
+        assert_eq!(restored.inode, entry.inode);
+    }
 
-        std::fs::write(root.path().join("data"), b"new").unwrap();
-        let fresh = destination.lookup(context(), 1, c"data").unwrap();
-        assert_ne!(fresh.inode, entry.inode);
-        assert_eq!(destination.request_error(fresh.inode), None);
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn external_restore_marks_host_deleted_inode_stale() {
+        for volfs in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("data"), b"old").unwrap();
+            let source = external_macos_backend(root.path(), volfs);
+            source.init(FsOptions::empty()).unwrap();
+            let entry = source.lookup(context(), 1, c"data").unwrap();
+            std::fs::remove_file(root.path().join("data")).unwrap();
+
+            let encoded = capture(&source).unwrap();
+            let destination = external_macos_backend(root.path(), volfs);
+            restore(&destination, &encoded).unwrap();
+            assert_eq!(destination.request_error(entry.inode), Some(116));
+
+            std::fs::write(root.path().join("data"), b"new").unwrap();
+            let fresh = destination.lookup(context(), 1, c"data").unwrap();
+            assert_ne!(fresh.inode, entry.inode);
+            assert_eq!(destination.request_error(fresh.inode), None);
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn external_capture_refuses_host_deleted_inode_with_open_handle() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("data"), b"old").unwrap();
-        let source = external_backend(root.path(), false, false);
-        source.init(FsOptions::empty()).unwrap();
-        let entry = source.lookup(context(), 1, c"data").unwrap();
-        source.open(context(), entry.inode, false, 0).unwrap();
-        std::fs::remove_file(root.path().join("data")).unwrap();
-        assert!(capture(&source).is_err());
+        for volfs in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("data"), b"old").unwrap();
+            let source = external_macos_backend(root.path(), volfs);
+            source.init(FsOptions::empty()).unwrap();
+            let entry = source.lookup(context(), 1, c"data").unwrap();
+            source.open(context(), entry.inode, false, 0).unwrap();
+            std::fs::remove_file(root.path().join("data")).unwrap();
+            assert!(capture(&source).is_err());
+        }
     }
 
     #[test]
@@ -1470,6 +1550,54 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         assert_eq!(bytes, b"mobility");
+    }
+
+    /// A share without volfs reopens inodes by anchor: capture records the
+    /// anchors (the `/.vol/` path query cannot run there), and restore brings
+    /// them back so inode-only operations resolve on the destination.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn anchor_mode_round_trip_restores_anchors() {
+        let source_root = tempfile::tempdir().unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        for root in [source_root.path(), destination_root.path()] {
+            std::fs::create_dir(root.join("dir")).unwrap();
+            std::fs::write(root.join("dir/data"), b"mobility").unwrap();
+            std::os::unix::fs::symlink("data", root.join("dir/link")).unwrap();
+        }
+        let anchored = |root: &std::path::Path| {
+            let fs = backend(root);
+            fs.volfs_supported.store(false, Ordering::Release);
+            fs
+        };
+
+        let source = anchored(source_root.path());
+        source.init(FsOptions::empty()).unwrap();
+        let dir = source.lookup(context(), 1, c"dir").unwrap();
+        let data = source.lookup(context(), dir.inode, c"data").unwrap();
+        let link = source.lookup(context(), dir.inode, c"link").unwrap();
+        let encoded = capture(&source).unwrap();
+
+        let destination = anchored(destination_root.path());
+        restore(&destination, &encoded).unwrap();
+        assert_eq!(capture(&destination).unwrap(), encoded);
+
+        let (attr, _) = destination.getattr(context(), data.inode, None).unwrap();
+        assert_eq!(attr.st_size, 8);
+        assert_eq!(
+            destination.readlink(context(), link.inode).unwrap(),
+            b"data"
+        );
+        // The restored directory resolves by its anchor, and its child keeps
+        // the guest inode number it had on the source.
+        let again = destination.lookup(context(), dir.inode, c"data").unwrap();
+        assert_eq!(again.inode, data.inode);
+        // Dropping the last child reference releases the anchor it held on
+        // the forgotten directory, as it does for a share that never moved.
+        destination.forget(context(), dir.inode, 1);
+        destination.forget(context(), data.inode, 2);
+        destination.forget(context(), link.inode, 1);
+        assert!(destination.inodes.read().unwrap().get(&dir.inode).is_none());
     }
 
     #[test]
