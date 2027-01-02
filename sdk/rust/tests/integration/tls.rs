@@ -103,6 +103,52 @@ async fn stop_and_remove(name: &str) {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
+/// Trust ownership must outlive a temporary /var without writing to that mount.
+#[msb_test]
+async fn tls_trust_survives_a_separate_var_mount() {
+    let name = "tls-test-separate-var";
+    let sandbox = Sandbox::builder(name)
+        .image("ghcr.io/superradcompany/ci/alpine")
+        .cpus(1)
+        .memory(256)
+        .volume("/var", |mount| mount.tmpfs().size(16))
+        .replace()
+        .create()
+        .await
+        .expect("create sandbox with temporary /var");
+
+    sandbox
+        .modify()
+        .network(|network| network.tls(|tls| tls.enabled(true)))
+        .apply()
+        .await
+        .expect("install trust live");
+    let check = r#"test ! -e /var/lib/microsandbox/tls &&
+        test "$(grep -c 'BEGIN microsandbox managed' "$SSL_CERT_FILE")" = 1"#;
+    let installed = sandbox.shell(check).await.expect("inspect managed trust");
+    assert!(installed.status().success);
+
+    let sandbox = sandbox.restart().await.expect("restart with managed trust");
+    let restored = sandbox.shell(check).await.expect("inspect restored trust");
+    assert!(restored.status().success);
+
+    sandbox
+        .modify()
+        .network(|network| network.tls(|tls| tls.enabled(false)))
+        .apply()
+        .await
+        .expect("withdraw trust after restart");
+    let withdrawn = sandbox
+        .shell(
+            r#"test -z "${SSL_CERT_FILE:-}" &&
+                ! grep -q 'BEGIN microsandbox managed' /etc/ssl/certs/ca-certificates.crt"#,
+        )
+        .await
+        .expect("inspect withdrawn trust");
+    assert!(withdrawn.status().success);
+    stop_and_remove(name).await;
+}
+
 /// Covers the default TLS-interception path:
 /// - Node.js fetch over TLS 1.3: guards against a past deadlock where
 ///   application data piggybacked on the TLS Finished message was never

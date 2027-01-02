@@ -10,6 +10,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+pub(super) const LEDGER: &str = "/var/lib/microsandbox/tls/ownership.json";
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -32,11 +38,41 @@ impl TrustPaths {
     }
 
     pub(super) fn file(&mut self, path: &Path, create: bool) -> io::Result<PathBuf> {
+        self.pin(self.root.try_clone()?, path, create)
+    }
+
+    /// The ledger and its sibling journal must persist with the root disk,
+    /// even when a user mount covers /var. Only these private records use
+    /// the underlying tree. CA destinations must stay visible to workloads.
+    pub(super) fn ledger(&mut self, create: bool) -> io::Result<PathBuf> {
+        let path = Path::new(LEDGER);
+        match self.file(path, create) {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {}
+            result => return result,
+        }
+
+        // A non-recursive clone omits child mounts without changing the guest
+        // namespace. Keep NO_XDEV and O_NOFOLLOW on every component as usual.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_open_tree,
+                self.root.as_raw_fd(),
+                c".".as_ptr(),
+                libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let root = unsafe { File::from_raw_fd(fd as i32) };
+        self.pin(root, path, create)
+    }
+
+    fn pin(&mut self, mut directory: File, path: &Path, create: bool) -> io::Result<PathBuf> {
         let relative = path.strip_prefix("/").map_err(io::Error::other)?;
         let parent = relative
             .parent()
             .ok_or_else(|| io::Error::other("missing trust directory"))?;
-        let mut directory = self.root.try_clone()?;
         for component in parent.components() {
             let Component::Normal(name) = component else {
                 return Err(io::Error::other("invalid trust directory"));

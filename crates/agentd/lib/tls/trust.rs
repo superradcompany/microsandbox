@@ -23,7 +23,6 @@ use crate::{AgentdError, AgentdResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const LEDGER: &str = "/var/lib/microsandbox/tls/ownership.json";
 const INTENT: &str = "pending-ownership.json";
 const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const END: &str = "-----END CERTIFICATE-----";
@@ -120,18 +119,7 @@ pub(crate) fn install_trust() -> AgentdResult<()> {
         interception_ca: read_trust_file(Path::new(GUEST_TLS_CA_PATH), MAX_TRUST_BUNDLE_BYTES)?,
         host_cas: read_trust_file(Path::new(GUEST_TLS_HOST_CAS_PATH), MAX_TRUST_BUNDLE_BYTES)?,
     };
-    match apply_at(Path::new("/"), &trust) {
-        Err(AgentdError::Io(error))
-            if trust.interception_ca.is_none()
-                && trust.host_cas.is_none()
-                && error.raw_os_error() == Some(libc::EXDEV)
-                && !Path::new(LEDGER).exists()
-                && !Path::new(LEDGER).with_file_name(INTENT).exists() =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    apply_at(Path::new("/"), &trust)
 }
 
 /// Apply one complete desired set. The agent dispatch loop serializes updates.
@@ -141,10 +129,16 @@ pub(crate) fn update_trust(trust: &TlsTrustUpdate) -> AgentdResult<()> {
 
 /// Configure new commands without changing the environment of running workloads.
 pub(crate) fn command_trust_env() -> impl Iterator<Item = (&'static str, &'static str)> {
-    let bundle = CA_BUNDLE_PATHS
-        .iter()
-        .copied()
-        .find(|path| Path::new(path).is_file() && Path::new(LEDGER).is_file());
+    let bundle = TrustPaths::new(Path::new("/"))
+        .and_then(|mut paths| paths::open_file(&paths.ledger(false)?)?.metadata())
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .and_then(|_| {
+            CA_BUNDLE_PATHS
+                .iter()
+                .copied()
+                .find(|path| Path::new(path).is_file())
+        });
     [
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
@@ -159,7 +153,7 @@ fn apply_at(root: &Path, trust: &TlsTrustUpdate) -> AgentdResult<()> {
     let guest = |path: &str| root.join(path.trim_start_matches('/'));
     let mut paths = TrustPaths::new(root)?;
     let installing = trust.interception_ca.is_some() || trust.host_cas.is_some();
-    let ledger = match paths.file(Path::new(LEDGER), installing) {
+    let ledger = match paths.ledger(installing) {
         Err(error) if !installing && error.kind() == ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
@@ -559,6 +553,7 @@ fn certificates(mut pem: &str, strict: bool) -> AgentdResult<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::paths::LEDGER;
     use crate::tls::tests::bundle_test_root;
 
     const SYSTEM: &str = "-----BEGIN CERTIFICATE-----\nU1lT\n-----END CERTIFICATE-----\n";
