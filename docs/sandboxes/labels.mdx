@@ -67,38 +67,42 @@ msb create python --name worker \
 
 microsandbox imports the OCI image's own labels (`LABEL` instructions, `org.opencontainers.image.*`, etc.) automatically at create time. A label you set yourself overrides the image's value on a key collision. microsandbox skips image labels that use a reserved prefix.
 
-## Change while running
+<span id="change-while-running" />
+
+### Update labels
 
 <Tooltip tip="On our managed cloud, modify cannot change labels; set labels at create time."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
-Add, change, or remove labels without recreating the sandbox:
+Add, change, or remove labels without restarting the sandbox:
 
 <CodeGroup>
 ```typescript TypeScript
-await sandbox.modify({ labels: { tier: "web" }, labelsRemove: ["stale"] });
+await sb.modify({ labels: { tier: "web" }, labelsRemove: ["user.id"] });
 ```
 
 ```rust Rust
-sb.modify().label("tier", "web").remove_label("stale").apply().await?;
+sb.modify().label("tier", "web").remove_label("user.id").apply().await?;
 ```
 
 ```python Python
-await sb.modify(labels={"tier": "web"}, labels_rm=["stale"])
+await sb.modify(labels={"tier": "web"}, labels_rm=["user.id"])
 ```
 
 ```go Go
 sb.Modify(ctx, m.ModifyOptions{
     Labels:       map[string]string{"tier": "web"},
-    LabelsRemove: []string{"stale"},
+    LabelsRemove: []string{"user.id"},
 })
 ```
 
 ```bash CLI
-msb modify worker --label tier=web --label-rm stale
+msb modify worker --label tier=web --label-rm user.id
 ```
 </CodeGroup>
 
-On a running sandbox these changes apply live by default; a stopped sandbox saves them for its next start. See [Update labels](/sandboxes/tuning#update-labels) for how lists, metrics, and the `next_start` policy pick them up.
+Lists and label filters show the new labels immediately. Running guest processes do not change, and [`msb-metrics`](/observability/msb-metrics) uses the new labels from its next collection. With next-start, metrics and branches keep the old labels until the sandbox starts again.
+
+Sandboxes without an active configuration snapshot need a restart to apply label changes. See [Modify a sandbox](/sandboxes/tuning) for when changes take effect.
 
 ## Select in bulk
 

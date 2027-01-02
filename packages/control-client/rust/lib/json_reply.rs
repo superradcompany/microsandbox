@@ -147,6 +147,8 @@ pub(crate) fn capabilities(value: &JsonValue) -> Option<RuntimeCapabilities> {
         secrets_update: value.get("secrets_update")?.as_bool()?,
         checkpoint_create: optional("checkpoint_create")?,
         disk_checkpoint_create: optional("disk_checkpoint_create")?,
+        network_modify: optional("network_modify")?,
+        network_guest_trust: optional("network_guest_trust")?,
     })
 }
 

@@ -2,9 +2,11 @@ package microsandbox
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -580,6 +582,79 @@ func TestModifyPortWireDefaultsAndExplicitRemoval(t *testing.T) {
 	}
 }
 
+func TestModifyNetworkReplacementCannotSilentlyChangeOtherSettings(t *testing.T) {
+	for _, policy := range []*NetworkConfig{
+		{},
+		{DenyDomains: []string{}, DenyDomainSuffixes: []string{}, NAT64Prefixes: []string{},
+			PortBindings: []PortBinding{}, Ports: map[uint16]uint16{}},
+	} {
+		out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{Replace: policy}})
+		network := out["network"].(map[string]any)
+		replacement := network["replace"].(map[string]any)
+		if replacement["default_egress"] != "deny" || replacement["default_ingress"] != "allow" {
+			t.Fatalf("replacement must use the same defaults as creation: %v", replacement)
+		}
+	}
+	_, err := buildModifyRequestJSON(ModifyOptions{Network: &NetworkModification{
+		Replace: &NetworkConfig{DisableStrict: true},
+	}})
+	if err == nil {
+		t.Fatal("non-policy settings must not be silently ignored by a policy replacement")
+	}
+}
+
+func TestModifyRuleReplacementPreservesEmptyAndOmitted(t *testing.T) {
+	for _, rules := range [][]PolicyRule{nil, {}} {
+		out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{RulesReplace: rules}})
+		network := out["network"].(map[string]any)
+		value, present := network["rules_replace"]
+		if present != (rules != nil) {
+			t.Fatalf("rules_replace presence = %v for %v", present, rules)
+		}
+		if present && len(value.([]any)) != 0 {
+			t.Fatalf("expected explicit empty rules, got %v", value)
+		}
+		for _, key := range []string{"replace", "default_egress", "default_ingress"} {
+			if _, present := network[key]; present {
+				t.Fatalf("unexpected %s", key)
+			}
+		}
+	}
+}
+
+func TestModifyNetworkSettingsPreserveClearsAndEmptyLists(t *testing.T) {
+	timeout := uint64(7000)
+	disabled := false
+	action := ViolationActionDefault
+	out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{
+		Enabled:                &disabled,
+		SecretViolationAction:  &action,
+		DNS:                    &DNSModification{QueryTimeoutMs: &timeout},
+		PortsReplace:           []PortBinding{},
+		ClearMaxTCPConnections: true,
+	}})
+	network := out["network"].(map[string]any)
+	if network["secret_violation_action"] != "block-and-log" {
+		t.Fatalf("default action was not resolved: %v", network)
+	}
+	if network["enabled"] != false {
+		t.Fatalf("false was lost: %v", network)
+	}
+	if value, exists := network["max_tcp_connections"]; !exists || value != nil {
+		t.Fatalf("clear was lost: %v", network)
+	}
+	if _, exists := network["max_udp_connections"]; exists {
+		t.Fatalf("omission was lost: %v", network)
+	}
+	if ports, ok := network["ports_replace"].([]any); !ok || len(ports) != 0 {
+		t.Fatalf("empty replacement was lost: %v", network)
+	}
+	dns := network["dns"].(map[string]any)
+	if len(dns) != 1 || dns["query_timeout_ms"] != float64(7000) {
+		t.Fatalf("nested omission was lost: %v", dns)
+	}
+}
+
 func secretWire(t *testing.T, spec SecretModifySpec) map[string]any {
 	t.Helper()
 	out := marshalModifyRequest(t, ModifyOptions{
@@ -757,4 +832,269 @@ func TestAnchorModifyMountsCapturesLocalHostPathsOnly(t *testing.T) {
 	if opts.Mounts["/data"].Bind != "rel/data" {
 		t.Errorf("caller's options were modified: %+v", opts.Mounts)
 	}
+}
+
+func TestAnchorModifyNetworkTLSCapturesLocalHostPathsOnly(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(cwd, "already-abs.pem")
+	certPath := "certs/ca.pem"
+	keyPath := "certs/ca.key"
+	opts := ModifyOptions{
+		Network: &NetworkModification{
+			TLS: &TLSModification{
+				UpstreamCACert: []string{"certs/upstream.pem", absolute},
+				ScopedUpstreamCACert: []ScopedUpstreamCACert{
+					{Pattern: "*.example.com", Path: "certs/scoped.pem"},
+				},
+				InterceptCA: &InterceptCAModification{
+					CertPath: &certPath,
+					KeyPath:  &keyPath,
+				},
+			},
+		},
+	}
+
+	local, err := anchorModifyNetworkTLS(opts, ContextLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := anchorModifyNetworkTLS(opts, ContextRemote)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotTLS := local.Network.TLS
+	if got := gotTLS.UpstreamCACert[0]; got != filepath.Join(cwd, "certs/upstream.pem") {
+		t.Errorf("local upstream CA[0]: got %q, want %q", got, filepath.Join(cwd, "certs/upstream.pem"))
+	}
+	if got := gotTLS.UpstreamCACert[1]; got != absolute {
+		t.Errorf("local upstream CA[1]: got %q, want %q", got, absolute)
+	}
+	if got := gotTLS.ScopedUpstreamCACert[0].Path; got != filepath.Join(cwd, "certs/scoped.pem") {
+		t.Errorf("local scoped CA: got %q, want %q", got, filepath.Join(cwd, "certs/scoped.pem"))
+	}
+	if got := *gotTLS.InterceptCA.CertPath; got != filepath.Join(cwd, "certs/ca.pem") {
+		t.Errorf("local intercept CA cert: got %q, want %q", got, filepath.Join(cwd, "certs/ca.pem"))
+	}
+	if got := *gotTLS.InterceptCA.KeyPath; got != filepath.Join(cwd, "certs/ca.key") {
+		t.Errorf("local intercept CA key: got %q, want %q", got, filepath.Join(cwd, "certs/ca.key"))
+	}
+
+	if remote.Network.TLS.UpstreamCACert[0] != "certs/upstream.pem" ||
+		remote.Network.TLS.ScopedUpstreamCACert[0].Path != "certs/scoped.pem" ||
+		*remote.Network.TLS.InterceptCA.CertPath != "certs/ca.pem" ||
+		*remote.Network.TLS.InterceptCA.KeyPath != "certs/ca.key" {
+		t.Errorf("remote TLS paths changed: %+v", remote.Network.TLS)
+	}
+	if opts.Network.TLS.UpstreamCACert[0] != "certs/upstream.pem" ||
+		opts.Network.TLS.ScopedUpstreamCACert[0].Path != "certs/scoped.pem" ||
+		*opts.Network.TLS.InterceptCA.CertPath != "certs/ca.pem" ||
+		*opts.Network.TLS.InterceptCA.KeyPath != "certs/ca.key" {
+		t.Errorf("caller's TLS options were modified: %+v", opts.Network.TLS)
+	}
+}
+
+type stubModifyCapabilityChecker struct {
+	networkErr error
+	portErr    error
+	secretErr  error
+}
+
+func (c stubModifyCapabilityChecker) RequireNetworkModification() error      { return c.networkErr }
+func (c stubModifyCapabilityChecker) RequirePortModification() error         { return c.portErr }
+func (c stubModifyCapabilityChecker) RequireSecretPolicyModification() error { return c.secretErr }
+
+func TestModifyCapabilitiesUseSelectedLibrary(t *testing.T) {
+	capable := stubModifyCapabilityChecker{}
+	older := stubModifyCapabilityChecker{
+		networkErr: fmt.Errorf("network modification requires an updated native library"),
+		portErr:    fmt.Errorf("published-port modification requires an updated native library"),
+		secretErr:  fmt.Errorf("secret policy modification requires an updated native library"),
+	}
+
+	netOpts := ModifyOptions{Network: &NetworkModification{}}
+	if err := requireModifyCapabilities(netOpts, capable); err != nil {
+		t.Fatalf("capable library rejected network modify: %v", err)
+	}
+	if err := requireModifyCapabilities(netOpts, older); err == nil || !strings.Contains(err.Error(), "network modification") {
+		t.Fatalf("older library accepted network modify: %v", err)
+	}
+	if _, err := trackedModifyRequest(netOpts, capable); err != nil {
+		t.Fatalf("capable library rejected tracked network modify: %v", err)
+	}
+	if _, err := trackedModifyRequest(netOpts, older); err == nil || !strings.Contains(err.Error(), "network modification") {
+		t.Fatalf("older library accepted tracked network modify: %v", err)
+	}
+
+	portOpts := ModifyOptions{Ports: []PortBinding{{HostPort: 8080, GuestPort: 80}}}
+	if err := requireModifyCapabilities(portOpts, capable); err != nil {
+		t.Fatalf("capable library rejected port modify: %v", err)
+	}
+	if err := requireModifyCapabilities(portOpts, older); err == nil || !strings.Contains(err.Error(), "published-port") {
+		t.Fatalf("older library accepted port modify: %v", err)
+	}
+}
+
+func TestSharedNetworkModifyFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "packages", "protocol-fixtures", "network-modify-v1.json"))
+	if err != nil {
+		t.Fatalf("read shared network-modify fixture: %v", err)
+	}
+	var fixture struct {
+		SchemaVersion int                        `json:"schema_version"`
+		Cases         map[string]json.RawMessage `json:"cases"`
+		ValueFreePlan json.RawMessage            `json:"value_free_plan"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	if fixture.SchemaVersion != 1 {
+		t.Fatalf("unexpected schema_version %d", fixture.SchemaVersion)
+	}
+
+	plan, err := parseModificationPlan(string(fixture.ValueFreePlan))
+	if err != nil {
+		t.Fatalf("parse value_free_plan: %v", err)
+	}
+	if plan.Sandbox != "demo" || !plan.Applied || len(plan.Changes) != 3 {
+		t.Fatalf("unexpected parsed plan: %+v", plan)
+	}
+	if plan.Changes[0].Field != "network.strict" || plan.Changes[0].Disposition != ModificationDispositionLive {
+		t.Fatalf("unexpected first change: %+v", plan.Changes[0])
+	}
+	if plan.Changes[1].Disposition != ModificationDispositionRequiresRestart {
+		t.Fatalf("unexpected second change: %+v", plan.Changes[1])
+	}
+	if plan.Changes[2].Kind != PlannedChangeKindSecret || plan.Changes[2].Name != "API_KEY" {
+		t.Fatalf("unexpected secret change: %+v", plan.Changes[2])
+	}
+
+	assertFixtureCase := func(name string, opts ModifyOptions) {
+		t.Helper()
+		got := marshalModifyRequest(t, opts)
+		var expected struct {
+			Network map[string]any `json:"network"`
+		}
+		if err := json.Unmarshal(fixture.Cases[name], &expected); err != nil {
+			t.Fatalf("unmarshal case %s: %v", name, err)
+		}
+		if !reflect.DeepEqual(got["network"], expected.Network) {
+			t.Fatalf("%s mismatch:\n got: %#v\nwant: %#v", name, got["network"], expected.Network)
+		}
+	}
+
+	assertFixtureCase("omitted_fields", ModifyOptions{Network: &NetworkModification{}})
+
+	assertFixtureCase("explicit_clears", ModifyOptions{
+		Network: &NetworkModification{
+			ClearMaxTCPConnections:        true,
+			ClearMaxInboundTCPConnections: true,
+			ClearMaxUDPConnections:        true,
+			ClearTCPAcceptQueueSize:       true,
+			ClearOutboundProxy:            true,
+			HTTP:                          &HTTPModification{ClearDenyMessage: true},
+			TLS: &TLSModification{
+				InterceptCA: &InterceptCAModification{
+					ClearCertPath: true,
+					ClearKeyPath:  true,
+				},
+			},
+		},
+	})
+
+	// empty_replacements: Go's CustomNetworkPolicy omits empty rules (Rust defaults omitted rules to []).
+	emptyReplacements := marshalModifyRequest(t, ModifyOptions{
+		Network: &NetworkModification{
+			Replace: &NetworkConfig{
+				Rules:          []PolicyRule{},
+				DefaultEgress:  PolicyActionDeny,
+				DefaultIngress: PolicyActionDeny,
+			},
+			PortsReplace: []PortBinding{},
+		},
+	})
+	var expectedEmptyReplacements struct {
+		Network map[string]any `json:"network"`
+	}
+	if err := json.Unmarshal(fixture.Cases["empty_replacements"], &expectedEmptyReplacements); err != nil {
+		t.Fatalf("unmarshal case empty_replacements: %v", err)
+	}
+	gotEmptyNet := emptyReplacements["network"].(map[string]any)
+	if !reflect.DeepEqual(gotEmptyNet["ports_replace"], expectedEmptyReplacements.Network["ports_replace"]) {
+		t.Fatalf("empty_replacements ports_replace mismatch:\n got: %#v\nwant: %#v",
+			gotEmptyNet["ports_replace"], expectedEmptyReplacements.Network["ports_replace"])
+	}
+	gotReplace := gotEmptyNet["replace"].(map[string]any)
+	wantReplace := expectedEmptyReplacements.Network["replace"].(map[string]any)
+	if gotReplace["default_egress"] != wantReplace["default_egress"] ||
+		gotReplace["default_ingress"] != wantReplace["default_ingress"] {
+		t.Fatalf("empty_replacements replace defaults mismatch:\n got: %#v\nwant: %#v", gotReplace, wantReplace)
+	}
+	if rules, ok := gotReplace["rules"]; ok && len(rules.([]any)) != 0 {
+		t.Fatalf("empty_replacements replace rules must be empty, got %#v", rules)
+	}
+
+	assertFixtureCase("empty_rules_replace", ModifyOptions{
+		Network: &NetworkModification{RulesReplace: []PolicyRule{}},
+	})
+
+	boolPtr := func(v bool) *bool { return &v }
+	u64Ptr := func(v uint64) *uint64 { return &v }
+	u32Ptr := func(v uint32) *uint32 { return &v }
+	strPtr := func(v string) *string { return &v }
+	denyJSON := HTTPDenyResponseJSON
+	blockAndLog := ViolationActionBlockAndLog
+
+	assertFixtureCase("tls_settings", ModifyOptions{
+		Network: &NetworkModification{
+			TLS: &TLSModification{
+				Enabled:              boolPtr(true),
+				InterceptedPorts:     []uint16{443, 8443},
+				Bypass:               []string{"internal.local"},
+				VerifyUpstream:       boolPtr(true),
+				BlockQUICOnIntercept: boolPtr(true),
+				UpstreamCACert:       []string{"/etc/ssl/custom.pem"},
+				ScopedUpstreamCACert: []ScopedUpstreamCACert{
+					{Pattern: "*.internal", Path: "/etc/ssl/internal.pem"},
+				},
+				ScopedVerifyUpstream: []ScopedVerifyUpstream{
+					{Pattern: "selfsigned.local", Verify: false},
+				},
+				InterceptCA: &InterceptCAModification{
+					CertPath: strPtr("/etc/ssl/ca.pem"),
+					KeyPath:  strPtr("/etc/ssl/ca.key"),
+				},
+				Cache: &CertCacheModification{
+					Capacity:      u64Ptr(128),
+					ValidityHours: u64Ptr(24),
+				},
+			},
+			TrustHostCAs: boolPtr(true),
+		},
+	})
+
+	assertFixtureCase("connection_limits_and_security", ModifyOptions{
+		Network: &NetworkModification{
+			DNS: &DNSModification{
+				Nameservers:      []string{"1.1.1.1:53"},
+				RebindProtection: boolPtr(true),
+				QueryTimeoutMs:   u64Ptr(2500),
+			},
+			HTTP: &HTTPModification{
+				DenyResponse:       boolPtr(true),
+				DenyResponseFormat: &denyJSON,
+				DenyMessage:        strPtr("blocked"),
+			},
+			Strict:                   boolPtr(true),
+			MaxTCPConnections:        u64Ptr(128),
+			MaxInboundTCPConnections: u64Ptr(32),
+			MaxUDPConnections:        u64Ptr(64),
+			TCPAcceptQueueSize:       u32Ptr(256),
+			NAT64Prefixes:            []string{"64:ff9b::/96"},
+			SecretViolationAction:    &blockAndLog,
+		},
+	})
 }

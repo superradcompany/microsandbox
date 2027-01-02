@@ -12,7 +12,7 @@ use crate::engine::addr::strip_fqdn_dot;
 //--------------------------------------------------------------------------------------------------
 
 /// A complete ClientHello, which may omit the server name.
-pub(super) struct ClientHello {
+pub(crate) struct ClientHello {
     /// The wire hostname, before DNS-name validation.
     pub server_name: Option<String>,
 }
@@ -20,6 +20,11 @@ pub(super) struct ClientHello {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Inspect completion separately from the presence of a server name.
+pub(crate) fn peek_client_hello(data: &[u8]) -> Option<ClientHello> {
+    parse_client_hello_inner(data, true)
+}
 
 /// Extract the SNI hostname from a buffered TLS ClientHello.
 /// Returns `None` for incomplete or malformed messages, or an absent SNI.

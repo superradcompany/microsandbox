@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BranchCreate, CheckpointCreate, ControlRequest, CpuTarget, DiskCheckpointCreate, DiskCompact,
-    Empty, MemoryTarget, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
+    Empty, MemoryTarget, NetworkModify, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
 };
 use crate::wire::{Envelope, WireError, decode_value, validate_record};
 
@@ -32,6 +32,10 @@ pub const CONTROL_GENERATION_TWO_MESSAGES: &[&str] = &[
     "control.disk.compact",
     "control.disk.compact.result",
 ];
+
+/// Application messages introduced by framed control generation three.
+pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] =
+    &["control.network.modify", "control.network.modify.result"];
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -91,6 +95,8 @@ pub enum ControlMessageType {
 /// keep compiling. Generation-two operations live in this additive dispatch type instead.
 #[derive(Debug, Clone)]
 pub enum ControlOperation {
+    /// Apply one sparse network modification: policy, published ports, and engine settings.
+    NetworkModify(Box<NetworkModify>),
     /// A released generation-one operation.
     GenerationOne(ControlRequest),
     /// Create one full checkpoint.
@@ -147,6 +153,24 @@ impl ControlOperation {
             return Err(WireError::InvalidRecord);
         }
         let operation = match envelope.t.as_str() {
+            "control.network.modify" if generation >= 3 => {
+                // Check every nested modification record before serde can collapse duplicate
+                // keys. Unknown top-level extension values remain opaque.
+                let value = decode_value(&envelope.p)?;
+                validate_record(&value)?;
+                let Value::Map(fields) = &value else {
+                    unreachable!()
+                };
+                for (_, modification) in fields
+                    .iter()
+                    .filter(|(key, _)| key.as_text() == Some("modification"))
+                {
+                    Self::validate_nested_records(modification)?;
+                }
+                Self::NetworkModify(Box::new(
+                    value.deserialized().map_err(|_| WireError::InvalidRecord)?,
+                ))
+            }
             "control.checkpoint.create" if generation >= 2 => {
                 Self::CheckpointCreate(envelope.payload()?)
             }
@@ -168,21 +192,46 @@ impl ControlOperation {
                 // The selector is itself a tagged record. Validate it before serde can collapse
                 // duplicate keys and choose a different mutation target than the wire expressed.
                 let value = decode_value(&envelope.p)?;
-                validate_record(&value)?;
-                let Value::Map(fields) = &value else {
-                    unreachable!()
-                };
-                if let Some((_, target)) = fields
-                    .iter()
-                    .find(|(key, _)| key.as_text() == Some("target"))
-                {
-                    validate_record(target)?;
-                }
+                Self::validate_disk_compact_record(&value)?;
                 Self::DiskCompact(value.deserialized().map_err(|_| WireError::InvalidRecord)?)
             }
             _ => Self::GenerationOne(ControlRequest::from_envelope(envelope)?),
         };
         Ok(operation)
+    }
+
+    /// Reject duplicate or non-text keys in every map nested anywhere in `value`.
+    fn validate_nested_records(value: &Value) -> Result<(), WireError> {
+        match value {
+            Value::Map(fields) => {
+                validate_record(value)?;
+                for (_, field) in fields {
+                    Self::validate_nested_records(field)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    Self::validate_nested_records(item)?;
+                }
+            }
+            Value::Tag(_, inner) => Self::validate_nested_records(inner)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn validate_disk_compact_record(value: &Value) -> Result<(), WireError> {
+        validate_record(value)?;
+        let Value::Map(fields) = value else {
+            unreachable!()
+        };
+        if let Some((_, target)) = fields
+            .iter()
+            .find(|(key, _)| key.as_text() == Some("target"))
+        {
+            validate_record(target)?;
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +239,9 @@ impl ControlOperation {
 ///
 /// Unknown extension names remain caller-owned and therefore return `None`.
 pub fn control_message_min_generation(name: &str) -> Option<u8> {
+    if CONTROL_GENERATION_THREE_MESSAGES.contains(&name) {
+        return Some(3);
+    }
     if matches!(
         name,
         "control.jobs"
@@ -250,18 +302,7 @@ impl ControlRequest {
                 // Serde's tagged-enum buffering alone does not reject every
                 // duplicate. Check each entry before any host operation runs.
                 let value = decode_value(&envelope.p)?;
-                validate_record(&value)?;
-                let Value::Map(fields) = &value else {
-                    unreachable!()
-                };
-                if let Some((_, Value::Array(changes))) = fields
-                    .iter()
-                    .find(|(key, _)| key.as_text() == Some("changes"))
-                {
-                    for change in changes {
-                        validate_record(change)?;
-                    }
-                }
+                Self::validate_secret_records(&value)?;
                 let payload: SecretsUpdate =
                     value.deserialized().map_err(|_| WireError::InvalidRecord)?;
                 Self::SecretsUpdate {
@@ -313,6 +354,22 @@ impl ControlRequest {
                 )
             }
         }
+    }
+
+    fn validate_secret_records(value: &Value) -> Result<(), WireError> {
+        validate_record(value)?;
+        let Value::Map(fields) = value else {
+            unreachable!()
+        };
+        if let Some((_, Value::Array(changes))) = fields
+            .iter()
+            .find(|(key, _)| key.as_text() == Some("changes"))
+        {
+            for change in changes {
+                validate_record(change)?;
+            }
+        }
+        Ok(())
     }
 }
 

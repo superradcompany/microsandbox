@@ -27,8 +27,8 @@ use microsandbox_protocol::bulk::{
 use microsandbox_protocol::codec::{self, DecodedFrame, MAX_FRAME_SIZE};
 use microsandbox_protocol::core::{
     ClockSync, CoreError, CoreErrorKind, InitAck, InitFailureReason, InitResolved, Ping, Pong,
-    Ready, RelayClientDisconnected, ResolvedUser, Touch, Touched,
-    WORKLOAD_TRANSPORT_BARRIER_VERSION, WORKLOAD_TRANSPORT_BULK_BYTES,
+    Ready, RelayClientDisconnected, ResolvedUser, TlsTrustError, TlsTrustUpdate, Touch, Touched,
+    WORKLOAD_CONTROL_ID, WORKLOAD_TRANSPORT_BARRIER_VERSION, WORKLOAD_TRANSPORT_BULK_BYTES,
     WORKLOAD_TRANSPORT_BULK_FRAMES, WORKLOAD_TRANSPORT_CONTROL_BYTES,
     WORKLOAD_TRANSPORT_CONTROL_FRAMES, WorkloadFailure, WorkloadFailureDisposition, WorkloadFreeze,
     WorkloadFrozen, WorkloadThawed, WorkloadTransportCredit, WorkloadTransportPosition,
@@ -2721,6 +2721,45 @@ async fn handle_message_with_charge(
             })?;
         }
 
+        MessageType::TlsTrustUpdate => {
+            if msg.id != WORKLOAD_CONTROL_ID {
+                return encode_core_error(
+                    msg.id,
+                    CoreErrorKind::CapabilityUnavailable,
+                    "guest trust updates require the private runtime channel".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) = decode_payload_or_core_error::<TlsTrustUpdate>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            let result = tokio::task::spawn_blocking(move || crate::tls::update_trust(&request))
+                .await
+                .map_err(|error| {
+                    AgentdError::ExecSession(format!("guest trust worker: {error}"))
+                })?;
+            let reply = match result {
+                Ok(()) => Message::with_payload(MessageType::TlsTrustUpdated, msg.id, &Pong {}),
+                Err(error) => Message::with_payload(
+                    MessageType::CoreError,
+                    msg.id,
+                    &TlsTrustError {
+                        rollback_failed: matches!(&error, AgentdError::Init(_)),
+                        error: CoreError {
+                            kind: CoreErrorKind::CapabilityUnavailable,
+                            message: error.to_string(),
+                            offending_type: Some(msg.t.as_str().into()),
+                            init_failure: None,
+                            workload_failure: None,
+                        },
+                    },
+                ),
+            }?;
+            codec::encode_to_buf(&reply, out_buf)?;
+        }
+
         MessageType::RootDiskPrepare | MessageType::RootDiskGrow => {
             let Some(request) = decode_payload_or_core_error::<
                 microsandbox_protocol::core::RootDiskGrow,
@@ -3765,6 +3804,7 @@ fn private_lifecycle_message(message: &Message) -> bool {
             MessageType::WorkloadFreeze
                 | MessageType::WorkloadThaw
                 | MessageType::ExecDefaultsUpdate
+                | MessageType::TlsTrustUpdate
         )
         && message.flags == message.t.flags()
 }
@@ -4888,6 +4928,18 @@ mod tests {
         request.id = u32::MAX;
         request.t = MessageType::ClockSync;
         assert!(!private_lifecycle_message(&request));
+
+        // A trust update must not advance the guest's next freeze boundary.
+        let mut trust = Message::with_payload(
+            MessageType::TlsTrustUpdate,
+            u32::MAX,
+            &TlsTrustUpdate::default(),
+        )
+        .unwrap();
+        assert!(private_lifecycle_message(&trust));
+        trust.id = 1;
+        assert!(!private_lifecycle_message(&trust));
+
         let record = BulkRecord {
             id: 1,
             kind: BulkKind::Tcp,

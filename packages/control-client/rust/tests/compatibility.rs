@@ -168,7 +168,7 @@ async fn generation_one_welcome(peer: &mut DuplexStream) {
     let raw = codec::read_raw_frame(peer).await.unwrap();
     let envelope = Envelope::decode(&raw.body).unwrap();
     let hello: ControlHello = envelope.payload().unwrap();
-    assert_eq!((hello.min_generation, hello.max_generation), (1, 2));
+    assert_eq!((hello.min_generation, hello.max_generation), (1, 3));
     let selected = ControlWelcome {
         protocol: CONTROL_PROTOCOL.into(),
         generation: 1,
@@ -1438,4 +1438,70 @@ async fn exec_limit_capture_refuses_old_json_receipts_before_dispatch() {
         peer.await.unwrap();
         connection.close().await;
     }
+}
+
+#[tokio::test]
+async fn network_updates_refuse_older_generations_without_sending_or_falling_back() {
+    let (connector, mut peers) = QueueConnector::new(2);
+    let mut framed = peers.pop().unwrap();
+    let discovery = peers.pop().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut capabilities: serde_json::Value = serde_json::from_slice(FRAMED_CAPS).unwrap();
+        capabilities["capabilities"]["network_modify"] = true.into();
+
+        json_peer(
+            discovery,
+            "capabilities",
+            &serde_json::to_vec(&capabilities).unwrap(),
+        )
+        .await;
+
+        let raw = codec::read_raw_frame(&mut framed).await.unwrap();
+        let hello: ControlHello = Envelope::decode(&raw.body).unwrap().payload().unwrap();
+        let selected = ControlWelcome {
+            protocol: CONTROL_PROTOCOL.into(),
+            generation: 2,
+            max_frame_size: hello.max_frame_size,
+            max_in_flight: 64,
+        };
+
+        codec::write_raw_frame(
+            &mut framed,
+            &Envelope::new(1, "control.welcome", &selected)
+                .unwrap()
+                .frame(0, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut byte = [0];
+        assert_eq!(
+            framed.read(&mut byte).await.unwrap(),
+            0,
+            "unsupported update must not reach the old runtime"
+        );
+    });
+
+    let connection = ControlConnection::connect_connector(connector.clone())
+        .await
+        .unwrap();
+
+    assert!(connection.runtime_capabilities().network_modify);
+
+    let request = ModifyNetwork(NetworkModify {
+        modification: serde_json::from_value(serde_json::json!({
+            "replace": {"default_egress": "deny", "default_ingress": "deny", "rules": []},
+            "ports_replace": [],
+            "strict": true,
+        }))
+        .unwrap(),
+        outbound_proxy_password: None,
+    });
+    let result = connection.request_typed(&request).await.map(|_| ());
+
+    assert!(matches!(result, Err(ControlClientError::UnsupportedMode)));
+    assert_eq!(connector.dials.load(Ordering::SeqCst), 2);
+    connection.close().await;
+    peer.await.unwrap();
 }

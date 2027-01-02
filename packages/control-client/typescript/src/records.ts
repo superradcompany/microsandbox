@@ -3,7 +3,7 @@ import {
 } from "@microsandbox/protocol-client";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 2;
+export const CONTROL_GENERATION = 3;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -20,6 +20,11 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
   "control.disk.compact", "control.disk.compact.result",
 ] as const;
 
+/** Application messages introduced by framed control generation three. */
+export const CONTROL_GENERATION_THREE_MESSAGES = [
+  "control.network.modify", "control.network.modify.result",
+] as const;
+
 export type ControlHello = {
   protocol: string; min_generation: number; max_generation: number;
   max_frame_size: number; max_in_flight: number;
@@ -34,10 +39,15 @@ export type RuntimeCapabilities = Capabilities & {
   configuration_exec_limits?: boolean;
   configuration_freeze_resources?: boolean;
   configuration_storage?: boolean;
+  /** `control.network.modify` is served: policy, published ports, and live engine settings. */
+  network_modify?: boolean;
+  /** `control.network.modify` can also update what the guest trusts. */
+  network_guest_trust?: boolean;
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
   branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
 };
+
 /** Every memory observation is bigint, including zero and small values. */
 export type MemoryState = { boot_mib: bigint; target_mib: bigint; current_mib: bigint; max_mib: bigint };
 export type MemoryTarget = { total_mib: bigint };
@@ -114,6 +124,7 @@ export const ControlMessageType = {
   BranchCreate: "control.branch.create", BranchResult: "control.branch.result",
   Pause: "control.pause", Resume: "control.resume", PauseState: "control.pause.state",
   RootDiskGrow: "control.root-disk.grow", RootDiskState: "control.root-disk.state",
+  NetworkModify: "control.network.modify", NetworkModifyResult: "control.network.modify.result",
   DiskCompact: "control.disk.compact", DiskCompactResult: "control.disk.compact.result",
 } as const;
 
@@ -180,6 +191,8 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     root_disk_grow: optional("root_disk_grow"), guest_flush_policy: optional("guest_flush_policy"),
     optional_disk_integrity: optional("optional_disk_integrity"), branch_create: optional("branch_create"),
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
+    network_modify: optional("network_modify"),
+    network_guest_trust: optional("network_guest_trust"),
     disk_compact: optional("disk_compact"), disk_compact_owned: optional("disk_compact_owned"),
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),

@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "cases": {
+    "omitted_fields": {
+      "network": {}
+    },
+    "explicit_clears": {
+      "network": {
+        "max_tcp_connections": null,
+        "max_inbound_tcp_connections": null,
+        "max_udp_connections": null,
+        "tcp_accept_queue_size": null,
+        "outbound_proxy": null,
+        "http": {
+          "deny_message": null
+        },
+        "tls": {
+          "intercept_ca": {
+            "cert_path": null,
+            "key_path": null
+          }
+        }
+      }
+    },
+    "empty_replacements": {
+      "network": {
+        "replace": {
+          "rules": [],
+          "default_egress": "deny",
+          "default_ingress": "deny"
+        },
+        "ports_replace": []
+      }
+    },
+    "empty_rules_replace": {
+      "network": {
+        "rules_replace": []
+      }
+    },
+    "tls_settings": {
+      "network": {
+        "tls": {
+          "enabled": true,
+          "intercepted_ports": [443, 8443],
+          "bypass": ["internal.local"],
+          "verify_upstream": true,
+          "block_quic_on_intercept": true,
+          "upstream_ca_cert": ["/etc/ssl/custom.pem"],
+          "scoped_upstream_ca_cert": [
+            {
+              "pattern": "*.internal",
+              "path": "/etc/ssl/internal.pem"
+            }
+          ],
+          "scoped_verify_upstream": [
+            {
+              "pattern": "selfsigned.local",
+              "verify": false
+            }
+          ],
+          "intercept_ca": {
+            "cert_path": "/etc/ssl/ca.pem",
+            "key_path": "/etc/ssl/ca.key"
+          },
+          "cache": {
+            "capacity": 128,
+            "validity_hours": 24
+          }
+        },
+        "trust_host_cas": true
+      }
+    },
+    "connection_limits_and_security": {
+      "network": {
+        "dns": {
+          "nameservers": ["1.1.1.1:53"],
+          "rebind_protection": true,
+          "query_timeout_ms": 2500
+        },
+        "http": {
+          "deny_response": true,
+          "deny_response_format": "json",
+          "deny_message": "blocked"
+        },
+        "strict": true,
+        "max_tcp_connections": 128,
+        "max_inbound_tcp_connections": 32,
+        "max_udp_connections": 64,
+        "tcp_accept_queue_size": 256,
+        "nat64_prefixes": ["64:ff9b::/96"],
+        "secret_violation_action": "block-and-log"
+      }
+    }
+  },
+  "value_free_plan": {
+    "sandbox": "demo",
+    "status": "running",
+    "applied": true,
+    "policy": "no_restart",
+    "changes": [
+      {
+        "kind": "config",
+        "field": "network.strict",
+        "change": "updated",
+        "before": "false",
+        "after": "true",
+        "disposition": "live"
+      },
+      {
+        "kind": "config",
+        "field": "network.tcp_accept_queue_size",
+        "change": "updated",
+        "before": "null",
+        "after": "256",
+        "disposition": "requires restart",
+        "reason": "network settings take effect when the sandbox restarts"
+      },
+      {
+        "kind": "secret",
+        "field": "secret",
+        "name": "API_KEY",
+        "change": "rotated",
+        "before_ref": "$API_KEY",
+        "after_ref": "$API_KEY",
+        "disposition": "live",
+        "allow_hosts": ["api.example.com"]
+      }
+    ],
+    "conflicts": [],
+    "warnings": []
+  }
+}

@@ -132,7 +132,22 @@ async fn framed_setup_is_direct_and_multiple_operations_share_one_connection() {
 async fn generation_two_is_negotiated_and_carries_typed_operations() {
     let (stream, mut server) = tokio::io::duplex(8192);
     let peer = tokio::spawn(async move {
-        welcome(&mut server, 64).await;
+        let offer = hello(&mut server).await;
+        let selected = ControlWelcome {
+            protocol: CONTROL_PROTOCOL.into(),
+            generation: 2,
+            max_frame_size: offer.max_frame_size,
+            max_in_flight: 64,
+        };
+        codec::write_raw_frame(
+            &mut server,
+            &Envelope::new(1, "control.welcome", &selected)
+                .unwrap()
+                .frame(0, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let request = codec::read_raw_frame(&mut server).await.unwrap();
         let envelope = Envelope::decode(&request.body).unwrap();
         assert_eq!((envelope.v, envelope.t.as_str()), (2, "control.pause"));
@@ -226,7 +241,7 @@ async fn invalid_welcome_never_admits_an_application_request() {
             let mut generation = 1;
             match case {
                 0 => selected.protocol = "other".into(),
-                1 => selected.generation = 3,
+                1 => selected.generation = 4,
                 2 => selected.max_frame_size = 4095,
                 3 => selected.max_frame_size = 4 * 1024 * 1024 + 1,
                 4 => selected.max_in_flight = 65,

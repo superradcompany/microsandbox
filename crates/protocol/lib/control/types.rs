@@ -1,14 +1,23 @@
 //! Shared control records. Their field spellings also preserve legacy JSON.
 
+use microsandbox_types::PublishedPortSpec;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Aggregate disk-compaction result shared with SDK-facing types.
-pub type DiskCompactionResult = microsandbox_types::DiskCompactionResult;
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Maximum encoded network-modification reply, including framing. Leaves room for concurrent
+/// requests.
+pub const NETWORK_MODIFY_REPLY_BYTES: u32 = 1024 * 1024;
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Aggregate disk-compaction result shared with SDK-facing types.
+pub type DiskCompactionResult = microsandbox_types::DiskCompactionResult;
 
 /// Empty map payload for state and capability queries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,10 +37,11 @@ pub struct Capabilities {
     pub secrets_update: bool,
 }
 
-/// Complete generation-two runtime facility inventory.
+/// Extended runtime facility inventory for generation-two and newer peers.
 ///
 /// [`Capabilities`] remains the released generation-one shape so Rust callers that construct it
-/// with a struct literal keep compiling. This additive record is returned to generation-two peers.
+/// with a struct literal keep compiling. Generation-two replies omit generation-three fields via
+/// [`Self::generation_two`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
     /// Operation-bound resize tracking; resource observation support is reported separately.
@@ -52,6 +62,18 @@ pub struct RuntimeCapabilities {
     /// Optional private receipt evidence for mounted filesystem kind and quota.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub configuration_storage: bool,
+    /// `control.network.modify` is served: tenant policy, published ports, and live engine
+    /// settings (DNS, HTTP, strict mode, connection limits, TLS interception details, the
+    /// outbound proxy, NAT64 prefixes, and the secret violation action). The NIC, device
+    /// rate limits, and TCP accept queue size still need a restart. Port changes can still
+    /// fail with `unsupported_feature` until the guest has a usable address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_modify: bool,
+    /// `control.network.modify` can also change what the guest trusts: enabling or disabling
+    /// TLS interception, changing its CA, and sharing host CAs. Requires a guest agent that
+    /// accepts live trust updates; older guests need a restart for these settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_guest_trust: bool,
     /// Runtime supports online root-disk growth over its extended control API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_disk_grow: bool,
@@ -365,6 +387,38 @@ pub struct SecretsUpdate {
     pub changes: Vec<SecretChange>,
 }
 
+/// Apply one sparse network modification to the running sandbox.
+///
+/// Omitted fields keep their current runtime values. Policy and published ports travel in their
+/// resolved form: `replace` carries the complete tenant policy and `ports_replace` the complete
+/// port list. The runtime rejects incremental policy or port edits, settings that need a restart,
+/// and any section it cannot serve, before changing anything.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkModify {
+    /// Sparse edits. Platform restrictions are never part of this record.
+    pub modification: microsandbox_types::modify::NetworkModification,
+    /// Password for the credentials named by `modification.outbound_proxy`, resolved by the
+    /// caller. The runtime never reads the caller's environment or secret store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy_password: Option<SecretValue>,
+}
+
+/// Network state installed by one completed modification.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkModifyResult {
+    /// Normalized tenant policy, present when the request replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<microsandbox_types::NetworkPolicy>,
+    /// Installed published ports, present when the request replaced them. Unchanged
+    /// host-port-zero mappings keep their OS-assigned bindings; changing their guest port
+    /// allocates a new binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<PublishedPortSpec>>,
+    /// Whether the request changed engine settings such as DNS, TLS, or connection limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings: bool,
+}
+
 /// State mutation certainty reported by an operation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -471,6 +525,13 @@ impl RuntimeCapabilities {
             memory_resize: self.memory_resize,
             secrets_update: self.secrets_update,
         }
+    }
+
+    /// Strip generation-three capability fields so generation-two replies preserve their shape.
+    pub fn generation_two(mut self) -> Self {
+        self.network_modify = false;
+        self.network_guest_trust = false;
+        self
     }
 }
 
