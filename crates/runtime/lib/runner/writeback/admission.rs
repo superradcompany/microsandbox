@@ -19,7 +19,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 
 #[cfg(target_os = "linux")]
 use crate::writeback_recovery::{current_boot_id, device_id};
-use crate::writeback_recovery::{is_valid_lease_name, recover_stale_allocation};
+use crate::writeback_recovery::{is_valid_lease_name, recover_stale_allocation_with_files};
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -183,7 +183,7 @@ pub(crate) async fn acquire(
             return Err(error.into());
         }
     };
-    let stale = probe_stale_allocations(lease_dir, &allocations);
+    let stale = probe_stale_allocations(lease_dir, &allocations, &recovery_identity.files);
     let recovery_boot_id = recovery_identity.boot_id.clone();
     let recovery_backing_devices = recovery_identity.backing_devices.clone();
 
@@ -475,6 +475,7 @@ fn sync_backing_files(files: &[File]) -> RuntimeResult<()> {
 fn probe_stale_allocations(
     lease_dir: &Path,
     allocations: &[writeback_allocation::Model],
+    backing_files: &[File],
 ) -> Vec<StaleAllocation> {
     let mut stale = Vec::new();
     for allocation in allocations {
@@ -495,7 +496,7 @@ fn probe_stale_allocations(
             continue;
         };
         match process_lock::try_lock_exclusive(&file) {
-            Ok(true) => match recover_stale_allocation(allocation) {
+            Ok(true) => match recover_stale_allocation_with_files(allocation, backing_files) {
                 Ok(()) => stale.push(StaleAllocation {
                     id: allocation.id.clone(),
                     lease_name: allocation.lease_name.clone(),
