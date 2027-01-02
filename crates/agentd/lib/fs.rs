@@ -645,6 +645,31 @@ pub async fn handle_fs_request(
             Ok(None)
         }
         FsOp::FSetStat { handle, attrs } => {
+            if attrs.size.is_some()
+                && let Some(entry @ FsHandleEntry::File { file, meta_fd, .. }) =
+                    state.handles.get(&handle)
+            {
+                if let Err(e) = entry.ensure_owner(handle, id) {
+                    encode_response(id, error_response(format!("fsetstat: {e}")), out_buf)?;
+                    return Ok(None);
+                }
+                let file = Arc::clone(file);
+                let meta_fd = Arc::clone(meta_fd);
+                let write_guard =
+                    InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
+                let tx = session_tx.clone();
+                let task = tokio::spawn(async move {
+                    let _write_guard = write_guard;
+                    let resp = apply_file_fsetstat(file, meta_fd, attrs).await;
+                    send_raw_response(id, resp.ok, resp.error, resp.data, &tx).await;
+                });
+                return Ok(Some(FsStreamSession::Read(FsReadSession {
+                    owner_id: id,
+                    handle,
+                    task,
+                    credit_tx: None,
+                })));
+            }
             let resp = handle_fsetstat(id, state, handle, attrs).await;
             encode_response(id, resp, out_buf)?;
             Ok(None)
@@ -1127,27 +1152,33 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
     }
 }
 
+async fn apply_file_fsetstat(
+    file: Arc<Mutex<tokio::fs::File>>,
+    meta_fd: Arc<std::fs::File>,
+    mut attrs: FsSetAttrs,
+) -> FsResponse {
+    if let Some(size) = attrs.size.take() {
+        // Resize through `tokio::fs::File` so any pending async writes
+        // complete before truncation instead of racing with `meta_fd`.
+        let file = file.lock().await;
+        if let Err(e) = file.set_len(size).await {
+            return error_response(format!("fsetstat: set_len: {e}"));
+        }
+    }
+    match tokio::task::spawn_blocking(move || apply_fd_attrs(&meta_fd, attrs)).await {
+        Ok(Ok(())) => ok_response(None),
+        Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
+        Err(e) => error_response(format!("fsetstat: {e}")),
+    }
+}
+
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
     match state.handles.get(&handle) {
         Some(entry @ FsHandleEntry::File { file, meta_fd, .. }) => {
             if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fsetstat: {e}"));
             }
-            let mut attrs = attrs;
-            if let Some(size) = attrs.size.take() {
-                // Resize through `tokio::fs::File` so any pending async writes
-                // complete before truncation instead of racing with `meta_fd`.
-                let file = file.lock().await;
-                if let Err(e) = file.set_len(size).await {
-                    return error_response(format!("fsetstat: set_len: {e}"));
-                }
-            }
-            let fd = Arc::clone(meta_fd);
-            match tokio::task::spawn_blocking(move || apply_fd_attrs(&fd, attrs)).await {
-                Ok(Ok(())) => ok_response(None),
-                Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
-                Err(e) => error_response(format!("fsetstat: {e}")),
-            }
+            apply_file_fsetstat(Arc::clone(file), Arc::clone(meta_fd), attrs).await
         }
         Some(entry @ FsHandleEntry::Dir { dir, .. }) => {
             if let Err(e) = entry.ensure_owner(handle, id) {
