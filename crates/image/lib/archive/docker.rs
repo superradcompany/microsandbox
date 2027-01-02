@@ -33,6 +33,7 @@ const OCI_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 const OCI_LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
 const OCI_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const OCI_LAYER_ZSTD_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+const CONTAINERD_IMAGE_NAME_ANNOTATION: &str = "io.containerd.image.name";
 const OCI_REF_NAME_ANNOTATION: &str = "org.opencontainers.image.ref.name";
 const ARCHIVE_METADATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const ARCHIVE_LAYER_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -1380,11 +1381,14 @@ fn resolve_oci_manifest_candidates(
         .cloned()
         .enumerate()
         .map(|(index, descriptor)| OciManifestCandidate {
-            reference: descriptor
-                .annotations()
-                .as_ref()
-                .and_then(|annotations| annotations.get(OCI_REF_NAME_ANNOTATION))
-                .cloned(),
+            // BuildKit and containerd put only the tag in the OCI annotation
+            // and the full image name in their own.
+            reference: descriptor.annotations().as_ref().and_then(|annotations| {
+                annotations
+                    .get(CONTAINERD_IMAGE_NAME_ANNOTATION)
+                    .or_else(|| annotations.get(OCI_REF_NAME_ANNOTATION))
+                    .cloned()
+            }),
             descriptor,
             tree_path: vec![index],
         })
@@ -2527,6 +2531,40 @@ mod tests {
     }
 
     #[test]
+    fn oci_layout_archive_uses_containerd_image_name() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("buildkit-oci.tar");
+        let layer_bytes = simple_layer_tar();
+        let diff_id = format!("sha256:{}", sha256_hex(&layer_bytes));
+        // `docker buildx build -t myapp:1.0 -o type=oci` writes only the tag to
+        // the OCI annotation and the full name to the containerd one.
+        write_test_oci_archive_with_annotations(
+            &input,
+            serde_json::json!({
+                (OCI_REF_NAME_ANNOTATION): "1.0",
+                "io.containerd.image.name": "docker.io/library/myapp:1.0",
+            }),
+            layer_bytes,
+            &diff_id,
+        );
+
+        let loaded = runtime
+            .block_on(load_archive(
+                &temp.path().join("cache"),
+                &input,
+                ImageLoadOptions::default(),
+            ))
+            .unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].reference, "docker.io/library/myapp:1.0");
+    }
+
+    #[test]
     fn oci_layout_archive_loads_nested_indexes() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3427,6 +3465,20 @@ mod tests {
         layer_bytes: Vec<u8>,
         diff_id: &str,
     ) {
+        write_test_oci_archive_with_annotations(
+            path,
+            serde_json::json!({ (OCI_REF_NAME_ANNOTATION): reference }),
+            layer_bytes,
+            diff_id,
+        );
+    }
+
+    fn write_test_oci_archive_with_annotations(
+        path: &Path,
+        annotations: serde_json::Value,
+        layer_bytes: Vec<u8>,
+        diff_id: &str,
+    ) {
         let config_bytes = test_config_bytes(diff_id);
         let config_hex = sha256_hex(&config_bytes);
         let layer_hex = sha256_hex(&layer_bytes);
@@ -3458,9 +3510,7 @@ mod tests {
                     "architecture": host.arch.to_string(),
                     "os": host.os.to_string(),
                 },
-                "annotations": {
-                    (OCI_REF_NAME_ANNOTATION): reference,
-                },
+                "annotations": annotations,
             }],
         }))
         .unwrap();
