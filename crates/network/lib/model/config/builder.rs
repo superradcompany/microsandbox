@@ -480,6 +480,9 @@ impl NetworkBuilder {
     }
 
     /// Set guest interface overrides.
+    ///
+    /// [`build`](Self::build) rejects an MTU below [`InterfaceOverrides::MIN_MTU`]
+    /// unless networking is disabled.
     pub fn interface(mut self, overrides: InterfaceOverrides) -> Self {
         self.config.interface = overrides;
         self
@@ -596,6 +599,9 @@ impl NetworkBuilder {
                 != self.config.tls.intercept_ca.key_path.is_some())
         {
             return Err(BuildError::IncompleteInterceptCaConfig);
+        }
+        if self.config.enabled {
+            self.config.interface.validate()?;
         }
         self.config.secrets.validate()?;
         Ok(self.config)
@@ -1312,6 +1318,54 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, BuildError::InvalidNat64Prefix { .. }));
+    }
+
+    #[test]
+    fn network_builder_enforces_interface_mtu_range() {
+        for mtu in [0, 67] {
+            let err = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu: Some(mtu),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap_err();
+
+            assert!(err.to_string().contains("between 68 and 65535"), "{err}");
+        }
+
+        for mtu in [None, Some(68), Some(65535)] {
+            let config = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+
+            assert_eq!(config.interface.mtu, mtu);
+        }
+    }
+
+    #[test]
+    fn network_builder_ignores_interface_mtu_while_disabled() {
+        let disabled = NetworkBuilder::new()
+            .interface(InterfaceOverrides {
+                mtu: Some(67),
+                ..Default::default()
+            })
+            .enabled(false)
+            .build()
+            .unwrap();
+
+        assert_eq!(disabled.interface.mtu, Some(67));
+
+        let err = NetworkBuilder::from_config(disabled)
+            .enabled(true)
+            .build()
+            .unwrap_err();
+
+        assert!(err.to_string().contains("between 68 and 65535"), "{err}");
     }
 
     #[test]

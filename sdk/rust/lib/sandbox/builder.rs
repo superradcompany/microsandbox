@@ -2723,6 +2723,14 @@ impl SandboxBuilder {
             network.dns.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
+            // The runtime creates no guest interface while networking is disabled.
+            if network.enabled {
+                network.interface.validate().map_err(|err| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "invalid network interface: {err}"
+                    ))
+                })?;
+            }
         }
 
         Ok(())
@@ -7486,5 +7494,84 @@ mod tests {
             from_patch.to_string().contains("port from 1 to 65535"),
             "{from_patch}"
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_enforces_interface_mtu_range_from_spec_json_and_patch() {
+        let base = SandboxBuilder::new("mtu-json")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+
+        for (mtu, valid) in [(67, false), (68, true), (65535, true)] {
+            let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+            spec_json["network"]["interface"] = serde_json::json!({ "mtu": mtu });
+            let from_json = SandboxBuilder::from_spec_json(&spec_json.to_string())
+                .unwrap()
+                .build()
+                .await;
+
+            let patch: crate::SandboxConfigPatch = serde_json::from_value(serde_json::json!({
+                "spec": { "network": { "interface": { "mtu": mtu } } }
+            }))
+            .unwrap();
+            let from_patch = SandboxBuilder::new("mtu-patch")
+                .image("alpine")
+                .overlay(patch)
+                .build()
+                .await;
+
+            for result in [from_json, from_patch] {
+                if valid {
+                    let interface = result.unwrap().spec.network.interface.unwrap();
+                    assert_eq!(interface.mtu, Some(mtu));
+                    continue;
+                }
+
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, crate::MicrosandboxError::InvalidConfig(_)),
+                    "{err}"
+                );
+                assert!(err.to_string().contains("between 68 and 65535"), "{err}");
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_ignores_interface_mtu_while_network_is_disabled() {
+        let base = SandboxBuilder::new("mtu-offline")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+        let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+        spec_json["network"]["interface"] = serde_json::json!({ "mtu": 67 });
+        let enabled = spec_json.to_string();
+        spec_json["network"]["enabled"] = false.into();
+        let disabled = spec_json.to_string();
+
+        for builder in [
+            SandboxBuilder::from_spec_json(&disabled).unwrap(),
+            SandboxBuilder::from_spec_json(&enabled)
+                .unwrap()
+                .disable_network(),
+        ] {
+            let network = builder.build().await.unwrap().spec.network;
+            assert!(!network.enabled);
+            assert_eq!(network.interface.unwrap().mtu, Some(67));
+        }
+
+        let err = SandboxBuilder::from_spec_json(&disabled)
+            .unwrap()
+            .network(|n| n.enabled(true))
+            .build()
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("between 68 and 65535"), "{err}");
     }
 }
