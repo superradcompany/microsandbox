@@ -100,14 +100,16 @@ pub(crate) fn do_readdirplus(
         .sum();
 
     let mut names_buf = Vec::with_capacity(total_name_bytes);
-    let mut name_ranges: Vec<(usize, usize)> = Vec::with_capacity(slice.len());
+    let mut name_ranges: Vec<Option<(usize, usize)>> = Vec::with_capacity(slice.len());
     for entry in slice {
         let name_bytes = snapshot.entry_name(entry);
-        let start = names_buf.len();
-        if name_bytes != b"." && name_bytes != b".." {
+        if name_bytes == b"." || name_bytes == b".." {
+            name_ranges.push(None);
+        } else {
+            let start = names_buf.len();
             names_buf.extend_from_slice(name_bytes);
+            name_ranges.push(Some((start, name_bytes.len())));
         }
-        name_ranges.push((start, name_bytes.len()));
     }
 
     let leaked: &'static [u8] = Box::leak(names_buf.into_boxed_slice());
@@ -117,11 +119,11 @@ pub(crate) fn do_readdirplus(
     // acquisitions and Arc refcount churn.
     let nodes = fs.nodes.read().unwrap();
 
-    for (snap_entry, &(name_start, name_len)) in slice.iter().zip(&name_ranges) {
-        let name_bytes = &leaked[name_start..name_start + name_len];
-        if name_bytes == b"." || name_bytes == b".." {
+    for (snap_entry, range) in slice.iter().zip(name_ranges) {
+        let Some((name_start, name_len)) = range else {
             continue;
-        }
+        };
+        let name_bytes = &leaked[name_start..name_start + name_len];
 
         let entry = if name_bytes == init_binary::INIT_FILENAME {
             init_binary::init_entry(fs.cfg.entry_timeout, fs.cfg.attr_timeout)

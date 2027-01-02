@@ -385,3 +385,103 @@ fn test_readdirplus_for_each_buffer_full_and_error_rollback() {
         1
     );
 }
+
+#[test]
+fn test_readdirplus_empty_and_nonempty_dir_name_packing() {
+    let sb = MemFsTestSandbox::new();
+
+    let empty_entry = sb.fuse_mkdir_root("empty_dir").unwrap();
+    let populated_entry = sb.fuse_mkdir_root("populated_dir").unwrap();
+    let (alpha_entry, alpha_fh) = sb
+        .fuse_create(populated_entry.inode, "alpha.txt", 0o644)
+        .unwrap();
+    sb.fs
+        .release(
+            MemFsTestSandbox::ctx(),
+            alpha_entry.inode,
+            0,
+            alpha_fh.unwrap(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let (beta_entry, beta_fh) = sb
+        .fuse_create(populated_entry.inode, "beta.txt", 0o644)
+        .unwrap();
+    sb.fs
+        .release(
+            MemFsTestSandbox::ctx(),
+            beta_entry.inode,
+            0,
+            beta_fh.unwrap(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+    // Empty non-root directory must not panic on `.` / `..` range indexing.
+    let (empty_handle, _) = sb.fuse_opendir(empty_entry.inode).unwrap();
+    let empty_handle = empty_handle.unwrap();
+    let empty_plus = sb
+        .fs
+        .readdirplus(
+            MemFsTestSandbox::ctx(),
+            empty_entry.inode,
+            empty_handle,
+            65536,
+            0,
+        )
+        .unwrap();
+    assert!(empty_plus.is_empty());
+    sb.fs
+        .releasedir(MemFsTestSandbox::ctx(), empty_entry.inode, 0, empty_handle)
+        .unwrap();
+
+    // Non-empty directory must return exact names for real entries after skipping `.` / `..`.
+    let (pop_handle, _) = sb.fuse_opendir(populated_entry.inode).unwrap();
+    let pop_handle = pop_handle.unwrap();
+    let pop_plus = sb
+        .fs
+        .readdirplus(
+            MemFsTestSandbox::ctx(),
+            populated_entry.inode,
+            pop_handle,
+            65536,
+            0,
+        )
+        .unwrap();
+    let names: Vec<&[u8]> = pop_plus.iter().map(|(de, _)| de.name).collect();
+    assert_eq!(names, vec![b"alpha.txt".as_slice(), b"beta.txt".as_slice()]);
+    let tail_plus = sb
+        .fs
+        .readdirplus(
+            MemFsTestSandbox::ctx(),
+            populated_entry.inode,
+            pop_handle,
+            65536,
+            pop_plus[0].0.offset,
+        )
+        .unwrap();
+    let tail_names: Vec<&[u8]> = tail_plus.iter().map(|(de, _)| de.name).collect();
+    assert_eq!(tail_names, vec![b"beta.txt".as_slice()]);
+    sb.fs
+        .releasedir(
+            MemFsTestSandbox::ctx(),
+            populated_entry.inode,
+            0,
+            pop_handle,
+        )
+        .unwrap();
+
+    sb.fs.batch_forget(
+        MemFsTestSandbox::ctx(),
+        vec![
+            (empty_entry.inode, 1),
+            (populated_entry.inode, 1),
+            (alpha_entry.inode, 1),
+            (beta_entry.inode, 1),
+        ],
+    );
+}
