@@ -439,7 +439,7 @@ impl SandboxModificationBuilder {
             local::refresh_binding_after_modify(&self.backend, &self.name, self.refresh).await;
             return Ok(result);
         }
-        local::apply(self, track_resize).await
+        Box::pin(local::apply(self, track_resize)).await
     }
 
     /// The id of the Cloud sandbox this builder was taken from.

@@ -214,6 +214,27 @@ fn reject_stale_agentd(workspace_root: &Path, binary: &Path) {
             );
         }
     }
+
+    // Workspace dependency pins also affect what gets compiled into `agentd`.
+    for manifest in ["Cargo.toml", "Cargo.lock"] {
+        let path = workspace_root.join(manifest);
+        if !path.is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+
+        if let Some(binary_time) = binary_time
+            && std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .is_some_and(|source_time| source_time > binary_time)
+        {
+            panic!(
+                "build/{AGENTD_BINARY} is older than workspace {manifest}. \
+                 Run `just build-agentd` to rebuild the guest agent binary."
+            );
+        }
+    }
 }
 
 #[cfg(feature = "embed-binaries")]

@@ -1627,6 +1627,25 @@ mod unix {
             )
             .await
             .unwrap();
+            if welcome.generation >= 4 {
+                let cap_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+                let cap_request = Envelope::decode(&cap_frame.body).unwrap();
+                assert_eq!(cap_request.t, "control.capabilities");
+                let runtime_caps = microsandbox_protocol::control::RuntimeCapabilities {
+                    disk_compact_owned: true,
+                    cpu_resize: true,
+                    ..Default::default()
+                };
+                codec::write_raw_frame(
+                    &mut framed,
+                    &Envelope::new(2, "control.capabilities.result", &runtime_caps)
+                        .unwrap()
+                        .frame(cap_frame.id, 1)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
 
             let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
             let compact_request = Envelope::decode(&compact_frame.body).unwrap();
@@ -1781,6 +1800,24 @@ mod unix {
             )
             .await
             .unwrap();
+            if welcome.generation >= 4 {
+                let cap_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+                let cap_request = Envelope::decode(&cap_frame.body).unwrap();
+                assert_eq!(cap_request.t, "control.capabilities");
+                let runtime_caps = microsandbox_protocol::control::RuntimeCapabilities {
+                    disk_compact_owned: true,
+                    ..Default::default()
+                };
+                codec::write_raw_frame(
+                    &mut framed,
+                    &Envelope::new(2, "control.capabilities.result", &runtime_caps)
+                        .unwrap()
+                        .frame(cap_frame.id, 1)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
 
             let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
             let compact_request = Envelope::decode(&compact_frame.body).unwrap();
@@ -1856,6 +1893,24 @@ mod unix {
             )
             .await
             .unwrap();
+            if welcome.generation >= 4 {
+                let cap_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+                let cap_request = Envelope::decode(&cap_frame.body).unwrap();
+                assert_eq!(cap_request.t, "control.capabilities");
+                let runtime_caps = microsandbox_protocol::control::RuntimeCapabilities {
+                    disk_compact_owned: true,
+                    ..Default::default()
+                };
+                codec::write_raw_frame(
+                    &mut framed,
+                    &Envelope::new(2, "control.capabilities.result", &runtime_caps)
+                        .unwrap()
+                        .frame(cap_frame.id, 1)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
 
             let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
             let compact_request = Envelope::decode(&compact_frame.body).unwrap();

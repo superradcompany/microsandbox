@@ -194,6 +194,11 @@ fn run_status(args: SecretStatusArgs) -> anyhow::Result<()> {
 }
 
 async fn run_migrate(args: SecretMigrateArgs) -> anyhow::Result<()> {
+    if args.prune_source && args.to.is_none() {
+        anyhow::bail!(
+            "--prune-source requires --to <keyring|file> so the source store to prune is explicit"
+        );
+    }
     let backend = common::resolve_local_backend()?;
     let local = common::local_backend_ref(&backend)?;
     let requested_to = args.to.map(SecretStoreMode::from);

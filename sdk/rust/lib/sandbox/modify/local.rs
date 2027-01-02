@@ -971,7 +971,19 @@ pub(super) async fn apply(
         }
     }
     if !restart_required {
-        let secret_store = local.map(LocalContext::secret_store).transpose()?;
+        let needs_secret_store = plan.changes.iter().any(|change| {
+            matches!(
+                change,
+                PlannedChange::Secret(planned)
+                    if matches!(planned.disposition, ModificationDisposition::Live)
+                        && matches!(planned.change, SecretChangeKind::Rotated)
+            )
+        });
+        let secret_store = if needs_secret_store {
+            local.map(LocalContext::secret_store).transpose()?
+        } else {
+            None
+        };
         let updates =
             live_secret_updates_with_store(&plan, &builder.patch, secret_store.as_ref()).await?;
         if !updates.is_empty() {
@@ -1194,7 +1206,7 @@ pub(super) async fn apply(
     if restart_required {
         let backend = &builder.backend;
         let handle = &handle;
-        start_or_restore_inner(
+        Box::pin(start_or_restore_inner(
             backend,
             handle,
             saved_config_json,
@@ -1219,7 +1231,7 @@ pub(super) async fn apply(
                 }
                 Ok(())
             },
-        )
+        ))
         .await?;
     } else {
         drop(named_volume_locks);
@@ -2515,11 +2527,16 @@ async fn start_after_modify(
 ) -> MicrosandboxResult<Sandbox> {
     match (backend.as_local(), handle.identity()) {
         (Some(local), SandboxIdentity::Local(id)) => {
-            local
-                .start_sandbox_with_options(backend.clone(), handle.name(), Some(id), mode, options)
-                .await
+            Box::pin(local.start_sandbox_with_options(
+                backend.clone(),
+                handle.name(),
+                Some(id),
+                mode,
+                options,
+            ))
+            .await
         }
-        _ => handle.refresh().await?.start_detached().await,
+        _ => Box::pin(handle.refresh().await?.start_detached()).await,
     }
 }
 

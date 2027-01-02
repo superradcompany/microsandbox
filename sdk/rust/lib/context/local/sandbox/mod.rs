@@ -415,10 +415,16 @@ impl LocalContext {
         let disk_reservations = std::mem::take(&mut options.disk_reservations);
         let started = async {
             let storage = CreationStorage::acquire(self, name)?;
-            self.prepare_sandbox_launch(&config, &storage, StoragePreparation::Existing)
+            Box::pin(self.prepare_sandbox_launch(&config, &storage, StoragePreparation::Existing))
                 .await?;
-            self.create_sandbox_inner(config, model.id, mode, lifecycle_guard, disk_reservations)
-                .await
+            Box::pin(self.create_sandbox_inner(
+                config,
+                model.id,
+                mode,
+                lifecycle_guard,
+                disk_reservations,
+            ))
+            .await
         }
         .await;
 

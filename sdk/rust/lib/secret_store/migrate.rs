@@ -367,7 +367,7 @@ impl<'a> LocalManagedSecrets<'a> {
     ) -> MicrosandboxResult<SecretMigrationReport> {
         if options.prune_source && options.to.is_none() {
             return Err(MicrosandboxError::InvalidConfig(
-                "--prune-source requires --to <keyring|file> so the source store to prune is explicit"
+                "pruning source secrets requires an explicit target secret store (`keyring` or `file`)"
                     .to_string(),
             ));
         }
@@ -392,7 +392,7 @@ impl<'a> LocalManagedSecrets<'a> {
                     let active = active_status.mode;
                     let other = mode.other();
                     return Err(MicrosandboxError::InvalidConfig(format!(
-                        "cannot prune source secrets from `{other}` while `{active}` is still the active secret store; activate `{mode}` first (via config.json or MSB_SECRET_STORE={mode}) and verify sandboxes before running --prune-source"
+                        "cannot prune source secrets from `{other}` while `{active}` is still the active secret store; activate `{mode}` first (via config.json or MSB_SECRET_STORE={mode}) and verify sandboxes before pruning source secrets"
                     )));
                 }
                 SecretStore::for_mode_with_secrets_dir(mode, secrets_dir.clone())?
@@ -487,7 +487,7 @@ impl<'a> LocalManagedSecrets<'a> {
         {
             if report.has_failures() || report.has_skipped() {
                 report.prune_message = Some(
-                    "skipped pruning source secrets because one or more sandboxes failed or were skipped; rerun with --prune-source once all rows succeed"
+                    "skipped pruning source secrets because one or more sandboxes failed or were skipped; rerun migration with source pruning once all rows succeed"
                         .to_string(),
                 );
             } else if !prunable_source_managed.is_empty() {
@@ -500,7 +500,7 @@ impl<'a> LocalManagedSecrets<'a> {
                 report.source_secrets_pruned = pruned;
                 if failure_count > 0 {
                     report.prune_message = Some(format!(
-                        "pruned {pruned} source secret(s), but {failure_count} could not be removed from the {} store; rerun with --prune-source to retry",
+                        "pruned {pruned} source secret(s), but {failure_count} could not be removed from the {} store; rerun migration with source pruning to retry",
                         source.mode()
                     ));
                 }
@@ -2653,8 +2653,8 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("--prune-source"), "{err}");
-            assert!(err.contains("--to"), "{err}");
+            assert!(err.contains("pruning source secrets"), "{err}");
+            assert!(err.contains("target secret store"), "{err}");
 
             // `--prune-source` also refuses to prune when the destination store is not active.
             let inactive_prune_err = local

@@ -79,6 +79,7 @@ impl PreparedJailedRun {
     }
 
     pub(super) fn spawn(self) -> io::Result<super::child::RuntimeChild> {
+        super::child_reaper::prepare()?;
         let child = self.launch.spawn(&self.resources.group)?;
         let broker = self.broker.spawn(&self.resources.group, &child)?;
         super::child::RuntimeChild::jailed(child, broker, self.ready, self.receipt, self.resources)

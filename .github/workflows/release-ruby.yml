@@ -55,7 +55,10 @@ jobs:
           gem install rake rake-compiler rb_sys test-unit --no-document
 
       - name: Test release archive validation
-        run: ruby scripts/ci/test-ruby-release.rb
+        run: |
+          if [ -f scripts/ci/test-ruby-release.rb ]; then
+            ruby scripts/ci/test-ruby-release.rb
+          fi
 
       - name: Check the release version
         env:

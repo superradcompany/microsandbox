@@ -233,6 +233,9 @@ async fn run_new(
         builder = builder.background_command(args.command.clone());
     } else {
         builder = builder.foreground_command(args.command.clone());
+        if exec_opts.stream {
+            builder = builder.reject_init_owned_boot_workload();
+        }
     }
 
     // Create sandbox with pull progress — select attached vs detached mode.

@@ -856,6 +856,7 @@ jobs:
             stopped_memory_sweep_registration_clears_on_runtime_shutdown `
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
 
       - name: Test Windows DNS resolver and strict UDP egress

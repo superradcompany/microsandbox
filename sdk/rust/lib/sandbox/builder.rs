@@ -84,6 +84,8 @@ pub struct SandboxBuilder {
     /// Local lifecycle owner. Omission follows the backend's supervisor availability policy.
     // Preserve omission so global policy can choose the default without overriding explicit intent.
     mode: Option<SandboxMode>,
+    /// Reject configs where image-init auto-resolution transfers the foreground workload to PID 1.
+    reject_init_owned_workload: bool,
 }
 
 /// Source of the configuration baseline used during final layering.
@@ -203,6 +205,7 @@ impl SandboxBuilder {
             canonical_snapshot_launch: false,
             explicit_env_replacement: false,
             mode: None,
+            reject_init_owned_workload: false,
         }
     }
 
@@ -929,6 +932,16 @@ impl SandboxBuilder {
     ) -> Self {
         self.config
             .set_foreground_command(command.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Reject configurations whose resolved boot workload would be owned by PID 1 init.
+    ///
+    /// Used by streaming foreground runs so the refusal fires during preflight before
+    /// replacement or VM startup can mutate state.
+    #[doc(hidden)]
+    pub fn reject_init_owned_boot_workload(mut self) -> Self {
+        self.reject_init_owned_workload = true;
         self
     }
 
@@ -1948,6 +1961,11 @@ impl SandboxBuilder {
         sandbox.caller_config_overrides = Some(Box::new(caller_config_overrides));
         self.materialize_config_scripts(&mut sandbox);
         self.validate(&mut sandbox)?;
+        if self.reject_init_owned_workload && sandbox.init_owns_workload {
+            return Err(MicrosandboxError::InvalidConfig(
+                "streaming execution is not supported for init-owned workloads; start the sandbox and execute the command separately".into(),
+            ));
+        }
 
         Ok(sandbox)
     }
@@ -3436,6 +3454,7 @@ impl From<SandboxConfig> for SandboxBuilder {
             config_source: ConfigSource::ExistingConfig(Box::new(patch)),
             canonical_snapshot_launch: false,
             mode: None,
+            reject_init_owned_workload: false,
         }
     }
 }
