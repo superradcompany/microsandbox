@@ -52,7 +52,7 @@ mod lease_recovery;
 pub(crate) mod metrics;
 mod mode;
 #[cfg(any(feature = "local", feature = "cloud"))]
-mod modify;
+pub(crate) mod modify;
 mod mount_presence;
 #[cfg(all(test, feature = "local"))]
 mod mount_presence_tests;

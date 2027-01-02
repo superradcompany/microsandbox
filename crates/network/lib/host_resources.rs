@@ -12,7 +12,7 @@ use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 
 use crate::certificate_authority::CertAuthority;
-use crate::config::NetworkConfig;
+use crate::config::{MultiTenantConfig, NetworkConfig};
 
 #[cfg(feature = "jailed-tls-responder")]
 pub mod denial;
@@ -110,7 +110,22 @@ impl PreparedNetworkResources {
     pub async fn prepare_with_operator_dns(
         config: &NetworkConfig,
         home: &Path,
-        operator: Option<&crate::config::MultiTenantConfig>,
+        operator: Option<&MultiTenantConfig>,
+    ) -> io::Result<Self> {
+        let mut resources = Self::prepare_with_operator_dns_without_ca(config, operator).await?;
+        if config.tls.enabled {
+            resources.intercept_ca = Some(prepare_ca(&config.tls, home)?);
+        }
+        resources.validate_for(config)?;
+        Ok(resources)
+    }
+
+    /// Resolve host DNS and upstream trust inputs without opening any host interception CA paths
+    /// or touching `$MSB_HOME/tls`. Callers attach a verified per-sandbox interception CA before
+    /// sealing and validating the final capability.
+    pub async fn prepare_with_operator_dns_without_ca(
+        config: &NetworkConfig,
+        operator: Option<&MultiTenantConfig>,
     ) -> io::Result<Self> {
         let nameservers = if let Some(operator) = operator {
             Ok(operator
@@ -172,29 +187,18 @@ impl PreparedNetworkResources {
             };
             extra_roots.insert(path.clone(), roots);
         }
-        let intercept_ca = config
-            .tls
-            .enabled
-            .then(|| prepare_ca(&config.tls, home))
-            .transpose()?;
         let resources = Self {
             routes: routes::HostRoutes::detect(),
             nameservers,
             native_roots,
             extra_roots,
-            intercept_ca,
+            intercept_ca: None,
         };
-        resources.validate_for(config)?;
+        resources.validate_trust_sources(config)?;
         Ok(resources)
     }
 
-    /// Require the exact configuration's resources. Missing entries are never read from disk.
-    pub fn validate_for(&self, config: &NetworkConfig) -> io::Result<()> {
-        if self.intercept_ca.is_some() != config.tls.enabled {
-            return Err(io::Error::other(
-                "prepared interception identity disagrees with configuration",
-            ));
-        }
+    fn validate_trust_sources(&self, config: &NetworkConfig) -> io::Result<()> {
         for path in config.tls.upstream_ca_cert.iter().chain(
             config
                 .tls
@@ -208,6 +212,17 @@ impl PreparedNetworkResources {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Require the exact configuration's resources. Missing entries are never read from disk.
+    pub fn validate_for(&self, config: &NetworkConfig) -> io::Result<()> {
+        if self.intercept_ca.is_some() != config.tls.enabled {
+            return Err(io::Error::other(
+                "prepared interception identity disagrees with configuration",
+            ));
+        }
+        self.validate_trust_sources(config)?;
         if let Some(ca) = &self.intercept_ca {
             CertAuthority::load(&ca.certificate, &ca.key).map_err(io::Error::other)?;
         }
@@ -403,5 +418,45 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].tag(), "CERTIFICATE");
         assert!(!String::from_utf8(bundle).unwrap().contains("PRIVATE KEY"));
+    }
+
+    #[tokio::test]
+    async fn prepare_without_ca_skips_host_ca_paths_and_accepts_attached_managed_ca() {
+        let ca = CertAuthority::generate();
+        let managed = PreparedInterceptCa {
+            certificate: ca.cert_pem(),
+            key: ca.key_pem(),
+        };
+        let mut config = NetworkConfig::default();
+        config.dns.nameservers = vec!["127.0.0.1:5353".parse().unwrap()];
+        config.tls.enabled = true;
+        // Point intercept_ca at a nonexistent path to prove it is never opened by this helper.
+        config.tls.intercept_ca.cert_path = Some(std::path::PathBuf::from("/nonexistent/ca.crt"));
+        config.tls.intercept_ca.key_path = Some(std::path::PathBuf::from("/nonexistent/ca.key"));
+
+        let mut prepared =
+            PreparedNetworkResources::prepare_with_operator_dns_without_ca(&config, None)
+                .await
+                .unwrap();
+        assert!(prepared.intercept_ca.is_none());
+        // Missing CA must fail validate_for until a verified managed CA is attached.
+        assert!(prepared.validate_for(&config).is_err());
+
+        prepared.intercept_ca = Some(managed);
+        prepared.validate_for(&config).unwrap();
+
+        #[cfg(feature = "engine")]
+        {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let network = crate::network::SmoltcpNetwork::new_prepared(
+                crate::ResolvedNetworkConfig::new(config.clone(), None),
+                0,
+                microsandbox_types::DeploymentProfile::SingleTenant,
+                &Default::default(),
+                std::sync::Arc::new(prepared),
+            )
+            .unwrap();
+            assert_eq!(network.ca_cert_pem(), Some(ca.cert_pem()));
+        }
     }
 }

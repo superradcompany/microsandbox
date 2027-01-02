@@ -72,6 +72,20 @@ impl LocalContext {
 }
 
 impl SupervisorJailerReadiness {
+    /// Whether the pinned jailed runtime companion supports managed per-sandbox TLS CAs.
+    pub fn supports_managed_tls_ca(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        match self._unavailable {}
+        #[cfg(all(target_os = "linux", feature = "net"))]
+        {
+            self._bundle.supports_managed_tls_ca
+        }
+        #[cfg(all(target_os = "linux", not(feature = "net")))]
+        {
+            false
+        }
+    }
+
     /// Check the caller's sparse request against the same operator policy as launch.
     pub fn validate_request(
         &self,

@@ -36,8 +36,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "::error::Run this workflow from the main branch."
+          if [[ "$GITHUB_REF" != "refs/heads/main" && "$GITHUB_REF" != refs/heads/releases/* ]]; then
+            echo "::error::Run this workflow from main or a releases/* branch."
             exit 1
           fi
 
@@ -155,10 +155,25 @@ jobs:
             exit 1
           fi
 
+          has_jailer=0
+          has_jail_runtime=0
+          [[ -f runtime/msb-jailer ]] && has_jailer=1
+          [[ -f runtime/msb-jail-runtime ]] && has_jail_runtime=1
+          if (( has_jailer != has_jail_runtime )); then
+            echo "::error::Runtime artifact must contain both msb-jailer and msb-jail-runtime, or neither (pre-jailer commit)."
+            exit 1
+          fi
+
           destination="packaging/docker/build/$ARCH"
           mkdir -p "$destination"
           install -m 755 runtime/msb "$destination/msb"
           install -m 755 runtime/msb-metrics "$destination/msb-metrics"
+          if (( has_jailer == 1 )); then
+            install -m 755 runtime/msb-jailer "$destination/msb-jailer"
+            install -m 755 runtime/msb-jail-runtime "$destination/msb-jail-runtime"
+          else
+            echo "Older runtime artifact without jailer binaries; staging msb and msb-metrics only."
+          fi
           install -m 644 "${firmware[0]}" "$destination/$(basename "${firmware[0]}")"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

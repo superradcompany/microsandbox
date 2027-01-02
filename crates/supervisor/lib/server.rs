@@ -1973,11 +1973,16 @@ fn capabilities(store: &SupervisorStore) -> SupervisorCapabilities {
         .map(str::to_owned)
         .collect(),
         isolation_profiles: profiles,
-        host_features: vec![
-            "transient_env_secrets".into(),
-            "snapshot_group_modes".into(),
-        ],
-        sandbox_spec_generation: 1,
+        host_features: [
+            Some("transient_env_secrets"),
+            Some("snapshot_group_modes"),
+            store.managed_tls_ca_feature(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect(),
+        sandbox_spec_generation: if cfg!(feature = "net") { 2 } else { 1 },
         operation_result_generation: 1,
     }
 }

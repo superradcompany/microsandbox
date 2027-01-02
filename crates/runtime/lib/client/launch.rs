@@ -166,6 +166,12 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// Linux `linux-jail-v1` runtimes can adopt a verified managed per-sandbox interception CA
+    /// over the sealed prepared-network handoff. Older `v0.9.0-rc.1`/`v0.9.0-rc.2` runtimes omit
+    /// this capability and only decode key-free jailed network payloads.
+    #[serde(default)]
+    pub jailed_managed_tls_ca: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

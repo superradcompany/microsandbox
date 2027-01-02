@@ -25,6 +25,9 @@ pub(crate) struct RestoreResources {
     /// Descriptor admitted during archive inspection, checked again before child publication.
     #[cfg(feature = "local")]
     pub archive_manifest: Option<std::sync::Arc<crate::snapshot::Manifest>>,
+    /// Full checkpoint archive carries a captured `intercept_ca_sha256` network binding.
+    #[cfg(feature = "local")]
+    pub archive_restores_intercept_ca: bool,
     /// Full restore requires captured external filesystems and additional disks unless waived.
     /// Kept operation-local: older SDK launches and direct branches retain their contract.
     pub require_complete: bool,
@@ -56,6 +59,7 @@ impl RestoreResources {
         #[cfg(feature = "local")]
         {
             self.archive_manifest = None;
+            self.archive_restores_intercept_ca = false;
             self.geometry = None;
         }
         self.portable_defaults_applied = false;

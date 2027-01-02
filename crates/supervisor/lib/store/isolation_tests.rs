@@ -245,7 +245,7 @@ async fn env_secret_transient_inputs_work_on_create_and_modify_without_persistin
         }],
         ..Default::default()
     });
-    let spec = microsandbox::supervisor_construction_document(&config, None).unwrap();
+    let spec = microsandbox::supervisor_construction_document(&config, None, false).unwrap();
     let slot_id = microsandbox::env_secret_slot_id(0).unwrap();
     assert_eq!(slot_id, InputSlotId(2));
 

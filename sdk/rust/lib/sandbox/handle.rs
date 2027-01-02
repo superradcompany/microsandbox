@@ -1065,6 +1065,7 @@ impl SandboxRecord {
 
     /// Restart this exact sandbox with explicit lifecycle options.
     pub async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sandbox> {
+        self.validate_restart_runtime().await?;
         #[cfg(feature = "local")]
         if let Some(local) = self.backend.as_local() {
             let SandboxIdentity::Local(expected_id) = self.identity() else {
@@ -1089,6 +1090,61 @@ impl SandboxRecord {
             .await
     }
 
+    /// Check runtime capabilities and managed TLS admission before a CLI or SDK restart stops
+    /// the current run.
+    #[doc(hidden)]
+    pub async fn validate_restart_runtime(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local() {
+            let config = self.config()?;
+            let expected_id = match self.identity() {
+                SandboxIdentity::Local(id) => Some(id),
+                SandboxIdentity::Cloud(_) => None,
+            };
+            let is_jailed =
+                matches!(
+                    crate::supervisor::current_effect_isolation(),
+                    crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_),
+                ) || crate::supervisor::sandbox_isolation_profile(local, &self.name, expected_id)
+                    .await?
+                    .as_deref()
+                    == Some(
+                        microsandbox_protocol::supervisor::HostIsolationProfile::LinuxJailV1
+                            .as_str(),
+                    );
+            #[cfg(feature = "net")]
+            if is_jailed {
+                let network = config.local_network_config()?;
+                if network.enabled && network.tls.enabled {
+                    if crate::supervisor::current_effect_lineage().is_none() {
+                        crate::supervisor::require_jailed_managed_tls_ca_for_local(local).await?;
+                    }
+                    let runtime = crate::setup::resolve_runtime(local.config())?;
+                    crate::runtime::launch_contract::require_jailed_managed_tls_ca_runtime(
+                        &runtime.msb_path,
+                        local.config(),
+                    )
+                    .await?;
+                    if let SandboxIdentity::Local(sandbox_id) = self.identity() {
+                        microsandbox_runtime::checkpoint::tls_identity::verify_managed_for_sandbox(
+                            &local.config().home(),
+                            sandbox_id,
+                            &network.tls.intercept_ca,
+                        )
+                        .map_err(MicrosandboxError::InvalidConfig)?;
+                    }
+                }
+            }
+            #[cfg(not(feature = "net"))]
+            if is_jailed && crate::supervisor::config_requests_tls(&config) {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "linux-jail-v1 TLS interception requires networking support (`net` feature)"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Stop and remove this exact sandbox using default graceful options.
     pub async fn destroy(&self) -> MicrosandboxResult<()> {
         self.destroy_with(DestroyOptions::default()).await

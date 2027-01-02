@@ -11,6 +11,8 @@ use microsandbox_network::host_resources::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::checkpoint::tls_identity::ManagedIdentity;
+
 use super::memory_handoff;
 
 //--------------------------------------------------------------------------------------------------
@@ -60,6 +62,21 @@ impl PreparedNetwork {
     ) -> io::Result<(Self, Option<HostHeldInterceptCa>)> {
         let (public, signer) = capture.split_for_jail(boot)?;
         Ok((Self::seal(boot, &public)?, signer))
+    }
+
+    /// Seal a verified per-sandbox managed CA into a read-only memfd for that sandbox's own
+    /// `linux-jail-v1` runtime. Taking [`ManagedIdentity`] guarantees the CA was verified via
+    /// `tls_identity::load_managed_for_sandbox` for this exact sandbox.
+    pub fn create_jailed_with_managed_ca(
+        boot: [u8; 16],
+        mut resources: PreparedNetworkResources,
+        managed_ca: ManagedIdentity,
+    ) -> io::Result<Self> {
+        if resources.intercept_ca.is_some() {
+            return Err(invalid());
+        }
+        resources.intercept_ca = Some(managed_ca.into_prepared_intercept_ca());
+        Self::seal(boot, &resources)
     }
 
     fn seal(boot: [u8; 16], resources: &impl Serialize) -> io::Result<Self> {
@@ -319,5 +336,83 @@ mod tests {
         let mut resources = resources();
         resources.native_roots[0].0 = vec![0; MAX_NETWORK_BYTES as usize];
         assert!(PreparedNetwork::create([1; 16], &resources).is_err());
+    }
+
+    #[test]
+    fn jailed_managed_ca_sealed_handoff_roundtrips_and_fails_closed() {
+        use crate::checkpoint::tls_identity;
+        use microsandbox_network::config::NetworkConfig;
+        use microsandbox_network::host_resources::PreparedInterceptCa;
+
+        let home = tempfile::tempdir().unwrap();
+        let configured = tls_identity::provision(home.path(), 1).unwrap();
+        let expected_cert = std::fs::read(configured.cert_path.as_ref().unwrap()).unwrap();
+        let expected_key = std::fs::read(configured.key_path.as_ref().unwrap()).unwrap();
+
+        let boot = [9; 16];
+        // Refuses resources that already carry an arbitrary interception CA.
+        let mut pre_populated = resources();
+        pre_populated.intercept_ca = Some(PreparedInterceptCa {
+            certificate: expected_cert.clone(),
+            key: expected_key.clone(),
+        });
+        let identity = tls_identity::load_managed_for_sandbox(home.path(), 1, &configured).unwrap();
+        assert!(
+            PreparedNetwork::create_jailed_with_managed_ca(boot, pre_populated, identity).is_err()
+        );
+
+        let identity = tls_identity::load_managed_for_sandbox(home.path(), 1, &configured).unwrap();
+        let sealed =
+            PreparedNetwork::create_jailed_with_managed_ca(boot, resources(), identity).unwrap();
+        // Read-only sealed memfd rejects writes.
+        assert!(sealed.file.write_all_at(b"bad", 0).is_err());
+
+        // Jailed adoption with TLS enabled succeeds for the exact boot and digest and validates.
+        let adopted = PreparedNetwork::adopt(
+            sealed.descriptor.clone(),
+            boot,
+            sealed.file.try_clone().unwrap(),
+        )
+        .unwrap();
+        let mut tls_config = NetworkConfig::default();
+        tls_config.tls.enabled = true;
+        adopted.validate_for(&tls_config).unwrap();
+        let adopted_ca = adopted.intercept_ca.as_ref().unwrap();
+        assert_eq!(adopted_ca.certificate, expected_cert);
+        assert_eq!(adopted_ca.key, expected_key);
+
+        // Wrong boot or tampered digest fails closed.
+        assert!(
+            PreparedNetwork::adopt(
+                sealed.descriptor.clone(),
+                [8; 16],
+                sealed.file.try_clone().unwrap(),
+            )
+            .is_err()
+        );
+        let mut bad_digest = sealed.descriptor.clone();
+        bad_digest.sha256[0] ^= 0xff;
+        assert!(
+            PreparedNetwork::adopt(bad_digest, boot, sealed.file.try_clone().unwrap()).is_err()
+        );
+
+        // Key-free jailed adoption refuses a managed-CA sealed memfd, and validate_for rejects a
+        // CA-less payload when TLS interception is enabled.
+        assert!(
+            PreparedNetwork::adopt_jailed_without_ca(
+                sealed.descriptor.clone(),
+                boot,
+                sealed.file.try_clone().unwrap(),
+            )
+            .is_err()
+        );
+        let (no_ca, _) = PreparedNetwork::create_jailed(boot, resources()).unwrap();
+        let adopted_no_ca = PreparedNetwork::adopt_jailed_without_ca(
+            no_ca.descriptor.clone(),
+            boot,
+            no_ca.file.try_clone().unwrap(),
+        )
+        .unwrap();
+        assert!(adopted_no_ca.validate_for(&tls_config).is_err());
     }
 }

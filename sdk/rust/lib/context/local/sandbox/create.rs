@@ -169,6 +169,124 @@ impl LocalContext {
         // reconciler can overflow an ordinary Tokio worker stack before the VM is launched.
         Box::pin(self.create_sandbox(backend, config, SpawnMode::Detached, Some(progress))).await
     }
+    /// Validate jailed TLS admission, companion capability, and full-restore signer availability
+    /// before `prepare_create_target` can stop or remove a replacement target.
+    async fn preflight_jailed_tls_create(&self, config: &SandboxConfig) -> MicrosandboxResult<()> {
+        if !matches!(
+            crate::supervisor::current_effect_isolation(),
+            crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_),
+        ) {
+            return Ok(());
+        }
+        #[cfg(feature = "net")]
+        {
+            let network = config.local_network_config()?;
+            // Forks (`branch_source.is_some()`) temporarily carry the source sandbox's managed
+            // CA paths until `adopt_capture` clones them into the child's own
+            // `sandbox-tls/<child_id>/` directory (and forks never set `replace_existing`).
+            if config.branch_source.is_none()
+                && network.enabled
+                && network.tls.enabled
+                && (network.tls.intercept_ca.cert_path.is_some()
+                    || network.tls.intercept_ca.key_path.is_some())
+            {
+                return Err(MicrosandboxError::InvalidConfig(
+                    "linux-jail-v1 TLS interception only permits this sandbox's managed per-sandbox CA; custom, shared host, or another sandbox's CAs are not supported"
+                        .into(),
+                ));
+            }
+            if config.snapshot_restore_mode == SnapshotRestoreMode::Full
+                && let Some(source) = config.checkpoint_restore.as_ref()
+            {
+                let expected =
+                    microsandbox_image::checkpoint::ObjectId::new(&source.checkpoint_root)
+                        .map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                let checkpoint =
+                    microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(
+                        &source.closure,
+                        Some(&expected),
+                    )
+                    .map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                let restores_intercept_ca = checkpoint.resources.iter().any(|resource| {
+                    resource.kind == "network"
+                        && resource.binding.contains_key("intercept_ca_sha256")
+                });
+                if restores_intercept_ca {
+                    if !config.spec.network.enabled
+                        || config
+                            .spec
+                            .network
+                            .tls
+                            .as_ref()
+                            .is_some_and(|tls| !tls.enabled)
+                    {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "linux-jail-v1 full restore of a TLS-intercepting checkpoint requires networking and TLS interception to remain enabled"
+                                .into(),
+                        ));
+                    }
+                    let artifact = source.closure.parent().ok_or_else(|| {
+                        MicrosandboxError::SnapshotIntegrity(
+                            "checkpoint has no artifact directory".into(),
+                        )
+                    })?;
+                    let available =
+                        microsandbox_runtime::checkpoint::tls_receipt::verify_available(
+                            &self.config().home(),
+                            artifact,
+                            &checkpoint.resources,
+                            &source.checkpoint_root,
+                        )
+                        .map_err(MicrosandboxError::Runtime)?;
+                    if !available {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "linux-jail-v1 full restore requires a verified local managed TLS signer; plaintext snapshot imports and archives omit the private signing key"
+                                .into(),
+                        ));
+                    }
+                    let runtime = crate::setup::resolve_runtime(self.config())?;
+                    launch_contract::require_jailed_managed_tls_ca_runtime(
+                        &runtime.msb_path,
+                        self.config(),
+                    )
+                    .await?;
+                } else if network.enabled && network.tls.enabled {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "linux-jail-v1 full restore cannot enable TLS interception for a checkpoint captured without a managed TLS signer; restore with --disk-only to provision a fresh per-sandbox CA"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            launch_contract::reject_jailed_tls_without_net(config)?;
+            if config.snapshot_restore_mode == SnapshotRestoreMode::Full
+                && let Some(source) = config.checkpoint_restore.as_ref()
+            {
+                let expected =
+                    microsandbox_image::checkpoint::ObjectId::new(&source.checkpoint_root)
+                        .map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                let checkpoint =
+                    microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(
+                        &source.closure,
+                        Some(&expected),
+                    )
+                    .map_err(|e| MicrosandboxError::SnapshotIntegrity(e.to_string()))?;
+                if checkpoint.resources.iter().any(|resource| {
+                    resource.kind == "network"
+                        && resource.binding.contains_key("intercept_ca_sha256")
+                }) {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "linux-jail-v1 TLS interception requires networking support (`net` feature)"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Local create path. Returns a complete [`Sandbox`] wrapping the supplied
     /// backend Arc.
     ///
@@ -422,6 +540,7 @@ impl LocalContext {
         // Runtime compatibility is independent of the upgraded catalog. Keep
         // unsupported requests from deleting a replace target before launch.
         launch_contract::validate_runtime_config(&config, self.config()).await?;
+        self.preflight_jailed_tls_create(&config).await?;
         let sandbox_dir = self.sandboxes_dir().join(&config.spec.name);
         // Installed sources and archives have separate materialization paths.
         let mut installed_checkpoint_restore = config.checkpoint_restore.take();
@@ -475,6 +594,7 @@ impl LocalContext {
                 validate_volume_mounts(&mut config.spec.mounts)?;
                 // Extracted checkpoint paths may introduce additional runtime requirements.
                 launch_contract::validate_runtime_config(&config, self.config()).await?;
+                self.preflight_jailed_tls_create(&config).await?;
 
                 config.snapshot_archive_source = None;
                 config.snapshot_base = None;
@@ -1278,7 +1398,8 @@ impl LocalContext {
                 )
                 .await?;
                 #[cfg(feature = "net")]
-                if !restoring
+                if config.checkpoint_restore.is_none()
+                    && _branch_pin.is_none()
                     && config.spec.network.enabled
                     && let Some(tls) = config.spec.network.tls.as_mut()
                     && tls.enabled
@@ -1287,6 +1408,8 @@ impl LocalContext {
                 {
                     // Persist ordinary explicit CA paths so restarts (including
                     // previous compatible runtimes) reopen exactly this identity.
+                    // Applies to both fresh creates and cold-boot/disk-only restores;
+                    // full execution restores and forks preserve their captured CA above.
                     tls.intercept_ca = microsandbox_runtime::checkpoint::tls_identity::provision(
                         &self.config().home(),
                         sandbox_id,

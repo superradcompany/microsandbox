@@ -741,13 +741,24 @@ pub(crate) async fn validate_runtime_config(
     network.secrets.validate().map_err(|error| {
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
     })?;
+    #[cfg(not(feature = "net"))]
+    reject_jailed_tls_without_net(config)?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    #[cfg(feature = "net")]
+    let needs_jailed_tls = matches!(
+        crate::supervisor::current_effect_isolation(),
+        crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_),
+    ) && network.enabled
+        && network.tls.enabled;
+    #[cfg(not(feature = "net"))]
+    let needs_jailed_tls = false;
+    let needs_feature_probe = needs_guard || needs_jailed_tls;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
         {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
@@ -761,7 +772,7 @@ pub(crate) async fn validate_runtime_config(
             .await?
         }
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
         {
             return Ok(());
         }
@@ -786,6 +797,10 @@ pub(crate) async fn validate_runtime_config(
     contract
         .require_network_capabilities(&runtime.msb_path, &network)
         .await?;
+    #[cfg(feature = "net")]
+    if needs_jailed_tls {
+        require_jailed_managed_tls_ca_runtime(&runtime.msb_path, global).await?;
+    }
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
@@ -1112,6 +1127,69 @@ pub(crate) async fn require_runtime_supervision(path: &Path) -> MicrosandboxResu
         "supervisor-owned prepared launch, runtime durability and bounded logs",
     )
     .await
+}
+
+/// Reject jailed TLS interception explicitly when networking support is compiled out so
+/// supervisor builds without `net` never silently discard jailed TLS intent.
+#[cfg(not(feature = "net"))]
+pub(crate) fn reject_jailed_tls_without_net(config: &SandboxConfig) -> MicrosandboxResult<()> {
+    if matches!(
+        crate::supervisor::current_effect_isolation(),
+        crate::supervisor::SupervisorRuntimeIsolation::LinuxJailV1(_),
+    ) && crate::supervisor::config_requests_tls(config)
+    {
+        return Err(MicrosandboxError::InvalidConfig(
+            "linux-jail-v1 TLS interception requires networking support (`net` feature)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Require a Linux runtime that can adopt a verified managed per-sandbox CA inside `linux-jail-v1`.
+/// Older `v0.9.0-rc.1`/`v0.9.0-rc.2` runtimes only accept key-free jailed network payloads.
+#[cfg(feature = "net")]
+pub(crate) async fn require_jailed_managed_tls_ca(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.jailed_managed_tls_ca,
+        "managed per-sandbox TLS interception under linux-jail-v1",
+    )
+    .await
+}
+
+/// Verify both the selected `msb` capability advertisement and, on Linux, the configured
+/// `msb-jail-runtime` companion before spawning or stopping an existing sandbox.
+#[cfg(feature = "net")]
+pub(crate) async fn require_jailed_managed_tls_ca_runtime(
+    msb_path: &Path,
+    global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    require_jailed_managed_tls_ca(msb_path).await?;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(policy) = global.supervisor.jailer.clone() else {
+            return Err(MicrosandboxError::InvalidConfig(
+                "linux-jail-v1 requires supervisor.jailer to be configured in config.json".into(),
+            ));
+        };
+        let msb = msb_path.to_path_buf();
+        let supported = tokio::task::spawn_blocking(move || {
+            super::jail_bundle::companion_supports_managed_tls_ca(&msb, &policy)
+        })
+        .await
+        .map_err(|error| {
+            MicrosandboxError::Runtime(format!("probe jailed runtime companion: {error}"))
+        })?;
+        if !supported {
+            return Err(MicrosandboxError::Runtime(
+                "upgrade required: the configured msb-jail-runtime companion does not support managed per-sandbox TLS interception under linux-jail-v1"
+                    .into(),
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = global;
+    Ok(())
 }
 
 /// Probe only when an accept queue size is requested. `machine` runtimes that predate the field decode
@@ -1455,6 +1533,32 @@ mod tests {
             "printf '%s' '{\"protocols\":[2],\"protected_guest_state\":true}'",
         );
         require_protected_guest_state(&patched).await.unwrap();
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn jailed_managed_tls_ca_requires_explicit_runtime_capability() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = script(
+            directory.path(),
+            "msb-rc2",
+            r#"printf '%s' '{"protocols":[2],"protected_guest_state":true,"prepared_host":true}'"#,
+        );
+        let err = require_jailed_managed_tls_ca(&old)
+            .await
+            .expect_err("older rc.1/rc.2 runtimes without jailed_managed_tls_ca must be rejected");
+        assert!(
+            err.to_string()
+                .contains("managed per-sandbox TLS interception under linux-jail-v1"),
+            "unexpected error: {err}"
+        );
+
+        let supported = script(
+            directory.path(),
+            "msb-managed-tls",
+            r#"printf '%s' '{"protocols":[2],"protected_guest_state":true,"prepared_host":true,"jailed_managed_tls_ca":true}'"#,
+        );
+        require_jailed_managed_tls_ca(&supported).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2447,6 +2551,7 @@ mod tests {
             "multi_tenant": true,
             "deferred_command_bindings": true,
             "restored_exec_limits": true,
+            "jailed_managed_tls_ca": true,
         }))
         .unwrap()
     }

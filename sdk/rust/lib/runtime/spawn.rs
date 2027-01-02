@@ -422,12 +422,31 @@ impl LocalContext {
                 .await?
         };
         #[cfg(feature = "net")]
-        if jailed && resolved_network.config().enabled && resolved_network.config().tls.enabled {
-            return Err(MicrosandboxError::InvalidConfig(
-                "TLS interception is not yet supported under linux-jail-v1 because CA signing keys cannot enter the jail"
-                    .into(),
-            ));
+        let jailed_managed_ca =
+            if jailed && resolved_network.config().enabled && resolved_network.config().tls.enabled
+            {
+                launch_contract::require_jailed_managed_tls_ca_runtime(
+                    &resolved_runtime.msb_path,
+                    global,
+                )
+                .await?;
+                Some(
+                    microsandbox_runtime::checkpoint::tls_identity::load_managed_for_sandbox(
+                        &global.home(),
+                        sandbox_id,
+                        &resolved_network.config().tls.intercept_ca,
+                    )
+                    .map_err(MicrosandboxError::InvalidConfig)?,
+                )
+            } else {
+                None
+            };
+        #[cfg(not(feature = "net"))]
+        if jailed {
+            launch_contract::reject_jailed_tls_without_net(config)?;
         }
+        #[cfg(all(feature = "net", not(target_os = "linux")))]
+        let _ = jailed_managed_ca;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
@@ -785,6 +804,8 @@ impl LocalContext {
                 recovery,
                 lifecycle_guard.as_raw_fd(),
                 jailed,
+                #[cfg(feature = "net")]
+                jailed_managed_ca,
             )
             .await
             {

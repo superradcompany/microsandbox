@@ -435,6 +435,18 @@ pub(super) fn prepare(
         agentd,
         runtime_version,
     )?;
+    #[cfg(feature = "net")]
+    if launch
+        .execution
+        .network
+        .as_ref()
+        .is_some_and(|network| network.config().enabled && network.config().tls.enabled)
+        && !bundle.supports_managed_tls_ca
+    {
+        return Err(invalid(
+            "selected msb-jail-runtime does not support managed per-sandbox TLS interception under linux-jail-v1; upgrade the jailer runtime bundle",
+        ));
+    }
     let (bootstrap_policy_digest, runtime_policy_digest) =
         microsandbox_jailer::jail_policy_digests(false)?;
     // Same package versions can contain different compiled filters. Bind the actual policy

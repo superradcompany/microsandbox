@@ -17,10 +17,10 @@ use microsandbox_protocol::supervisor::{
     ClientInstanceId, CompactSandboxIntent, CompactSandboxOptions, CreateSandboxIntent,
     CreateSnapshotArchiveIntent, CreateSnapshotArchiveResult, CreateSnapshotIntent,
     CreateSnapshotResult, DurableMutation, ForkChild, ForkSandboxIntent, ForkSandboxOptions,
-    ForkSandboxResult, HomeDigest, InputDeliveryId, InputRequirement, InputSlotId,
-    ModifySandboxIntent, Mutation, MutationSubmission, OperationAccepted, OperationLifecycle,
-    ResidentStateIntent, RestartSandboxIntent, RestoreSnapshotIntent, RuntimeBootId,
-    SandboxActionIntent, SandboxCreateOptions, SandboxLineageId, SandboxLocator,
+    ForkSandboxResult, HomeDigest, HostIsolationProfile, InputDeliveryId, InputRequirement,
+    InputSlotId, ModifySandboxIntent, Mutation, MutationSubmission, OperationAccepted,
+    OperationLifecycle, ResidentStateIntent, RestartSandboxIntent, RestoreSnapshotIntent,
+    RuntimeBootId, SandboxActionIntent, SandboxCreateOptions, SandboxLineageId, SandboxLocator,
     SensitiveRegistryAuth, SnapshotCaptureMode, SnapshotHeadUpdate, SnapshotHeadUpdateReason,
     StartSandboxIntent, SupervisorRequestId, TouchSandboxIntent, TouchSandboxResult,
     TransientInput, TransientInputDelivery, VersionedDocument, WatchOperationRequest,
@@ -60,7 +60,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_OPERATION_RECONNECTS: usize = 3;
 const TRANSIENT_ENV_SECRETS_FEATURE: &str = "transient_env_secrets";
+const JAILED_MANAGED_TLS_CA_FEATURE: &str = "jailed_managed_tls_ca";
+const JAILED_MANAGED_TLS_CA_PENDING_FEATURE: &str = "jailed_managed_tls_ca_pending";
 const SNAPSHOT_GROUP_MODES_FEATURE: &str = "snapshot_group_modes";
+const JAILED_TLS_PROBE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const JAILED_TLS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 tokio::task_local! {
     static EFFECT_SCOPE: EffectScope;
@@ -76,6 +80,7 @@ tokio::task_local! {
 struct SupervisorConnection {
     client: SupervisorClient,
     start_policy: SupervisorStartPolicy,
+    required_features: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,8 +126,36 @@ pub(crate) struct EffectControlFence {
 //--------------------------------------------------------------------------------------------------
 
 impl SupervisorConnection {
+    fn new(client: SupervisorClient, start_policy: SupervisorStartPolicy) -> Self {
+        Self {
+            client,
+            start_policy,
+            required_features: Vec::new(),
+        }
+    }
+
+    async fn require_host_feature(
+        &mut self,
+        feature: &'static str,
+        message: &'static str,
+    ) -> MicrosandboxResult<()> {
+        require_host_feature(&self.client, feature, message).await?;
+        if !self
+            .required_features
+            .iter()
+            .any(|(name, _)| *name == feature)
+        {
+            self.required_features.push((feature, message));
+        }
+        Ok(())
+    }
+
     async fn reconnect(&self, backend: &LocalBackend) -> MicrosandboxResult<Self> {
-        resolve(backend, self.start_policy).await
+        let mut replacement = resolve(backend, self.start_policy).await?;
+        for &(feature, message) in &self.required_features {
+            replacement.require_host_feature(feature, message).await?;
+        }
+        Ok(replacement)
     }
 }
 
@@ -180,14 +213,18 @@ pub(crate) async fn create(
     mode: crate::SupervisedMode,
     pull_progress: Option<microsandbox_image::PullProgressSender>,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, mode.start_policy).await?;
+    let mut client = resolve(local, mode.start_policy).await?;
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
     let create_options = take_create_options(&mut config, mode.jail_limits);
     let (input_requirements, transient_inputs, has_env_secrets) =
         take_create_transient_inputs(&mut config)?;
     if has_env_secrets {
-        require_transient_env_secrets_capability(&client).await?;
+        require_transient_env_secrets_capability(&mut client).await?;
+    }
+    let jailed = mode.creation_profile() == HostIsolationProfile::LinuxJailV1.as_str();
+    if jailed && config_requests_tls(&config) {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
     }
     let request = MutationSubmission {
         durable: DurableMutation {
@@ -197,7 +234,7 @@ pub(crate) async fn create(
                 intent: CreateSandboxIntent {
                     sandbox_lineage_id: new_lineage_id(),
                     name: name.clone(),
-                    spec: supervisor_construction_document(&config, None)?,
+                    spec: supervisor_construction_document(&config, None, jailed)?,
                     create_options,
                     isolation_profile: mode.creation_profile().into(),
                 },
@@ -235,14 +272,18 @@ pub(crate) async fn restore(
     mode: crate::SupervisedMode,
     pull_progress: Option<microsandbox_image::PullProgressSender>,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, mode.start_policy).await?;
+    let mut client = resolve(local, mode.start_policy).await?;
     let name = config.spec.name.clone();
     let creation_progress = config.creation_progress.clone();
     let create_options = take_create_options(&mut config, mode.jail_limits);
     let (input_requirements, transient_inputs, has_env_secrets) =
         take_create_transient_inputs(&mut config)?;
     if has_env_secrets {
-        require_transient_env_secrets_capability(&client).await?;
+        require_transient_env_secrets_capability(&mut client).await?;
+    }
+    let jailed = mode.creation_profile() == HostIsolationProfile::LinuxJailV1.as_str();
+    if jailed && (config_requests_tls(&config) || restore_may_enable_tls(&config)) {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
     }
     let submission = RestoreSnapshot(MutationSubmission {
         durable: DurableMutation {
@@ -252,7 +293,7 @@ pub(crate) async fn restore(
                 intent: RestoreSnapshotIntent {
                     sandbox_lineage_id: new_lineage_id(),
                     name: name.clone(),
-                    options: supervisor_construction_document(&config, Some(source))?,
+                    options: supervisor_construction_document(&config, Some(source), jailed)?,
                     create_options,
                     isolation_profile: mode.creation_profile().into(),
                 },
@@ -537,6 +578,33 @@ pub(crate) fn next_effect_control_fence() -> Option<EffectControlFence> {
         .ok()
 }
 
+/// Look up the durable `isolation_profile` for a locally supervised sandbox directly from the
+/// catalog without opening or starting a supervisor connection.
+pub(crate) async fn sandbox_isolation_profile(
+    backend: &LocalBackend,
+    name: &str,
+    expected_id: Option<i32>,
+) -> MicrosandboxResult<Option<String>> {
+    let row = backend
+        .db()
+        .await?
+        .read()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT sandbox_id, isolation_profile FROM sandbox_local_control WHERE sandbox_name = ? AND preferred_control_mode = 'supervised'",
+            [name.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let sandbox_id: Option<i32> = row.try_get("", "sandbox_id")?;
+    if expected_id.is_some() && sandbox_id != expected_id {
+        return Ok(None);
+    }
+    Ok(Some(row.try_get("", "isolation_profile")?))
+}
+
 pub(crate) async fn supervised_locator(
     backend: &LocalBackend,
     name: &str,
@@ -605,7 +673,18 @@ pub(crate) async fn start(
     detached: bool,
     start_policy: SupervisorStartPolicy,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, start_policy).await?;
+    let mut client = resolve(local, start_policy).await?;
+    if control_mode != Some(microsandbox_protocol::supervisor::LocalControlMode::Direct)
+        && sandbox_isolation_profile(local, name, None)
+            .await?
+            .as_deref()
+            == Some(HostIsolationProfile::LinuxJailV1.as_str())
+        && load_saved_config(local, name)
+            .await?
+            .is_some_and(|config| config_requests_tls(&config))
+    {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
+    }
     let request = StartSandbox(Mutation {
         supervisor_request_id: new_request_id(),
         expected_catalog_revision: None,
@@ -702,7 +781,17 @@ pub(crate) async fn restart(
     sandbox: SandboxLocator,
     options: crate::sandbox::RestartOptions,
 ) -> MicrosandboxResult<Sandbox> {
-    let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    let mut client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    if sandbox_isolation_profile(local, name, None)
+        .await?
+        .as_deref()
+        == Some(HostIsolationProfile::LinuxJailV1.as_str())
+        && load_saved_config(local, name)
+            .await?
+            .is_some_and(|config| config_requests_tls(&config))
+    {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
+    }
     let timeout_ms = u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX);
     let request = RestartSandbox(Mutation {
         supervisor_request_id: new_request_id(),
@@ -822,7 +911,7 @@ pub(crate) async fn modify(
             SupervisorStartPolicy::Autostart
         }
     };
-    let client = resolve(local, start_policy).await?;
+    let mut client = resolve(local, start_policy).await?;
     let mut requirements = Vec::new();
     let mut inputs = Vec::new();
     let mut has_env_secrets = false;
@@ -864,7 +953,17 @@ pub(crate) async fn modify(
         }
     }
     if has_env_secrets {
-        require_transient_env_secrets_capability(&client).await?;
+        require_transient_env_secrets_capability(&mut client).await?;
+    }
+    if sandbox_isolation_profile(local, name, None)
+        .await?
+        .as_deref()
+        == Some(HostIsolationProfile::LinuxJailV1.as_str())
+        && load_saved_config(local, name)
+            .await?
+            .is_some_and(|config| modify_requests_tls(&config, &patch))
+    {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
     }
     let request = ModifySandbox(MutationSubmission {
         durable: DurableMutation {
@@ -947,14 +1046,14 @@ pub(crate) async fn create_snapshot(
 ) -> MicrosandboxResult<crate::snapshot::Checkpoint> {
     let source = config.source_sandbox.clone();
     let options = payload::snapshot_capture_options(config)?;
-    let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    let mut client = resolve(local, SupervisorStartPolicy::Autostart).await?;
     if !capture_mode.is_legacy() {
-        require_host_feature(
-            &client,
-            SNAPSHOT_GROUP_MODES_FEATURE,
-            "the running supervisor does not support supervised named snapshot groups or checkpoints; restart or upgrade the supervisor",
-        )
-        .await?;
+        client
+            .require_host_feature(
+                SNAPSHOT_GROUP_MODES_FEATURE,
+                "the running supervisor does not support supervised named snapshot groups or checkpoints; restart or upgrade the supervisor",
+            )
+            .await?;
     }
     let request = CreateSnapshot(Mutation {
         supervisor_request_id: new_request_id(),
@@ -1058,9 +1157,24 @@ pub(crate) async fn fork_many(
     names: Vec<String>,
     guest_flush: microsandbox_types::GuestFlush,
 ) -> MicrosandboxResult<Vec<crate::sandbox::ForkOutcome>> {
-    let client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    let mut client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    let jailed = sandbox_isolation_profile(local, source, None)
+        .await?
+        .as_deref()
+        == Some(HostIsolationProfile::LinuxJailV1.as_str());
+    let jailed_tls = jailed
+        && (config_requests_tls(&options)
+            || load_active_or_saved_config(local, source)
+                .await?
+                .is_some_and(|config| config_requests_tls(&config)));
+    if jailed_tls {
+        require_jailed_managed_tls_ca_capability(&mut client).await?;
+    }
     let creation_progress = options.creation_progress.clone();
-    let patch = supervisor_construction_document(&options, None)?;
+    let mut patch = supervisor_construction_document(&options, None, jailed)?;
+    if jailed_tls {
+        patch.schema_generation = payload::SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA;
+    }
     let children = names
         .iter()
         .map(|name| ForkChild {
@@ -1385,10 +1499,7 @@ async fn resolve(
     }
     let initial_error = match connect(backend).await? {
         Ok(client) => {
-            return Ok(SupervisorConnection {
-                client,
-                start_policy,
-            });
+            return Ok(SupervisorConnection::new(client, start_policy));
         }
         Err(error) => error,
     };
@@ -1411,10 +1522,7 @@ async fn resolve(
     loop {
         match connect(backend).await? {
             Ok(client) => {
-                return Ok(SupervisorConnection {
-                    client,
-                    start_policy,
-                });
+                return Ok(SupervisorConnection::new(client, start_policy));
             }
             Err(error) if autostartable_connection_failure(error.kind) => {}
             Err(error) => return Err(client_error(error)),
@@ -1423,10 +1531,7 @@ async fn resolve(
             // A concurrent SDK may have won the singleton race. The shared endpoint, not this
             // child process, determines whether autostart succeeded.
             if let Ok(client) = connect(backend).await? {
-                return Ok(SupervisorConnection {
-                    client,
-                    start_policy,
-                });
+                return Ok(SupervisorConnection::new(client, start_policy));
             }
             let log_path = backend
                 .config()
@@ -1619,15 +1724,154 @@ fn take_create_transient_inputs(
     Ok((requirements, delivery, has_env_secrets))
 }
 
-async fn require_transient_env_secrets_capability(
-    client: &SupervisorClient,
+/// Verify that the local supervisor supports managed per-sandbox TLS interception before a
+/// caller outside an active supervisor effect (such as `msb restart --force` on a paused VM)
+/// stops the sandbox.
+pub(crate) async fn require_jailed_managed_tls_ca_for_local(
+    local: &LocalBackend,
 ) -> MicrosandboxResult<()> {
-    require_host_feature(
-        client,
-        TRANSIENT_ENV_SECRETS_FEATURE,
-        "the running supervisor does not support forwarding caller environment secrets; restart or upgrade the supervisor",
-    )
-    .await
+    let mut client = resolve(local, SupervisorStartPolicy::Autostart).await?;
+    require_jailed_managed_tls_ca_capability(&mut client).await
+}
+
+/// If a local supervisor is already running for `local`, verify it advertises managed per-sandbox
+/// TLS CA support without autostarting one. Used by read-only dry-runs so upgraded binaries do not
+/// report a clean plan while an older supervisor is still serving.
+pub(crate) async fn require_jailed_managed_tls_ca_if_running(
+    local: &LocalBackend,
+) -> MicrosandboxResult<()> {
+    local.config().supervisor.require_enabled()?;
+    let client = match connect(local).await? {
+        Ok(client) => client,
+        Err(error) if autostartable_connection_failure(error.kind) => return Ok(()),
+        Err(error) => return Err(client_error(error)),
+    };
+    let mut connection = SupervisorConnection::new(client, SupervisorStartPolicy::RequireRunning);
+    require_jailed_managed_tls_ca_capability(&mut connection).await
+}
+
+async fn require_transient_env_secrets_capability(
+    client: &mut SupervisorConnection,
+) -> MicrosandboxResult<()> {
+    client
+        .require_host_feature(
+            TRANSIENT_ENV_SECRETS_FEATURE,
+            "the running supervisor does not support forwarding caller environment secrets; restart or upgrade the supervisor",
+        )
+        .await
+}
+
+async fn require_jailed_managed_tls_ca_capability(
+    client: &mut SupervisorConnection,
+) -> MicrosandboxResult<()> {
+    client
+        .require_host_feature(
+            JAILED_MANAGED_TLS_CA_FEATURE,
+            "the running supervisor does not have linux-jail-v1 managed per-sandbox TLS CA support available; ensure supervisor.jailer is ready and upgrade or restart the supervisor if needed",
+        )
+        .await
+}
+
+async fn load_saved_config(
+    local: &LocalBackend,
+    name: &str,
+) -> MicrosandboxResult<Option<SandboxConfig>> {
+    let row = local
+        .db()
+        .await?
+        .read()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT config FROM sandbox WHERE name = ?",
+            [name.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let config_json: String = row.try_get("", "config")?;
+    Ok(serde_json::from_str::<SandboxConfig>(&config_json).ok())
+}
+
+async fn load_active_or_saved_config(
+    local: &LocalBackend,
+    name: &str,
+) -> MicrosandboxResult<Option<SandboxConfig>> {
+    let row = local
+        .db()
+        .await?
+        .read()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT active_config, config FROM sandbox WHERE name = ?",
+            [name.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let active: Option<String> = row.try_get("", "active_config")?;
+    if let Some(json) = active.filter(|s| !s.is_empty())
+        && let Ok(config) = serde_json::from_str::<SandboxConfig>(&json)
+    {
+        return Ok(Some(config));
+    }
+    let config_json: String = row.try_get("", "config")?;
+    Ok(serde_json::from_str::<SandboxConfig>(&config_json).ok())
+}
+
+pub(crate) fn config_requests_tls(config: &SandboxConfig) -> bool {
+    #[cfg(feature = "net")]
+    {
+        config
+            .local_network_config()
+            .is_ok_and(|network| network.enabled && network.tls.enabled)
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        config.spec.network.enabled
+            && match config.spec.network.tls.as_ref() {
+                Some(tls) => tls.enabled,
+                None => {
+                    config.spec.network.secrets.as_ref().is_some_and(|secrets| {
+                        secrets.secrets.iter().any(|s| s.require_tls_identity)
+                    })
+                }
+            }
+    }
+}
+
+fn modify_requests_tls(
+    saved: &SandboxConfig,
+    patch: &crate::sandbox::SandboxModificationPatch,
+) -> bool {
+    saved.spec.network.enabled
+        && (config_requests_tls(saved)
+            || crate::sandbox::modify::secret_patch_requires_tls_enable(saved, patch))
+}
+
+fn restore_may_enable_tls(config: &SandboxConfig) -> bool {
+    if config.snapshot_restore_mode != crate::sandbox::config::SnapshotRestoreMode::Full {
+        return false;
+    }
+    if config.restore_resources.archive_restores_intercept_ca {
+        return true;
+    }
+    config.checkpoint_restore.as_ref().is_some_and(|source| {
+        let Ok(expected) = microsandbox_image::checkpoint::ObjectId::new(&source.checkpoint_root)
+        else {
+            return false;
+        };
+        microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(
+            &source.closure,
+            Some(&expected),
+        )
+        .is_ok_and(|checkpoint| {
+            checkpoint.resources.iter().any(|resource| {
+                resource.kind == "network" && resource.binding.contains_key("intercept_ca_sha256")
+            })
+        })
+    })
 }
 
 async fn require_host_feature(
@@ -1635,18 +1879,47 @@ async fn require_host_feature(
     feature: &str,
     message: &str,
 ) -> MicrosandboxResult<()> {
-    let capabilities = client
-        .request_typed(&GetSupervisorCapabilities)
-        .await
-        .map_err(client_error)?;
-    if capabilities
-        .host_features
-        .iter()
-        .any(|advertised| advertised == feature)
-    {
-        return Ok(());
+    let deadline = tokio::time::Instant::now() + JAILED_TLS_PROBE_WAIT_TIMEOUT;
+    loop {
+        let request = client.request_typed(&GetSupervisorCapabilities);
+        let capabilities = if feature == JAILED_MANAGED_TLS_CA_FEATURE {
+            tokio::time::timeout_at(deadline, request)
+                .await
+                .map_err(|_| {
+                    MicrosandboxError::Runtime(
+                        "timed out waiting for supervisor linux-jail-v1 readiness check to complete"
+                            .into(),
+                    )
+                })?
+                .map_err(client_error)?
+        } else {
+            request.await.map_err(client_error)?
+        };
+        if capabilities
+            .host_features
+            .iter()
+            .any(|advertised| advertised == feature)
+        {
+            return Ok(());
+        }
+        if feature == JAILED_MANAGED_TLS_CA_FEATURE
+            && capabilities
+                .host_features
+                .iter()
+                .any(|advertised| advertised == JAILED_MANAGED_TLS_CA_PENDING_FEATURE)
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(MicrosandboxError::Runtime(
+                    "timed out waiting for supervisor linux-jail-v1 readiness check to complete"
+                        .into(),
+                ));
+            }
+            tokio::time::sleep(JAILED_TLS_PROBE_POLL_INTERVAL.min(remaining)).await;
+            continue;
+        }
+        return Err(MicrosandboxError::InvalidConfig(message.into()));
     }
-    Err(MicrosandboxError::InvalidConfig(message.into()))
 }
 
 fn from_wire_head_update(update: SnapshotHeadUpdate) -> crate::snapshot::HeadUpdate {
@@ -1913,10 +2186,7 @@ mod tests {
         drop(handshake.await.unwrap());
         // Make closure conclusive before the first recovery attempt, without a timing sleep.
         client.close().await;
-        SupervisorConnection {
-            client,
-            start_policy: SupervisorStartPolicy::RequireRunning,
-        }
+        SupervisorConnection::new(client, SupervisorStartPolicy::RequireRunning)
     }
 
     #[tokio::test]
