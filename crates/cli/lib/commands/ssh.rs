@@ -1,5 +1,6 @@
 //! `msb ssh` command — connect to and serve sandboxes over SSH.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -277,35 +278,40 @@ async fn run_authorize(args: SshAuthorizeArgs) -> anyhow::Result<()> {
     let (key_base64, line) = parse_public_key_line(&key_text)?;
     let local_backend = microsandbox::LocalContext::lazy()?;
     let ssh_dir = local_backend.config().ssh_dir();
-    create_secure_dir(&ssh_dir).await?;
     let authorized_keys = ssh_dir.join("authorized_keys");
+    if authorize_key_in_dir(&ssh_dir, &key_base64, &line)? {
+        ui::success("Authorized key", &authorized_keys.display().to_string());
+    } else {
+        ui::success("Already authorized", &authorized_keys.display().to_string());
+    }
+    Ok(())
+}
 
-    let existing = tokio::fs::read_to_string(&authorized_keys)
-        .await
-        .unwrap_or_default();
+/// Add an authorized key under `ssh_dir`, refusing links and publishing atomically.
+///
+/// The SSH directory and `authorized_keys` are user-controlled host paths. Resolve each
+/// entry's metadata without following links so a symbolic link cannot redirect reads,
+/// permission changes, or appends into an unrelated file.
+fn authorize_key_in_dir(ssh_dir: &Path, key_base64: &str, line: &str) -> anyhow::Result<bool> {
+    ensure_secure_dir(ssh_dir)?;
+    let authorized_keys = ssh_dir.join("authorized_keys");
+    let existing = read_authorized_keys(&authorized_keys)?;
     for existing_line in existing.lines() {
         if let Ok((existing_base64, _)) = parse_public_key_line(existing_line)
             && existing_base64 == key_base64
         {
-            ui::success("Already authorized", &authorized_keys.display().to_string());
-            return Ok(());
+            return Ok(false);
         }
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&authorized_keys)
-        .await
-        .with_context(|| format!("failed to open {}", authorized_keys.display()))?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        file.write_all(b"\n").await?;
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
     }
-    file.write_all(format!("{line}\n").as_bytes()).await?;
-    file.flush().await?;
-    set_private_file_permissions(&authorized_keys).await?;
-    ui::success("Authorized key", &authorized_keys.display().to_string());
-    Ok(())
+    updated.push_str(line);
+    updated.push('\n');
+    write_authorized_keys(&authorized_keys, &updated)?;
+    Ok(true)
 }
 
 fn resolve_sandbox_name(name: Option<String>, sandbox: Option<String>) -> anyhow::Result<String> {
@@ -400,22 +406,152 @@ fn parse_public_key_line(line: &str) -> anyhow::Result<(String, String)> {
     Ok((key.public_key_base64(), canonical))
 }
 
-async fn create_secure_dir(path: &Path) -> anyhow::Result<()> {
-    tokio::fs::create_dir_all(path).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+fn ensure_secure_dir(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => reject_link_or_non_dir(path, &metadata)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            microsandbox_utils::private_file::create_private_dir_all(path)
+                .with_context(|| format!("failed to create {}", path.display()))?;
+            let metadata = fs::symlink_metadata(path)
+                .with_context(|| format!("failed to inspect {}", path.display()))?;
+            reject_link_or_non_dir(path, &metadata)?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    microsandbox_utils::private_file::harden_existing_directory(path)
+        .with_context(|| format!("failed to secure {}", path.display()))
+}
+
+fn reject_link_or_non_dir(path: &Path, metadata: &fs::Metadata) -> anyhow::Result<()> {
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!("refusing to use symbolic link {}", path.display());
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("SSH directory is not a directory: {}", path.display());
     }
     Ok(())
 }
 
-async fn set_private_file_permissions(_path: &Path) -> anyhow::Result<()> {
+fn read_authorized_keys(path: &Path) -> anyhow::Result<String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!("refusing to use symbolic link {}", path.display());
+            }
+            if !metadata.is_file() {
+                anyhow::bail!(
+                    "authorized keys path is not a regular file: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_file(path)
+        .with_context(|| format!("failed to secure {}", path.display()))?;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o600)).await?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            anyhow::bail!(
+                "authorized keys must be a single-link regular file: {}",
+                path.display()
+            );
+        }
+    }
+    let mut contents = String::new();
+    std::io::Read::read_to_string(&mut file, &mut contents)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    Ok(contents)
+}
+
+fn write_authorized_keys(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to stage {}", path.display()))?;
+    microsandbox_utils::private_file::harden(staging.as_file(), false)
+        .with_context(|| format!("failed to secure staged {}", path.display()))?;
+    std::io::Write::write_all(&mut staging, contents.as_bytes())?;
+    staging.as_file().sync_all()?;
+    let (file, temporary) = staging.keep().map_err(|error| error.error)?;
+    drop(file);
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("failed to write {}", path.display()));
+    }
+    sync_parent_dir(parent)?;
+    Ok(())
+}
+
+fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(temporary, target)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+
+        let temporary = temporary
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let target = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let moved = unsafe {
+            MoveFileExW(
+                temporary.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn sync_parent_dir(parent: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .with_context(|| format!("failed to open {}", parent.display()))?
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
 }
 
@@ -491,5 +627,109 @@ mod tests {
             panic!("expected serve subcommand");
         };
         assert_eq!(serve.user.as_deref(), Some("nonroot"));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn authorize_rejects_symlinked_authorized_keys_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let ssh_dir = root.path().join("ssh");
+        fs::create_dir(&ssh_dir).unwrap();
+        let authorized_keys = ssh_dir.join("authorized_keys");
+
+        let victim = root.path().join("victim");
+        fs::write(&victim, "keep\n").unwrap();
+        symlink(&victim, &authorized_keys).unwrap();
+
+        let error = authorize_key_in_dir(&ssh_dir, "new-key", "ssh-ed25519 new-key").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("symbolic link"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(
+            fs::symlink_metadata(&authorized_keys)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_file(&authorized_keys).unwrap();
+        let missing_target = root.path().join("unrelated");
+        symlink(&missing_target, &authorized_keys).unwrap();
+        assert!(authorize_key_in_dir(&ssh_dir, "new-key", "ssh-ed25519 new-key").is_err());
+        assert!(!missing_target.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn authorize_rejects_symlinked_ssh_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("real-ssh");
+        fs::create_dir(&real_dir).unwrap();
+        let ssh_dir = root.path().join("ssh");
+        symlink(&real_dir, &ssh_dir).unwrap();
+
+        let error = authorize_key_in_dir(&ssh_dir, "new-key", "ssh-ed25519 new-key").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("symbolic link"),
+            "unexpected error: {message}"
+        );
+        assert!(!real_dir.join("authorized_keys").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn authorize_rejects_hardlinked_authorized_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let ssh_dir = root.path().join("ssh");
+        fs::create_dir(&ssh_dir).unwrap();
+        let victim = root.path().join("victim");
+        fs::write(&victim, "keep\n").unwrap();
+        let authorized_keys = ssh_dir.join("authorized_keys");
+        fs::hard_link(&victim, &authorized_keys).unwrap();
+
+        let error = authorize_key_in_dir(&ssh_dir, "new-key", "ssh-ed25519 new-key").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("single-link"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn authorize_appends_key_and_sets_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let ssh_dir = root.path().join("ssh");
+        fs::create_dir(&ssh_dir).unwrap();
+        fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let authorized_keys = ssh_dir.join("authorized_keys");
+        fs::write(&authorized_keys, "ssh-ed25519 existing").unwrap();
+        fs::set_permissions(&authorized_keys, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            authorize_key_in_dir(&ssh_dir, "new-base64", "ssh-ed25519 new-base64 note").unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(&authorized_keys).unwrap(),
+            "ssh-ed25519 existing\nssh-ed25519 new-base64 note\n"
+        );
+        assert_eq!(
+            fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&authorized_keys).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
