@@ -34,7 +34,7 @@ use std::str::FromStr;
 use ipnetwork::IpNetwork;
 use microsandbox_types::{NetworkRateLimitDirection, RateLimitConfigError};
 
-use crate::config::InvalidTcpAcceptQueueSize;
+use crate::config::{InvalidInterfaceMtu, InvalidTcpAcceptQueueSize};
 use crate::secrets::config::SecretConfigError;
 
 use super::{
@@ -93,6 +93,14 @@ pub enum BuildError {
         /// Underlying range error.
         #[from]
         source: InvalidTcpAcceptQueueSize,
+    },
+
+    /// The configured guest interface MTU is outside `68..=65535`.
+    #[error("{source}")]
+    InvalidInterfaceMtu {
+        /// Underlying range error.
+        #[from]
+        source: InvalidInterfaceMtu,
     },
 
     /// A NAT64 prefix must be an IPv6 `/96` network.

@@ -411,4 +411,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn validate_offline_validates_interface_mtu_bounds() {
+        use microsandbox_types::{
+            InterfaceOverridesPatch, NetworkSpecPatch, OciRootfsSource, RootfsSource,
+            SandboxSpecPatch,
+        };
+
+        let make_patch = |mtu: u16| SandboxConfigPatch {
+            spec: SandboxSpecPatch::new()
+                .name("mtu-check".to_string())
+                .image(RootfsSource::Oci(OciRootfsSource {
+                    reference: "alpine:latest".to_string(),
+                    root_disk: None,
+                }))
+                .network(
+                    NetworkSpecPatch::new().interface(InterfaceOverridesPatch::new().mtu(mtu)),
+                ),
+            ..Default::default()
+        };
+
+        for invalid in [0, 67] {
+            let err = SandboxConfig::validate_offline(make_patch(invalid), None).unwrap_err();
+            assert!(
+                matches!(err, MicrosandboxError::InvalidConfig(ref message) if message.contains("68") && message.contains("65535")),
+                "MTU {invalid}: {err:?}"
+            );
+        }
+
+        for valid in [68, 65_535] {
+            SandboxConfig::validate_offline(make_patch(valid), None)
+                .unwrap_or_else(|err| panic!("MTU {valid} should be valid: {err}"));
+        }
+    }
 }

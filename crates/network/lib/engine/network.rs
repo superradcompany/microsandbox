@@ -21,7 +21,9 @@ use microsandbox_types::{
 };
 use msb_krun::backends::net::NetBackend;
 
-use crate::config::{ConnectionLimit, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig};
+use crate::config::{
+    ConnectionLimit, InvalidInterfaceMtu, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig,
+};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
@@ -124,6 +126,14 @@ pub enum NetworkInitError {
         pool: Ipv6Network,
         /// Requested sandbox slot.
         slot: u16,
+    },
+
+    /// A configured guest interface MTU is outside `68..=65535`.
+    #[error("{source}")]
+    InvalidInterfaceMtu {
+        /// Underlying range error.
+        #[from]
+        source: InvalidInterfaceMtu,
     },
 
     /// A configured NAT64 prefix is not an IPv6 `/96` network.
@@ -343,6 +353,7 @@ impl SmoltcpNetwork {
             .mac
             .unwrap_or_else(|| derive_guest_mac(slot));
         let gateway_mac = derive_gateway_mac(slot);
+        config.interface.validate()?;
         let mtu = config.interface.mtu.unwrap_or(1500);
 
         let guest_families = IpFamilies {
@@ -1689,5 +1700,50 @@ mod tests {
                 source: RateLimitConfigError::EmptyLimiter,
             }
         ));
+    }
+
+    #[test]
+    fn build_validates_interface_mtu_bounds() {
+        use crate::config::InterfaceOverrides;
+
+        for invalid in [0, InterfaceOverrides::MIN_MTU - 1] {
+            let mut config = NetworkConfig::default();
+            config.tls.enabled = false;
+            config.interface.mtu = Some(invalid);
+
+            let err = match SmoltcpNetwork::build(
+                resolved(config),
+                0,
+                DeploymentProfile::SingleTenant,
+                &MultiTenantConfig::default(),
+                routes(true, false),
+            ) {
+                Ok(_) => panic!("MTU {invalid} should fail"),
+                Err(err) => err,
+            };
+
+            assert!(matches!(
+                err,
+                NetworkInitError::InvalidInterfaceMtu {
+                    source: InvalidInterfaceMtu { value }
+                } if value == invalid
+            ));
+        }
+
+        for valid in [InterfaceOverrides::MIN_MTU, InterfaceOverrides::MAX_MTU] {
+            let mut config = NetworkConfig::default();
+            config.tls.enabled = false;
+            config.interface.mtu = Some(valid);
+
+            let net = SmoltcpNetwork::build(
+                resolved(config),
+                0,
+                DeploymentProfile::SingleTenant,
+                &MultiTenantConfig::default(),
+                routes(true, false),
+            )
+            .unwrap();
+            assert_eq!(net.guest_bootstrap_network().mtu, valid);
+        }
     }
 }

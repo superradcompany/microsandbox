@@ -168,6 +168,9 @@ impl LaunchContract {
         network.secrets.validate().map_err(|error| {
             MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
         })?;
+        network.interface.validate().map_err(|error| {
+            MicrosandboxError::InvalidConfig(format!("invalid network interface: {error}"))
+        })?;
         if !self.header_fields()
             && network
                 .secrets
@@ -735,6 +738,10 @@ pub(crate) async fn validate_runtime_config(
     #[cfg(feature = "net")]
     network.secrets.validate().map_err(|error| {
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
+    })?;
+    #[cfg(feature = "net")]
+    network.interface.validate().map_err(|error| {
+        MicrosandboxError::InvalidConfig(format!("invalid network interface: {error}"))
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();

@@ -46,12 +46,23 @@ impl JsInterfaceOverridesBuilder {
         self
     }
 
-    /// Set the interface MTU. Default: 1500.
+    /// Set the interface MTU (`68..=65535`). Default: 1500.
     #[napi]
     pub fn mtu(&mut self, mtu: f64) -> Result<&Self> {
+        let range_error = || {
+            napi::Error::from_reason(format!(
+                "mtu out of range ({}..={})",
+                InterfaceOverrides::MIN_MTU,
+                InterfaceOverrides::MAX_MTU
+            ))
+        };
         let mtu = crate::numeric::uint32(mtu, "mtu")?;
-        let mtu = u16::try_from(mtu)
-            .map_err(|_| napi::Error::from_reason("mtu out of range (0..=65535)"))?;
+        let mtu = u16::try_from(mtu).map_err(|_| range_error())?;
+        let overrides = InterfaceOverrides {
+            mtu: Some(mtu),
+            ..InterfaceOverrides::default()
+        };
+        overrides.validate().map_err(|_| range_error())?;
         self.inner.mtu = Some(mtu);
         Ok(self)
     }
@@ -110,4 +121,35 @@ fn parse_mac(s: &str) -> std::result::Result<[u8; 6], String> {
             .map_err(|_| format!("invalid MAC address `{s}`: octet `{p}` is not hex"))?;
     }
     Ok(out)
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::JsInterfaceOverridesBuilder;
+
+    #[test]
+    fn mtu_validates_68_through_65535() {
+        for invalid in [0.0, 67.0, 70_000.0] {
+            let mut builder = JsInterfaceOverridesBuilder::new();
+            let err = match builder.mtu(invalid) {
+                Ok(_) => panic!("MTU {invalid} should fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("68..=65535"),
+                "MTU {invalid}: {}",
+                err.reason
+            );
+        }
+
+        for valid in [68.0, 65_535.0] {
+            let mut builder = JsInterfaceOverridesBuilder::new();
+            builder.mtu(valid).unwrap();
+            assert_eq!(builder.take_built().unwrap().mtu, Some(valid as u16));
+        }
+    }
 }

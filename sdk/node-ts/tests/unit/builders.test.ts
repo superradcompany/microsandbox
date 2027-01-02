@@ -731,7 +731,17 @@ describe("InterfaceOverridesBuilder", () => {
   });
 
   it("MTU out of range rejected at the call", () => {
-    expect(() => new InterfaceOverridesBuilder().mtu(70_000)).toThrow();
+    expect(() => new InterfaceOverridesBuilder().mtu(67)).toThrow(/68\.\.=65535/);
+    expect(() => new InterfaceOverridesBuilder().mtu(70_000)).toThrow(/68\.\.=65535/);
+  });
+
+  it("accepts MTU boundary values 68 and 65535", () => {
+    expect(new InterfaceOverridesBuilder().mtu(68)).toBeInstanceOf(
+      InterfaceOverridesBuilder,
+    );
+    expect(new InterfaceOverridesBuilder().mtu(65_535)).toBeInstanceOf(
+      InterfaceOverridesBuilder,
+    );
   });
 
   it("invalid IPv4 surfaces at .interface() drain", () => {

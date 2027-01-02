@@ -380,7 +380,7 @@ export declare class InterfaceOverridesBuilder {
    * and surfaced when the parent `NetworkBuilder.build()` runs.
    */
   mac(mac: string): this
-  /** Set the interface MTU. Default: 1500. */
+  /** Set the interface MTU (`68..=65535`). Default: 1500. */
   mtu(mtu: number): this
   /** Set the guest IPv4 address (e.g. `"172.16.0.5"`). */
   ipv4(address: string): this
