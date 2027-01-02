@@ -25,6 +25,9 @@ use crate::{
 /// Minimum byte delta between per-layer download progress updates.
 const DOWNLOAD_PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
 
+/// Maximum size of a single compressed layer blob.
+const MAX_COMPRESSED_LAYER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -230,9 +233,19 @@ impl Layer {
             Sha256::new()
         };
 
+        let ceiling = download_byte_ceiling(expected_size);
+
         use futures::StreamExt;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > ceiling {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(ImageError::OversizedLayer {
+                    digest: digest_display.clone(),
+                    limit: ceiling,
+                });
+            }
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
@@ -240,7 +253,6 @@ impl Layer {
                     path: part_path.clone(),
                     source: e,
                 })?;
-            downloaded += chunk.len() as u64;
 
             let should_emit_progress = downloaded.saturating_sub(last_progress_bytes)
                 >= DOWNLOAD_PROGRESS_EMIT_BYTES
@@ -343,6 +355,12 @@ fn remove_file_if_exists(path: &Path) -> ImageResult<()> {
     }
 }
 
+fn download_byte_ceiling(expected_size: Option<u64>) -> u64 {
+    expected_size.map_or(MAX_COMPRESSED_LAYER_BYTES, |size| {
+        size.min(MAX_COMPRESSED_LAYER_BYTES)
+    })
+}
+
 fn determine_download_start(
     part_path: &Path,
     expected_size: Option<u64>,
@@ -391,7 +409,21 @@ fn determine_download_start(
 mod tests {
     use tempfile::tempdir;
 
-    use super::{DownloadStart, determine_download_start, remove_file_if_exists};
+    use super::{
+        DownloadStart, MAX_COMPRESSED_LAYER_BYTES, determine_download_start, download_byte_ceiling,
+        remove_file_if_exists,
+    };
+
+    #[test]
+    fn download_ceiling_is_tight_for_known_sizes_and_bounded_otherwise() {
+        assert_eq!(download_byte_ceiling(Some(1024)), 1024);
+        assert_eq!(download_byte_ceiling(Some(0)), 0);
+        assert_eq!(download_byte_ceiling(None), MAX_COMPRESSED_LAYER_BYTES);
+        assert_eq!(
+            download_byte_ceiling(Some(u64::MAX)),
+            MAX_COMPRESSED_LAYER_BYTES
+        );
+    }
 
     #[test]
     fn test_determine_download_start_returns_fresh_when_part_missing() {

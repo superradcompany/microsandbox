@@ -38,6 +38,15 @@ pub enum ImageError {
     #[error("config parse error: {0}")]
     ConfigParse(String),
 
+    /// Layer blob exceeded its size ceiling before its digest was verified.
+    #[error("layer {digest} exceeded the {limit}-byte download ceiling")]
+    OversizedLayer {
+        /// The layer digest.
+        digest: String,
+        /// The byte ceiling that was exceeded.
+        limit: u64,
+    },
+
     /// Layer download hash mismatch (possible corruption or tampering).
     #[error("digest mismatch for layer {digest}: expected {expected}, got {actual}")]
     DigestMismatch {
