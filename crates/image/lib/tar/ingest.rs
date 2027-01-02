@@ -4,6 +4,7 @@
 //! representing the layer's filesystem contents. Handles all OCI tar edge cases
 //! including whiteouts, hardlinks, special files, and path validation.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::poll_fn;
 use std::io::ErrorKind;
@@ -200,6 +201,9 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
     let mut saw_hardlink = false;
     let mut spool_read_buf = Vec::new();
     let mut spool_write_buf = Vec::new();
+    // Opaque markers are applied after every entry is ingested so a later
+    // directory header cannot overwrite the xattr set on its parent.
+    let mut opaque_whiteouts = BTreeSet::new();
 
     let mut entries = archive.entries().map_err(IngestError::Io)?;
 
@@ -276,8 +280,8 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
                 let file_name = path_filename(&path);
                 match classify_whiteout(file_name) {
                     WhiteoutKind::Opaque => {
-                        // Opaque whiteout: add xattr to the parent directory.
-                        apply_opaque_xattr(&mut tree, &path)?;
+                        // Opaque whiteout: apply to the parent after full ingestion.
+                        opaque_whiteouts.insert(path.clone());
                     }
                     WhiteoutKind::File(real_name) => {
                         // Regular whiteout: insert a char device node.
@@ -316,7 +320,7 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
                 let file_name = path_filename(&path);
                 match classify_whiteout(file_name) {
                     WhiteoutKind::Opaque => {
-                        apply_opaque_xattr(&mut tree, &path)?;
+                        opaque_whiteouts.insert(path.clone());
                     }
                     WhiteoutKind::File(real_name) => {
                         let whiteout_path = replace_filename(&path, real_name);
@@ -395,6 +399,10 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
         if entry_count.is_multiple_of(INGEST_YIELD_EVERY_ENTRIES) {
             tokio::task::yield_now().await;
         }
+    }
+
+    for marker in &opaque_whiteouts {
+        apply_opaque_xattr(&mut tree, marker)?;
     }
 
     if saw_hardlink {
@@ -1460,6 +1468,45 @@ mod tests {
                     d.xattrs
                         .iter()
                         .any(|x| x.name == OPAQUE_XATTR_NAME && x.value == OPAQUE_XATTR_VALUE)
+                );
+            }
+            _ => panic!("expected directory"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_opaque_whiteout_before_directory_header_is_preserved() {
+        let data = build_tar(|b| {
+            // Opaque marker appears before the parent directory header.
+            let mut header = sync_tar::Header::new_gnu();
+            header.set_path("mydir/.wh..wh..opq").unwrap();
+            header.set_size(0);
+            header.set_entry_type(sync_tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_cksum();
+            b.append(&header, &[] as &[u8]).unwrap();
+
+            let mut header = sync_tar::Header::new_gnu();
+            header.set_path("mydir/").unwrap();
+            header.set_size(0);
+            header.set_entry_type(sync_tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_cksum();
+            b.append(&header, &[] as &[u8]).unwrap();
+        });
+
+        let limits = ResourceLimits::default();
+        let tree = ingest_tar(std::io::Cursor::new(data), &limits, None)
+            .await
+            .unwrap();
+
+        match tree.get(b"mydir").unwrap() {
+            TreeNode::Directory(dir) => {
+                assert!(
+                    dir.xattrs
+                        .iter()
+                        .any(|x| x.name == OPAQUE_XATTR_NAME && x.value == OPAQUE_XATTR_VALUE),
+                    "opaque marker was lost"
                 );
             }
             _ => panic!("expected directory"),
