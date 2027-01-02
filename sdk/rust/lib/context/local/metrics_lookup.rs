@@ -1,6 +1,7 @@
 //! Context-scoped dual-name metrics lookup. Writers and persisted state are untouched.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use microsandbox_control_client::ControlClientError;
@@ -10,6 +11,7 @@ use microsandbox_db::entity::{run, sandbox};
 use microsandbox_metrics::{IdentifiedMetric, LiveMetric, LiveMetricState, MetricsRegistry};
 #[cfg(unix)]
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 #[cfg(any(unix, windows))]
 use microsandbox_runtime::ipc::{try_acquire_lifecycle_guard, try_acquire_transition_guard};
 use microsandbox_utils::process::pid_is_alive;
@@ -17,6 +19,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::LocalContext;
 use super::control::identity::{DatabaseIdentity, ProcessIdentity};
+use super::control_lookup::visible_run_pid;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 #[cfg(test)]
@@ -71,10 +74,12 @@ impl LocalContext {
         name: &str,
         run: &run::Model,
     ) -> MicrosandboxResult<bool> {
-        #[cfg(not(any(unix, windows)))]
-        let _ = name;
-
-        let Some(pid) = run.pid.filter(|pid| pid_is_alive(*pid)) else {
+        let lifecycle = lifecycle_lock_path(&self.config().run_dir(), name);
+        let Some(pid) = run
+            .pid
+            .map(|pid| visible_run_pid(&lifecycle, run.id, pid))
+            .filter(|pid| pid_is_alive(*pid) && !belongs_to_another_user(*pid))
+        else {
             return Ok(true);
         };
 
@@ -171,6 +176,8 @@ impl LocalContext {
             state.matches.clear();
             return Err(metrics_error(error));
         }
+        let run_dir = self.config().run_dir();
+        let host_pid = |metric: &LiveMetric| slot_host_pid(&run_dir, metric);
         let mut found = HashMap::new();
         let mut output: Vec<LiveMetric> = Vec::new();
         let mut sources: Vec<(String, Vec<IdentifiedMetric>)> = Vec::new();
@@ -192,6 +199,7 @@ impl LocalContext {
                     &run_dir,
                     sandbox_name,
                     include_exited,
+                    &host_pid,
                 )
                 .map_err(metrics_error)?
                 else {
@@ -222,11 +230,13 @@ impl LocalContext {
             let cached = requested_run
                 .and_then(|id| state.matches.get(&id))
                 .filter(|entry| entry.registry == *name)
-                .and_then(|entry| registry.identified_at(entry.slot, include_exited))
+                .and_then(|entry| {
+                    registry.identified_at_resolving(entry.slot, include_exited, &host_pid)
+                })
                 .filter(|sample| Some(sample.metric.run_id) == requested_run);
             // A cache hit is a slot hint, never an authority. A changed slot still
             // falls back to searching the registry and is validated below.
-            let mut samples = registry.identified_snapshot(include_exited);
+            let mut samples = registry.identified_snapshot_resolving(include_exited, &host_pid);
             if let Some(cached) = cached
                 && let Some(index) = samples.iter().position(|sample| sample.slot == cached.slot)
             {
@@ -266,14 +276,16 @@ impl LocalContext {
                                 && entry.catalog_started_at == run.started_at
                         })
                         .and_then(|entry| entry.process.clone());
+                    // The sample carries the runtime's own PID, which may be namespaced.
+                    let pid = host_pid(live);
                     let process = match cached {
                         Some(process) => process,
-                        None => match ProcessIdentity::capture(live.pid) {
+                        None => match ProcessIdentity::capture(pid) {
                             Ok(process) => Arc::new(process),
                             Err(_) => continue,
                         },
                     };
-                    if process.verify_peer(live.pid).is_err()
+                    if process.verify_peer(pid).is_err()
                         || run
                             .started_at
                             .is_some_and(|started| !process.started_by(started))
@@ -358,6 +370,34 @@ fn sample_matches(
         && run
             .terminated_at
             .is_none_or(|end| sample.started_at_ms <= end.and_utc().timestamp_millis())
+}
+
+/// The PID under which this process sees a metrics slot's writer, or `0` when the stored PID
+/// cannot be that writer.
+fn slot_host_pid(run_dir: &Path, metric: &LiveMetric) -> i32 {
+    let lifecycle = lifecycle_lock_path(run_dir, &metric.name);
+    let pid = visible_run_pid(&lifecycle, metric.run_id, metric.pid);
+    if pid == metric.pid && belongs_to_another_user(pid) {
+        return 0;
+    }
+    pid
+}
+
+/// Whether `pid` names a process this user may not signal. A runtime runs as its caller, but a
+/// namespaced PID such as `1` or `2` often names a root process on the host.
+fn belongs_to_another_user(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: signal 0 only performs the permission and existence checks.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 fn metrics_error(error: impl std::fmt::Display) -> MicrosandboxError {

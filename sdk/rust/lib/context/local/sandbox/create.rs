@@ -52,6 +52,7 @@ use microsandbox_image::{
     PullResult, Reference, Registry, RootfsMaterialization, ext4, tree,
 };
 use microsandbox_runtime::ipc::SandboxSocketPaths;
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set, Statement,
     sea_query::Expr,
@@ -62,6 +63,7 @@ use super::LocalContext;
 use crate::agent::AgentClient;
 use crate::config::RegistryOptions;
 use crate::context::Context;
+use crate::context::local::control_lookup::visible_run_pid;
 use crate::context::local::creation::{self, CreationStorage};
 use crate::context::local::host_paths;
 use crate::context::local::sandbox::create::restore::RestoreStaging;
@@ -2320,6 +2322,7 @@ impl LocalContext {
                     &model,
                     config.replace_with_timeout,
                     local,
+                    &lifecycle_lock_path(run_dir, &model.name),
                 )
                 .await?;
             }
@@ -2444,11 +2447,12 @@ impl LocalContext {
         sandbox: &sandbox_entity::Model,
         grace: std::time::Duration,
         local: Option<&Self>,
+        lifecycle: &Path,
     ) -> MicrosandboxResult<()> {
         let run = Self::load_active_run(pools.read(), sandbox.id).await?;
         let pids: Vec<i32> = run
             .as_ref()
-            .and_then(|model| model.pid)
+            .and_then(|model| Some(visible_run_pid(lifecycle, model.id, model.pid?)))
             .filter(|pid| Self::pid_is_alive(*pid))
             .into_iter()
             .collect();
@@ -2676,8 +2680,14 @@ impl LocalContext {
         if !creation::pending(pools.write(), model.id).await? {
             return Ok(());
         }
-        Self::stop_sandbox_for_replacement(pools, &model, config.replace_with_timeout, None)
-            .await?;
+        Self::stop_sandbox_for_replacement(
+            pools,
+            &model,
+            config.replace_with_timeout,
+            None,
+            &lifecycle_lock_path(&self.config().run_dir(), &model.name),
+        )
+        .await?;
         let _lineage =
             crate::snapshot::lineage::lock_source(&self.config().run_dir(), &model.name).await?;
         let _runtime = crate::runtime::acquire_sandbox_lifecycle_guard(

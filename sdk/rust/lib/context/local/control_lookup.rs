@@ -1,5 +1,8 @@
 //! Read-only lookup for a live control target, without unrelated snapshot reconciliation.
 
+use std::path::Path;
+
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::LocalContext;
@@ -31,8 +34,10 @@ impl LocalContext {
         }
         let (model, _) = self.sandbox_handle_state(name, Some(expected_id)).await?;
         let run = Self::load_active_run(self.db().await?.read(), model.id).await?;
-        let run = run
-            .filter(|run| run.pid.is_some_and(Self::pid_is_alive))
+        let lifecycle = lifecycle_lock_path(&self.config().run_dir(), name);
+        let (run_id, pid) = run
+            .and_then(|run| Some((run.id, visible_run_pid(&lifecycle, run.id, run.pid?))))
+            .filter(|(_, pid)| Self::pid_is_alive(*pid))
             .ok_or_else(|| {
                 MicrosandboxError::SandboxNotRunning(format!(
                     "sandbox {name:?} has no live runtime"
@@ -40,8 +45,8 @@ impl LocalContext {
             })?;
         Ok(SandboxRunIdentity {
             sandbox_id: model.id,
-            run_id: run.id,
-            pid: run.pid.expect("live run has a PID"),
+            run_id,
+            pid,
         })
     }
 
@@ -93,7 +98,11 @@ impl LocalContext {
             return Ok(None);
         }
         let run = Self::load_active_run(read, model.id).await?;
-        let pid = Self::pid_from_run(run.as_ref());
+        let lifecycle = lifecycle_lock_path(&self.config().run_dir(), name);
+        let pid = run.as_ref().and_then(|run| {
+            let pid = visible_run_pid(&lifecycle, run.id, run.pid?);
+            Self::pid_is_alive(pid).then_some(pid)
+        });
         // Do not clean up sockets from this read-only observation. The slow path rechecks
         // the exact row/run under lifecycle ownership before touching stale artifacts.
         if let (Some(run), Some(pid)) = (run, pid) {
@@ -110,11 +119,62 @@ impl LocalContext {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// The PID under which the caller sees a run's runtime.
+///
+/// A runtime started inside a PID namespace records its PID in that namespace. On Linux the
+/// kernel reports the holder of the run-owner lock in the caller's namespace, and that holder
+/// is accepted only if its PID in its own namespace is the recorded one. Otherwise the
+/// recorded PID stands, and the callers' ownership checks still apply to it.
+pub(crate) fn visible_run_pid(lifecycle: &Path, run_id: i32, recorded: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(Some(owner)) = microsandbox_runtime::ipc::run_owner_pid(lifecycle, run_id)
+        && owner != recorded
+        && std::fs::read_to_string(format!("/proc/{owner}/status"))
+            .is_ok_and(|status| namespaced_pid(&status) == Some(recorded))
+    {
+        return owner;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (lifecycle, run_id);
+    recorded
+}
+
+/// The PID of a process inside its own PID namespace, from its `/proc/<pid>/status`.
+/// `None` for a process in the caller's namespace.
+#[cfg(target_os = "linux")]
+fn namespaced_pid(status: &str) -> Option<i32> {
+    let mut pids = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))?
+        .split_whitespace();
+    // The first field is the caller's view; the last is the innermost namespace's.
+    pids.next()?;
+    pids.next_back()?.parse().ok()
+}
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespaced_pid_reads_only_the_innermost_of_nested_namespaces() {
+        use super::namespaced_pid;
+
+        assert_eq!(
+            namespaced_pid("Name:\tmsb\nNSpid:\t1478691\t23\n"),
+            Some(23)
+        );
+        assert_eq!(namespaced_pid("NSpid:\t900\t40\t7\n"), Some(7));
+        assert_eq!(namespaced_pid("NSpid:\t900\n"), None);
+        assert_eq!(namespaced_pid("Name:\tmsb\n"), None);
+    }
+
     use microsandbox_migration::schema_metadata;
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 

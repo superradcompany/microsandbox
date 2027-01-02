@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 use microsandbox_utils::private_file;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::{LocalContext, creation};
+use crate::context::local::control_lookup::visible_run_pid;
 use crate::context::local::creation::CreationStorage;
 use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -168,12 +170,12 @@ impl LocalContext {
                 Some(id) => Self::load_latest_run(pools.read(), id).await?,
                 None => None,
             };
-            let pid = run.as_ref().and_then(|run| run.pid);
+            let lifecycle = lifecycle_lock_path(&run_dir, name);
+            let pid = run
+                .as_ref()
+                .and_then(|run| Some(visible_run_pid(&lifecycle, run.id, run.pid?)));
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let departing = super::super::signals::capture_run_exit(
-                run.as_ref(),
-                &microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, name),
-            )?;
+            let departing = super::super::signals::capture_run_exit(run.as_ref(), &lifecycle)?;
             let _runtime =
                 match microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, name)? {
                     Some(guard) => guard,

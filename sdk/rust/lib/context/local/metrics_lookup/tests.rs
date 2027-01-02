@@ -813,3 +813,58 @@ async fn metrics_stream_ends_when_the_runtime_process_is_gone_or_its_pid_reused(
     }
     cleanup(&names);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dead_namespaced_writer_is_not_mistaken_for_another_users_process() {
+    let run_dir = tempfile::tempdir().unwrap();
+    let shm = stream_registry_name();
+    let registry = MetricsRegistry::open_or_create(&shm, 1).unwrap();
+    let reservation = registry
+        .reserve(ReserveSlot {
+            sandbox_id: 1,
+            name: "gone",
+            memory_limit_bytes: 1,
+        })
+        .unwrap();
+    // A namespace's init records PID 1. With no run-owner lock held, the host's PID 1 is not it.
+    let writer = registry
+        .activate_writer(ActivateSlot {
+            slot: reservation.slot,
+            generation: reservation.generation,
+            run_id: 1,
+            pid: 1,
+            started_at: Utc::now(),
+        })
+        .unwrap();
+    writer
+        .write_sample(SampleWrite {
+            sampled_at: Utc::now(),
+            cpu_percent: None,
+            vcpu_time_ns: None,
+            memory_bytes: None,
+            memory_available_bytes: None,
+            memory_host_resident_bytes: None,
+            memory_limit_bytes: None,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            net_inbound_tcp_rejected: None,
+            net_outbound_tcp_rejected: None,
+            net_outbound_udp_evicted: None,
+            upper_used_bytes: None,
+            upper_free_bytes: None,
+            upper_host_allocated_bytes: None,
+        })
+        .unwrap();
+    // A privileged runner may signal PID 1, where this check cannot apply.
+    let privileged = unsafe { libc::kill(1, 0) } == 0;
+
+    let active = registry
+        .identified_snapshot_resolving(false, &|metric| slot_host_pid(run_dir.path(), metric));
+
+    assert_eq!(active.len(), usize::from(privileged));
+    let name = std::ffi::CString::new(shm).unwrap();
+    unsafe { libc::shm_unlink(name.as_ptr()) };
+}
