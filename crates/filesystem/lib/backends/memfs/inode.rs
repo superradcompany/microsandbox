@@ -7,7 +7,7 @@ use std::{
 
 use super::{
     MemFs,
-    types::{InodeContent, InodeMeta, MemNode, Timespec},
+    types::{FileHandle, InodeContent, InodeMeta, MemNode, Timespec},
 };
 use crate::{Entry, backends::shared::platform, stat64};
 
@@ -42,13 +42,24 @@ pub(crate) fn alloc_inode(fs: &MemFs) -> io::Result<u64> {
     Ok(ino)
 }
 
-/// Get a node by inode number.
+/// Get a node by inode number, skipping the table lookup for the pinned root node.
 ///
 /// Returns EBADF for unknown inodes — an inode is analogous to a file
 /// descriptor in the FUSE protocol.
+#[inline]
 pub(crate) fn get_node(fs: &MemFs, ino: u64) -> io::Result<Arc<MemNode>> {
+    if ino == super::types::ROOT_INODE {
+        return Ok(Arc::clone(&fs.root));
+    }
     let nodes = fs.nodes.read().unwrap();
     nodes.get(&ino).cloned().ok_or_else(platform::ebadf)
+}
+
+/// Get an open file handle by handle ID from the sharded handle table.
+#[inline]
+pub(crate) fn get_file_handle(fs: &MemFs, handle: u64) -> io::Result<Arc<FileHandle>> {
+    let handles = fs.file_handles.shard(handle).read().unwrap();
+    handles.get(&handle).cloned().ok_or_else(platform::ebadf)
 }
 
 /// Build a `stat64` from a `MemNode`.
@@ -105,7 +116,20 @@ pub(crate) fn build_entry(fs: &MemFs, node: &MemNode) -> Entry {
     }
 }
 
+/// Build a FUSE `Entry` directly from an inode number and already-held metadata.
+pub(crate) fn build_entry_from_meta(fs: &MemFs, ino: u64, meta: &InodeMeta) -> Entry {
+    Entry {
+        inode: ino,
+        generation: 0,
+        attr: build_stat_from_meta(ino, meta),
+        attr_flags: 0,
+        attr_timeout: fs.cfg.attr_timeout,
+        entry_timeout: fs.cfg.entry_timeout,
+    }
+}
+
 /// Increment lookup reference count for a node.
+#[inline]
 pub(crate) fn inc_lookup(node: &MemNode) {
     node.lookup_refs.fetch_add(1, Ordering::Relaxed);
 }
@@ -130,6 +154,58 @@ pub(crate) fn forget_one(fs: &MemFs, ino: u64, count: u64) {
 
     if should_evict {
         evict_inode(fs, ino);
+    }
+}
+
+/// Forget multiple inodes under a single read pass followed by a single write eviction pass.
+pub(crate) fn batch_forget(fs: &MemFs, requests: &[(u64, u64)]) {
+    if requests.is_empty() {
+        return;
+    }
+
+    let mut to_evict: Vec<u64> = Vec::new();
+    {
+        let nodes = fs.nodes.read().unwrap();
+        for &(ino, count) in requests {
+            if ino == super::types::ROOT_INODE {
+                continue;
+            }
+            if let Some(node) = nodes.get(&ino) {
+                let prev = node.lookup_refs.fetch_sub(count, Ordering::Relaxed);
+                if prev < count {
+                    node.lookup_refs.store(0, Ordering::Relaxed);
+                }
+                let refs = node.lookup_refs.load(Ordering::Relaxed);
+                let nlink = node.meta.read().unwrap().nlink;
+                if refs == 0 && nlink == 0 {
+                    to_evict.push(ino);
+                }
+            }
+        }
+    }
+
+    if !to_evict.is_empty() {
+        let mut nodes = fs.nodes.write().unwrap();
+        for ino in to_evict {
+            let should_remove = nodes.get(&ino).is_some_and(|node| {
+                node.lookup_refs.load(Ordering::Relaxed) == 0
+                    && node.meta.read().unwrap().nlink == 0
+            });
+            if !should_remove {
+                continue;
+            }
+            if let Some(node) = nodes.remove(&ino) {
+                if Arc::strong_count(&node) == 1
+                    && let InodeContent::RegularFile { ref data } = node.content
+                {
+                    let size = data.read().unwrap().len() as u64;
+                    if size > 0 {
+                        release_bytes(fs, size);
+                    }
+                }
+                fs.inode_count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 

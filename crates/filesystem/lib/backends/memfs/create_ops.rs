@@ -1,7 +1,6 @@
 //! Creation operations: create, mkdir, mknod, symlink, link.
 
 use std::{
-    collections::BTreeMap,
     ffi::CStr,
     io,
     sync::{
@@ -12,7 +11,7 @@ use std::{
 
 use super::{
     MemFs, inode,
-    types::{FileHandle, InodeContent, InodeMeta, MemNode, ROOT_INODE},
+    types::{FastHashMap, FileHandle, InodeContent, InodeMeta, MemNode, ROOT_INODE},
 };
 use crate::{
     Context, Entry, Extensions, OpenOptions,
@@ -42,43 +41,53 @@ pub(crate) fn do_create(
         return Err(platform::eexist());
     }
 
-    let parent_node = inode::get_node(fs, parent)?;
+    let parent_node = if parent == ROOT_INODE {
+        Arc::clone(&fs.root)
+    } else {
+        inode::get_node(fs, parent)?
+    };
     let ino = inode::alloc_inode(fs)?;
     let now = inode::current_time();
     let effective_mode = platform::MODE_REG | (mode & !umask & 0o7777);
 
+    let meta = InodeMeta {
+        uid: ctx.uid,
+        gid: ctx.gid,
+        mode: effective_mode,
+        rdev: 0,
+        nlink: 1,
+        size: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+    };
+    let entry = inode::build_entry_from_meta(fs, ino, &meta);
+
     let node = Arc::new(MemNode {
+        lookup_refs: AtomicU64::new(1),
+        meta: RwLock::new(meta),
         inode: ino,
         kind: platform::MODE_REG,
-        lookup_refs: AtomicU64::new(1),
-        meta: RwLock::new(InodeMeta {
-            uid: ctx.uid,
-            gid: ctx.gid,
-            mode: effective_mode,
-            rdev: 0,
-            nlink: 1,
-            size: 0,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        }),
         content: InodeContent::RegularFile {
             data: RwLock::new(Vec::new()),
         },
-        xattrs: RwLock::new(BTreeMap::new()),
+        xattrs: RwLock::new(None),
     });
 
-    // Insert into parent's children.
+    // Insert into parent's children in a single lookup.
     let name_bytes = name.to_bytes().to_vec();
     match &parent_node.content {
         InodeContent::Directory { children, .. } => {
             let mut ch = children.write().unwrap();
-            if ch.contains_key(&name_bytes) {
-                // Undo inode allocation.
-                fs.inode_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(platform::eexist());
+            match ch.entry(name_bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ino);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    fs.inode_count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(platform::eexist());
+                }
             }
-            ch.insert(name_bytes, ino);
         }
         _ => {
             fs.inode_count.fetch_sub(1, Ordering::Relaxed);
@@ -88,9 +97,9 @@ pub(crate) fn do_create(
 
     // Update parent timestamps.
     {
-        let mut meta = parent_node.meta.write().unwrap();
-        meta.mtime = now;
-        meta.ctime = now;
+        let mut parent_meta = parent_node.meta.write().unwrap();
+        parent_meta.mtime = now;
+        parent_meta.ctime = now;
     }
 
     // Register node.
@@ -100,12 +109,11 @@ pub(crate) fn do_create(
     let handle = fs.next_handle.fetch_add(1, Ordering::Relaxed);
     let handle_flags = super::normalize_handle_flags(fs.writeback.load(Ordering::Relaxed), flags);
     let fh = Arc::new(FileHandle {
-        node: Arc::clone(&node),
+        node,
         flags: handle_flags,
     });
-    fs.file_handles.write().unwrap().insert(handle, fh);
+    fs.file_handles.insert(handle, fh);
 
-    let entry = inode::build_entry(fs, &node);
     Ok((entry, Some(handle), fs.cache_open_options()))
 }
 
@@ -125,43 +133,54 @@ pub(crate) fn do_mkdir(
         return Err(platform::eexist());
     }
 
-    let parent_node = inode::get_node(fs, parent)?;
+    let parent_node = if parent == ROOT_INODE {
+        Arc::clone(&fs.root)
+    } else {
+        inode::get_node(fs, parent)?
+    };
     let ino = inode::alloc_inode(fs)?;
     let now = inode::current_time();
     let effective_mode = platform::MODE_DIR | (mode & !umask & 0o7777);
 
+    let meta = InodeMeta {
+        uid: ctx.uid,
+        gid: ctx.gid,
+        mode: effective_mode,
+        rdev: 0,
+        nlink: 2, // . and parent's link
+        size: 4096,
+        atime: now,
+        mtime: now,
+        ctime: now,
+    };
+    let entry = inode::build_entry_from_meta(fs, ino, &meta);
+
     let node = Arc::new(MemNode {
+        lookup_refs: AtomicU64::new(1),
+        meta: RwLock::new(meta),
         inode: ino,
         kind: platform::MODE_DIR,
-        lookup_refs: AtomicU64::new(1),
-        meta: RwLock::new(InodeMeta {
-            uid: ctx.uid,
-            gid: ctx.gid,
-            mode: effective_mode,
-            rdev: 0,
-            nlink: 2, // . and parent's link
-            size: 4096,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        }),
         content: InodeContent::Directory {
-            children: RwLock::new(BTreeMap::new()),
+            children: RwLock::new(FastHashMap::default()),
             parent: AtomicU64::new(parent),
         },
-        xattrs: RwLock::new(BTreeMap::new()),
+        xattrs: RwLock::new(None),
     });
 
-    // Insert into parent's children.
+    // Insert into parent's children in a single lookup.
     let name_bytes = name.to_bytes().to_vec();
     match &parent_node.content {
         InodeContent::Directory { children, .. } => {
             let mut ch = children.write().unwrap();
-            if ch.contains_key(&name_bytes) {
-                fs.inode_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(platform::eexist());
+            match ch.entry(name_bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ino);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    fs.inode_count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(platform::eexist());
+                }
             }
-            ch.insert(name_bytes, ino);
         }
         _ => {
             fs.inode_count.fetch_sub(1, Ordering::Relaxed);
@@ -171,16 +190,15 @@ pub(crate) fn do_mkdir(
 
     // Update parent: increment nlink (subdirectory adds a "..") and timestamps.
     {
-        let mut meta = parent_node.meta.write().unwrap();
-        meta.nlink += 1;
-        meta.mtime = now;
-        meta.ctime = now;
+        let mut parent_meta = parent_node.meta.write().unwrap();
+        parent_meta.nlink += 1;
+        parent_meta.mtime = now;
+        parent_meta.ctime = now;
     }
 
     // Register node.
-    fs.nodes.write().unwrap().insert(ino, node.clone());
+    fs.nodes.write().unwrap().insert(ino, node);
 
-    let entry = inode::build_entry(fs, &node);
     Ok(entry)
 }
 
@@ -202,7 +220,11 @@ pub(crate) fn do_mknod(
         return Err(platform::eexist());
     }
 
-    let parent_node = inode::get_node(fs, parent)?;
+    let parent_node = if parent == ROOT_INODE {
+        Arc::clone(&fs.root)
+    } else {
+        inode::get_node(fs, parent)?
+    };
     let ino = inode::alloc_inode(fs)?;
     let now = inode::current_time();
 
@@ -229,35 +251,42 @@ pub(crate) fn do_mknod(
         }
     };
 
+    let meta = InodeMeta {
+        uid: ctx.uid,
+        gid: ctx.gid,
+        mode: effective_mode,
+        rdev,
+        nlink: 1,
+        size: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+    };
+    let entry = inode::build_entry_from_meta(fs, ino, &meta);
+
     let node = Arc::new(MemNode {
+        lookup_refs: AtomicU64::new(1),
+        meta: RwLock::new(meta),
         inode: ino,
         kind,
-        lookup_refs: AtomicU64::new(1),
-        meta: RwLock::new(InodeMeta {
-            uid: ctx.uid,
-            gid: ctx.gid,
-            mode: effective_mode,
-            rdev,
-            nlink: 1,
-            size: 0,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        }),
         content,
-        xattrs: RwLock::new(BTreeMap::new()),
+        xattrs: RwLock::new(None),
     });
 
-    // Insert into parent's children.
+    // Insert into parent's children in a single lookup.
     let name_bytes = name.to_bytes().to_vec();
     match &parent_node.content {
         InodeContent::Directory { children, .. } => {
             let mut ch = children.write().unwrap();
-            if ch.contains_key(&name_bytes) {
-                fs.inode_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(platform::eexist());
+            match ch.entry(name_bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ino);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    fs.inode_count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(platform::eexist());
+                }
             }
-            ch.insert(name_bytes, ino);
         }
         _ => {
             fs.inode_count.fetch_sub(1, Ordering::Relaxed);
@@ -267,14 +296,13 @@ pub(crate) fn do_mknod(
 
     // Update parent timestamps.
     {
-        let mut meta = parent_node.meta.write().unwrap();
-        meta.mtime = now;
-        meta.ctime = now;
+        let mut parent_meta = parent_node.meta.write().unwrap();
+        parent_meta.mtime = now;
+        parent_meta.ctime = now;
     }
 
-    fs.nodes.write().unwrap().insert(ino, node.clone());
+    fs.nodes.write().unwrap().insert(ino, node);
 
-    let entry = inode::build_entry(fs, &node);
     Ok(entry)
 }
 
@@ -293,40 +321,51 @@ pub(crate) fn do_symlink(
         return Err(platform::eexist());
     }
 
-    let parent_node = inode::get_node(fs, parent)?;
+    let parent_node = if parent == ROOT_INODE {
+        Arc::clone(&fs.root)
+    } else {
+        inode::get_node(fs, parent)?
+    };
     let ino = inode::alloc_inode(fs)?;
     let now = inode::current_time();
     let target = linkname.to_bytes().to_vec();
 
+    let meta = InodeMeta {
+        uid: ctx.uid,
+        gid: ctx.gid,
+        mode: platform::MODE_LNK | 0o777,
+        rdev: 0,
+        nlink: 1,
+        size: target.len() as u64,
+        atime: now,
+        mtime: now,
+        ctime: now,
+    };
+    let entry = inode::build_entry_from_meta(fs, ino, &meta);
+
     let node = Arc::new(MemNode {
+        lookup_refs: AtomicU64::new(1),
+        meta: RwLock::new(meta),
         inode: ino,
         kind: platform::MODE_LNK,
-        lookup_refs: AtomicU64::new(1),
-        meta: RwLock::new(InodeMeta {
-            uid: ctx.uid,
-            gid: ctx.gid,
-            mode: platform::MODE_LNK | 0o777,
-            rdev: 0,
-            nlink: 1,
-            size: target.len() as u64,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        }),
         content: InodeContent::Symlink { target },
-        xattrs: RwLock::new(BTreeMap::new()),
+        xattrs: RwLock::new(None),
     });
 
-    // Insert into parent's children.
+    // Insert into parent's children in a single lookup.
     let name_bytes = name.to_bytes().to_vec();
     match &parent_node.content {
         InodeContent::Directory { children, .. } => {
             let mut ch = children.write().unwrap();
-            if ch.contains_key(&name_bytes) {
-                fs.inode_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(platform::eexist());
+            match ch.entry(name_bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ino);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    fs.inode_count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(platform::eexist());
+                }
             }
-            ch.insert(name_bytes, ino);
         }
         _ => {
             fs.inode_count.fetch_sub(1, Ordering::Relaxed);
@@ -336,14 +375,13 @@ pub(crate) fn do_symlink(
 
     // Update parent timestamps.
     {
-        let mut meta = parent_node.meta.write().unwrap();
-        meta.mtime = now;
-        meta.ctime = now;
+        let mut parent_meta = parent_node.meta.write().unwrap();
+        parent_meta.mtime = now;
+        parent_meta.ctime = now;
     }
 
-    fs.nodes.write().unwrap().insert(ino, node.clone());
+    fs.nodes.write().unwrap().insert(ino, node);
 
-    let entry = inode::build_entry(fs, &node);
     Ok(entry)
 }
 
@@ -368,18 +406,26 @@ pub(crate) fn do_link(
         return Err(platform::eperm());
     }
 
-    let parent_node = inode::get_node(fs, newparent)?;
+    let parent_node = if newparent == ROOT_INODE {
+        Arc::clone(&fs.root)
+    } else {
+        inode::get_node(fs, newparent)?
+    };
     let name_bytes = newname.to_bytes().to_vec();
     let now = inode::current_time();
 
-    // Insert into parent's children.
+    // Insert into parent's children in a single lookup.
     match &parent_node.content {
         InodeContent::Directory { children, .. } => {
             let mut ch = children.write().unwrap();
-            if ch.contains_key(&name_bytes) {
-                return Err(platform::eexist());
+            match ch.entry(name_bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(ino);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(platform::eexist());
+                }
             }
-            ch.insert(name_bytes, ino);
         }
         _ => return Err(platform::enotdir()),
     }
