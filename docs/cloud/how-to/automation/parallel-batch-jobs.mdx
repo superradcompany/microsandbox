@@ -1,0 +1,294 @@
+---
+title: Fan out isolated batch jobs
+sidebarTitle: Parallel jobs
+"og:title": Fan out isolated batch jobs on Cloud - Microsandbox
+description: Run independent inputs in parallel Cloud microVMs and collect their output
+icon: "layer-group"
+---
+
+Use one Cloud sandbox per independent input when a parser, converter, or worker should not share a filesystem with its siblings. Your application fans out concurrent workers over the SDK, transfers files through the [Filesystem API](/cloud/sandboxes/filesystem), and lets each ephemeral sandbox clean itself up on stop.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or call `Sandbox.remote()` directly in the SDKs). Temporary (`ephemeral`) sandboxes work on the Free plan; persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+## Run a batch
+
+<Steps>
+<Step title="Create a few inputs">
+
+<CodeGroup>
+```sh macOS & Linux
+mkdir -p jobs results
+printf '%s\n' '{"id":"alpha","values":[10,20,30]}' > jobs/alpha.json
+printf '%s\n' '{"id":"beta","values":[7,8,9]}' > jobs/beta.json
+printf '%s\n' '{"id":"gamma","values":[100,200]}' > jobs/gamma.json
+```
+
+```powershell Windows
+New-Item -ItemType Directory -Force jobs, results | Out-Null
+[IO.File]::WriteAllText((Join-Path $PWD 'jobs/alpha.json'), '{"id":"alpha","values":[10,20,30]}')
+[IO.File]::WriteAllText((Join-Path $PWD 'jobs/beta.json'), '{"id":"beta","values":[7,8,9]}')
+[IO.File]::WriteAllText((Join-Path $PWD 'jobs/gamma.json'), '{"id":"gamma","values":[100,200]}')
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Run them in parallel">
+
+Boot one offline, ephemeral Cloud sandbox per job. Copy each input file in with `copyFromHost`, run the worker script, and copy the result back out with `copyToHost` before stopping the sandbox (ephemeral sandboxes are deleted automatically on stop).
+
+<CodeGroup>
+```typescript TypeScript
+import { readdir } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { Sandbox } from "microsandbox";
+
+const WORKER =
+  'import json; p=json.load(open("input.json")); ' +
+  'open("output.json","w").write(json.dumps({"id":p["id"],"total":sum(p["values"])}))';
+
+async function runJob(file: string): Promise<void> {
+  const job = basename(file, ".json");
+  const sb = await Sandbox.remote()
+    .builder(`batch-${job}`)
+    .image("python:3.13.14-alpine3.23")
+    .cpus(1)
+    .memory(256)
+    .maxDurationSeconds(30)
+    .workdir("/job")
+    .disableNetwork()
+    .security("restricted")
+    .ephemeral(true)
+    .create();
+
+  try {
+    await sb.fs().mkdir("/job");
+    await sb.fs().copyFromHost(join("jobs", file), "/job/input.json");
+    const out = await sb.exec("python", ["-c", WORKER]);
+    if (!out.status.success) {
+      throw new Error(`batch-${job} failed: ${out.stderr()}`);
+    }
+    await sb.fs().copyToHost("/job/output.json", join("results", file));
+  } finally {
+    await sb.stop();
+  }
+}
+
+const files = (await readdir("jobs")).filter((f) => f.endsWith(".json"));
+await Promise.all(files.map(runJob));
+```
+
+```rust Rust
+use std::path::Path;
+use std::time::Duration;
+
+use futures::future::try_join_all;
+use microsandbox::{Sandbox, sandbox::SecurityProfile};
+
+const WORKER: &str = r#"import json; p=json.load(open("input.json")); open("output.json","w").write(json.dumps({"id":p["id"],"total":sum(p["values"])}))"#;
+
+async fn run_job(file: String) -> microsandbox::MicrosandboxResult<()> {
+    let job = Path::new(&file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("job");
+    let sb = Sandbox::remote()?
+        .builder(format!("batch-{job}"))
+        .image("python:3.13.14-alpine3.23")
+        .cpus(1)
+        .memory(256)
+        .max_duration(Duration::from_secs(30))
+        .workdir("/job")
+        .disable_network()
+        .security(SecurityProfile::Restricted)
+        .ephemeral(true)
+        .create()
+        .await?;
+
+    let result: microsandbox::MicrosandboxResult<()> = async {
+        sb.fs().mkdir("/job").await?;
+        sb.fs()
+            .copy_from_host(format!("jobs/{file}"), "/job/input.json")
+            .await?;
+        let out = sb.exec("python", ["-c", WORKER]).await?;
+        if !out.status().success {
+            return Err(microsandbox::MicrosandboxError::Custom(format!(
+                "batch-{job} failed: {}",
+                out.stderr()
+            )));
+        }
+        sb.fs()
+            .copy_to_host("/job/output.json", format!("results/{file}"))
+            .await?;
+        Ok(())
+    }
+    .await;
+
+    let stop_result = sb.stop().await;
+    result?;
+    stop_result
+}
+
+let files = vec!["alpha.json".to_string(), "beta.json".to_string(), "gamma.json".to_string()];
+try_join_all(files.into_iter().map(run_job)).await?;
+```
+
+```python Python
+import asyncio
+from pathlib import Path
+from microsandbox import Network, Sandbox, SecurityProfile
+
+WORKER = (
+    'import json; p=json.load(open("input.json")); '
+    'open("output.json","w").write(json.dumps({"id":p["id"],"total":sum(p["values"])}))'
+)
+
+async def run_job(path: Path) -> None:
+    job = path.stem
+    sb = await Sandbox.remote().create(
+        f"batch-{job}",
+        image="python:3.13.14-alpine3.23",
+        cpus=1,
+        memory=256,
+        max_duration=30,
+        workdir="/job",
+        network=Network.none(),
+        security=SecurityProfile.RESTRICTED,
+        ephemeral=True,
+    )
+    try:
+        await sb.fs.mkdir("/job")
+        await sb.fs.copy_from_host(str(path), "/job/input.json")
+        out = await sb.exec("python", ["-c", WORKER])
+        if not out.status.success:
+            raise RuntimeError(f"batch-{job} failed: {out.stderr()}")
+        await sb.fs.copy_to_host("/job/output.json", f"results/{path.name}")
+    finally:
+        await sb.stop()
+
+async def main() -> None:
+    inputs = sorted(Path("jobs").glob("*.json"))
+    await asyncio.gather(*(run_job(p) for p in inputs))
+
+asyncio.run(main())
+```
+
+```go Go
+package main
+
+import (
+    "context"
+    "fmt"
+    "path/filepath"
+    "strings"
+    "sync"
+    "time"
+
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+const workerScript = `import json; p=json.load(open("input.json")); open("output.json","w").write(json.dumps({"id":p["id"],"total":sum(p["values"])}))`
+
+func runBatch(ctx context.Context) error {
+    sandboxes, err := m.SandboxRemote()
+    if err != nil {
+        return err
+    }
+    inputs, err := filepath.Glob("jobs/*.json")
+    if err != nil {
+        return err
+    }
+
+    var wg sync.WaitGroup
+    errs := make(chan error, len(inputs))
+
+    for _, input := range inputs {
+        wg.Add(1)
+        go func(path string) {
+            defer wg.Done()
+            base := filepath.Base(path)
+            job := strings.TrimSuffix(base, ".json")
+
+            sb, err := sandboxes.Create(ctx, "batch-"+job,
+                m.WithImage("python:3.13.14-alpine3.23"),
+                m.WithCPUs(1),
+                m.WithMemory(256),
+                m.WithMaxDuration(30*time.Second),
+                m.WithWorkdir("/job"),
+                m.WithNetwork(m.NetworkPolicy.None()),
+                m.WithSecurityProfile(m.SecurityProfileRestricted),
+                m.WithEphemeral(true),
+            )
+            if err != nil {
+                errs <- err
+                return
+            }
+            defer sb.Stop(ctx)
+
+            if err := sb.FS().Mkdir(ctx, "/job"); err != nil {
+                errs <- err
+                return
+            }
+            if err := sb.FS().CopyFromHost(ctx, path, "/job/input.json"); err != nil {
+                errs <- err
+                return
+            }
+            out, err := sb.Exec(ctx, "python", []string{"-c", workerScript})
+            if err != nil {
+                errs <- err
+                return
+            }
+            if !out.Success() {
+                errs <- fmt.Errorf("batch-%s failed: %s", job, out.Stderr())
+                return
+            }
+            if err := sb.FS().CopyToHost(ctx, "/job/output.json", filepath.Join("results", base)); err != nil {
+                errs <- err
+            }
+        }(input)
+    }
+
+    wg.Wait()
+    close(errs)
+    for err := range errs {
+        if err != nil {
+            return err
+        }
+    }
+    return nil
+}
+```
+</CodeGroup>
+
+CPU, memory, network, and lifetime are bounded independently for every input. Because each sandbox is `ephemeral`, calling `stop` removes its disk automatically as soon as the result has been copied out.
+
+Inspect the collected results:
+
+<CodeGroup>
+```sh macOS & Linux
+jq . results/*.json
+```
+
+```powershell Windows
+Get-ChildItem results/*.json | ForEach-Object { jq . $_.FullName }
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Bound fan-out in production">
+
+Each example above fans out all files in `jobs/` at once. For larger batches:
+
+- Use a semaphore or worker queue to cap concurrent sandboxes so you stay within your organization's Cloud concurrency limits and budget.
+- For large binary payloads, use `readStream` / `writeStream` on the [Filesystem API](/cloud/sandboxes/filesystem#stream-large-files) or stage shared datasets on a pre-created [Cloud volume](/cloud/sandboxes/volumes).
+- Give each batch run a unique sandbox name prefix (such as a job UUID) so overlapping batches never collide on sandbox names.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Cloud filesystem API](/cloud/sandboxes/filesystem)
+- [Cloud sandbox lifecycle](/cloud/sandboxes/lifecycle)
+- [Cloud volumes](/cloud/sandboxes/volumes)

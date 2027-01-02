@@ -1,16 +1,20 @@
 ---
 title: "Migrations"
 sidebarTitle: "Overview"
-description: "Find the changes and steps needed when upgrading microsandbox."
+description: "Find the changes and steps needed when upgrading microsandbox across releases."
 ---
 
-When upgrading microsandbox, check the guides for changes that affect your SDK code, configuration, or existing sandboxes. Each guide explains what changes, what happens automatically, and what you need to do.
+When upgrading microsandbox, check the version guides below for changes that affect your SDK code, configuration, or existing sandboxes. Each guide explains what changes, what happens automatically, and what you need to do.
 
 <CardGroup cols={2}>
   <Card title="v0.7 to v0.8" icon="arrow-right-arrow-left" href="/migrations/v0.8">
-    Update SDK contexts, resource lookups, and snapshot workflows.
+    Update Desktop and Cloud SDK contexts, resource lookups, and snapshot workflows.
   </Card>
   <Card title="v0.6 to v0.7" icon="arrow-right-arrow-left" href="/migrations/v0.7">
     Upgrade saved configurations and storage, and update secret, snapshot, and SDK usage.
   </Card>
 </CardGroup>
+
+## Cloud
+
+Before updating a Cloud application, record which SDK version it uses and check for an explicit `MSB_API_URL` in your deployment. After following the [v0.8 migration guide](/migrations/v0.8#cloud-sdk-connections), confirm that lookups return sandboxes in the expected organization and run the [temporary sandbox example](/cloud/quickstart) with your deployment environment.

@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 11th"
 description: "Strict hostname policy mode for network allowlists, standard stream devices in the guest, and forward-compatible cloud request handling."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.6.18](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.18)
 </Tip>
@@ -21,11 +25,9 @@ msb create alpine --name restricted-worker \
   --net-strict
 ```
 
-See [Hostname rules and HTTPS](/networking/overview#hostname-rules-and-https) and [`--net-strict`](/cli/sandbox-commands).
+See [Hostname rules and HTTPS](/desktop/native/networking/overview#hostname-rules-and-https) and [`--net-strict`](/desktop/native/cli/sandbox-commands).
 
 **Other features**
-
-- **Forward-compatible cloud requests.** The cloud API now ignores unknown fields in network and runtime settings from newer SDKs while preserving defaults, required-field checks, and validation of recognized values. SDKs and the cloud service can ship on independent release cadences without breaking existing clients.
 
 ## Bug fixes
 

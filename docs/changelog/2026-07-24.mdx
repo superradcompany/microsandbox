@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 24th"
 description: "Composable network profiles across CLI and SDKs, bidirectional snapshot migration with msb self downgrade, msb run -d that honors image CMD, TTY resize in every SDK, and Go SDK on Windows."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.6.7](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.7)
 </Tip>
@@ -35,7 +39,7 @@ import { NetworkPolicy } from "microsandbox";
 const policy = NetworkPolicy.fromProfiles(["public", "private"]);
 ```
 
-See the [networking overview](/networking/overview).
+See the [networking overview](/desktop/native/networking/overview).
 
 **Bidirectional snapshot migration with `msb self downgrade`**
 
@@ -49,13 +53,13 @@ Each SDK also exposes the new projections, so tooling can tell the current snaps
 msb self downgrade 0.6.6 --yes
 ```
 
-See [Snapshots](/sandboxes/snapshots).
+See [Snapshots](/desktop/native/sandboxes/snapshots).
 
 **`msb run -d` honors the image CMD**
 
 Detached runs now resolve and launch the same OCI command as an attached `msb run`. If you omit the command, the image's CMD is used; if you pass a command after `--`, it replaces CMD while the image's entrypoint is preserved. Previously, `msb run -d` would boot the sandbox without executing the image's default process, which surprised users running images like `docker:dind`.
 
-For an idle sandbox you can `exec` into later, use `msb create` instead. Both flows are documented under [Sandbox commands](/cli/sandbox-commands).
+For an idle sandbox you can `exec` into later, use `msb create` instead. Both flows are documented under [Sandbox commands](/desktop/native/cli/sandbox-commands).
 
 ```bash
 msb run -d --script start='exec dockerd' --entrypoint start docker:dind
@@ -66,9 +70,9 @@ msb exec devbox -- python -c "print('hello')"
 
 **Other features**
 
-- **TTY resize in the Python, TypeScript, and Go SDKs.** `ExecHandle.resize(rows, cols)` (Go: `Resize(ctx, rows, cols)`) is now available on every SDK, matching the existing Rust API. Signal, kill, and resize operations run through cloneable exec controls, so they work while a `recv()` is pending. This is what interactive proxies and remote-terminal integrations need. See the [Python execution guide](/sdk/python/execution).
-- **Go SDK on Windows.** The Go SDK now builds and runs on Windows amd64 and arm64. Installation downloads the Windows release bundle, uses `msb.exe` and `libkrunfw.dll`, and skips Unix-only symlinks. Home directories with non-ASCII characters are handled correctly. See the [Go SDK installation guide](/sdk/go/sandbox).
-- **`status_reason` on cloud sandbox responses.** While a cloud sandbox is `starting`, the response includes a machine-readable `status_reason` of `scheduling` or `insufficient_capacity`. Clients can now distinguish "waiting in the scheduler" from "no capacity" without parsing prose. The human-readable field is renamed from `last_error` to `last_failure_message` to make the split between machine enums (`*_reason`) and prose (`*_message`) consistent. Rust callers should rename `Sandbox::last_error()` to `Sandbox::last_failure_message()`, and `SandboxHandle::last_error_snapshot()` to `last_failure_message_snapshot()`.
+- **TTY resize in the Python, TypeScript, and Go SDKs.** `ExecHandle.resize(rows, cols)` (Go: `Resize(ctx, rows, cols)`) is now available on every SDK, matching the existing Rust API. Signal, kill, and resize operations run through cloneable exec controls, so they work while a `recv()` is pending. See the [Python execution guide](/desktop/native/sdk/python/execution).
+- **Go SDK on Windows.** The Go SDK now builds and runs on Windows amd64 and arm64. Installation downloads the Windows release bundle, uses `msb.exe` and `libkrunfw.dll`, and skips Unix-only symlinks. Home directories with non-ASCII characters are handled correctly. See the [Go SDK installation guide](/desktop/native/sdk/go/sandbox).
+Clients can now distinguish "waiting in the scheduler" from "no capacity" without parsing prose. The human-readable field is renamed from `last_error` to `last_failure_message` to make the split between machine enums (`*_reason`) and prose (`*_message`) consistent. Rust callers should rename `Sandbox::last_error()` to `Sandbox::last_failure_message()`, and `SandboxHandle::last_error_snapshot()` to `last_failure_message_snapshot()`.
 
 ## Bug fixes
 

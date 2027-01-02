@@ -18,7 +18,7 @@
   "paths": {
     "/v1/sandboxes": {
       "get": {
-        "description": "List the organization's sandboxes with cursor pagination and optional label filtering.",
+        "description": "List the organization's sandboxes with cursor pagination and optional label filtering. Part of the Microsandbox Cloud API.",
         "operationId": "list_sandboxes",
         "parameters": [
           {
@@ -87,10 +87,15 @@
         "summary": "List sandboxes",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List sandboxes (Cloud API) - Microsandbox"
+          }
+        }
       },
       "post": {
-        "description": "Create a sandbox, optionally start it immediately, and optionally wait until it is ready.",
+        "description": "Create a sandbox, optionally start it immediately, and optionally wait until it is ready. Part of the Microsandbox Cloud API.",
         "operationId": "create_sandbox",
         "parameters": [
           {
@@ -248,12 +253,17 @@
         "summary": "Create a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}": {
       "delete": {
-        "description": "Delete a sandbox selected by its organization-scoped name. Resource cleanup continues asynchronously.",
+        "description": "Delete a sandbox selected by its organization-scoped name. Resource cleanup continues asynchronously. Part of the Microsandbox Cloud API.",
         "operationId": "delete_sandbox_by_name",
         "parameters": [
           {
@@ -320,10 +330,15 @@
         "summary": "Delete a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a sandbox by name (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve one sandbox by its organization-scoped name.",
+        "description": "Retrieve one sandbox by its organization-scoped name. Part of the Microsandbox Cloud API.",
         "operationId": "get_sandbox_by_name",
         "parameters": [
           {
@@ -390,12 +405,17 @@
         "summary": "Get a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a sandbox by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/restart": {
       "post": {
-        "description": "Restart a running sandbox, selected by its organization-scoped name, in place on the worker that runs it.",
+        "description": "Restart a running sandbox, selected by its organization-scoped name, in place on the worker that runs it. Part of the Microsandbox Cloud API.",
         "operationId": "restart_by_name",
         "parameters": [
           {
@@ -563,12 +583,17 @@
         "summary": "Restart a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Restart a sandbox by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/start": {
       "post": {
-        "description": "Start a sandbox selected by its organization-scoped name.",
+        "description": "Start a sandbox selected by its organization-scoped name. Part of the Microsandbox Cloud API.",
         "operationId": "start_by_name",
         "parameters": [
           {
@@ -716,12 +741,17 @@
         "summary": "Start a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Start a sandbox by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/by-name/{name}/stop": {
       "post": {
-        "description": "Stop a running sandbox selected by its organization-scoped name.",
+        "description": "Stop a running sandbox selected by its organization-scoped name. Part of the Microsandbox Cloud API.",
         "operationId": "stop_by_name",
         "parameters": [
           {
@@ -822,12 +852,17 @@
         "summary": "Stop a sandbox by name",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Stop a sandbox by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}": {
       "delete": {
-        "description": "Delete a sandbox. Resource cleanup continues asynchronously.",
+        "description": "Delete a sandbox. Resource cleanup continues asynchronously. Part of the Microsandbox Cloud API.",
         "operationId": "delete_sandbox",
         "parameters": [
           {
@@ -895,10 +930,15 @@
         "summary": "Delete a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve one sandbox by its unique identifier.",
+        "description": "Retrieve one sandbox by its unique identifier. Part of the Microsandbox Cloud API.",
         "operationId": "get_sandbox",
         "parameters": [
           {
@@ -966,10 +1006,15 @@
         "summary": "Get a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       },
       "patch": {
-        "description": "Rename a sandbox, save next-start resources, or change secrets. Submit one kind of change per request. Resource edits require created or stopped status; disk growth is supported only before the first start. Secrets honor the requested live or next-start policy and return a modification plan.",
+        "description": "Rename a sandbox, save next-start resources, or change secrets. Submit one kind of change per request. Resource edits require created or stopped status; disk growth is supported only before the first start. Secrets honor the requested live or next-start policy and return a modification plan. Part of the Microsandbox Cloud API.",
         "operationId": "update_sandbox",
         "parameters": [
           {
@@ -1101,11 +1146,16 @@
         "summary": "Update a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Update a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       },
       "put": {
         "deprecated": true,
-        "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously.",
+        "description": "Compatibility alias for secret changes. Use PATCH on the same URL; live changes are applied asynchronously. Part of the Microsandbox Cloud API.",
         "operationId": "apply_modification",
         "parameters": [
           {
@@ -1237,7 +1287,12 @@
         "summary": "Accept a sandbox configuration modification",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Accept a sandbox configuration modification (Cloud API)"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/metrics": {
@@ -1371,12 +1426,18 @@
         "summary": "Get sandbox metrics",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "description": "Get sandbox metrics using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get sandbox metrics (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/plan": {
       "post": {
-        "description": "Classify a secret change against the sandbox without applying it. The request carries no secret value.",
+        "description": "Classify a secret change against the sandbox without applying it. The request carries no secret value. Part of the Microsandbox Cloud API.",
         "operationId": "plan_modification",
         "parameters": [
           {
@@ -1498,12 +1559,17 @@
         "summary": "Plan a sandbox secret modification",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Plan a sandbox secret modification (Cloud API)"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/restart": {
       "post": {
-        "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead.",
+        "description": "Restart a running sandbox in place on the worker that runs it. Start a stopped sandbox instead. Part of the Microsandbox Cloud API.",
         "operationId": "restart_sandbox",
         "parameters": [
           {
@@ -1672,12 +1738,17 @@
         "summary": "Restart a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Restart a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/start": {
       "post": {
-        "description": "Start a sandbox and optionally wait until it is running.",
+        "description": "Start a sandbox and optionally wait until it is running. Part of the Microsandbox Cloud API.",
         "operationId": "start_sandbox",
         "parameters": [
           {
@@ -1826,12 +1897,17 @@
         "summary": "Start a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Start a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/stop": {
       "post": {
-        "description": "Stop a running sandbox.",
+        "description": "Stop a running sandbox. Part of the Microsandbox Cloud API.",
         "operationId": "stop_sandbox",
         "parameters": [
           {
@@ -1933,7 +2009,12 @@
         "summary": "Stop a sandbox",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Stop a sandbox (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/{sandbox_id}/volumes": {
@@ -2008,12 +2089,18 @@
         "summary": "List mounted volumes",
         "tags": [
           "Sandboxes"
-        ]
+        ],
+        "description": "List mounted volumes using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List mounted volumes (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/sandboxes/snapshot-candidates": {
       "get": {
-        "description": "List persistent, stopped sandboxes supported by the current disk snapshot policy.",
+        "description": "List persistent, stopped sandboxes supported by the current disk snapshot policy. Part of the Microsandbox Cloud API.",
         "operationId": "list_snapshot_candidates",
         "parameters": [
           {
@@ -2073,12 +2160,17 @@
         "summary": "List snapshot candidates",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshot candidates (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/snapshot-operations": {
       "get": {
-        "description": "List asynchronous snapshot operations requested by this organization.",
+        "description": "List asynchronous snapshot operations requested by this organization. Part of the Microsandbox Cloud API.",
         "operationId": "list_operations",
         "parameters": [
           {
@@ -2147,12 +2239,17 @@
         "summary": "List snapshot operations",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshot operations (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/snapshot-operations/{operation_id}": {
       "get": {
-        "description": "Poll an asynchronous snapshot operation.",
+        "description": "Poll an asynchronous snapshot operation. Part of the Microsandbox Cloud API.",
         "operationId": "get_operation",
         "parameters": [
           {
@@ -2220,12 +2317,17 @@
         "summary": "Get a snapshot operation",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot operation (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/snapshots": {
       "get": {
-        "description": "List the organization's managed disk snapshots.",
+        "description": "List the organization's managed disk snapshots. Part of the Microsandbox Cloud API.",
         "operationId": "list_snapshots",
         "parameters": [
           {
@@ -2285,10 +2387,15 @@
         "summary": "List snapshots",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List snapshots (Cloud API) - Microsandbox"
+          }
+        }
       },
       "post": {
-        "description": "Create a managed or host-volume disk snapshot asynchronously.",
+        "description": "Create a managed or host-volume disk snapshot asynchronously. Part of the Microsandbox Cloud API.",
         "operationId": "create",
         "requestBody": {
           "content": {
@@ -2398,12 +2505,17 @@
         "summary": "Create a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a snapshot (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/snapshots/by-name/{name}": {
       "delete": {
-        "description": "Delete a managed disk snapshot by its organization-unique name.",
+        "description": "Delete a managed disk snapshot by its organization-unique name. Part of the Microsandbox Cloud API.",
         "operationId": "delete_snapshot_by_name",
         "parameters": [
           {
@@ -2470,10 +2582,15 @@
         "summary": "Delete a snapshot by name",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a snapshot by name (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve a managed disk snapshot by its organization-unique name.",
+        "description": "Retrieve a managed disk snapshot by its organization-unique name. Part of the Microsandbox Cloud API.",
         "operationId": "get_snapshot_by_name",
         "parameters": [
           {
@@ -2540,12 +2657,17 @@
         "summary": "Get a snapshot by name",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/snapshots/{snapshot_id}": {
       "delete": {
-        "description": "Delete a managed disk snapshot by its immutable identifier.",
+        "description": "Delete a managed disk snapshot by its immutable identifier. Part of the Microsandbox Cloud API.",
         "operationId": "delete",
         "parameters": [
           {
@@ -2613,10 +2735,15 @@
         "summary": "Delete a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a snapshot (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve a managed disk snapshot by its immutable identifier.",
+        "description": "Retrieve a managed disk snapshot by its immutable identifier. Part of the Microsandbox Cloud API.",
         "operationId": "get",
         "parameters": [
           {
@@ -2684,12 +2811,17 @@
         "summary": "Get a snapshot",
         "tags": [
           "Snapshots"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a snapshot (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes": {
       "get": {
-        "description": "List persistent volumes available to the organization, including current usage.",
+        "description": "List persistent volumes available to the organization, including current usage. Part of the Microsandbox Cloud API.",
         "operationId": "list_volumes",
         "responses": {
           "200": {
@@ -2731,10 +2863,15 @@
         "summary": "List volumes",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List volumes (Cloud API) - Microsandbox"
+          }
+        }
       },
       "post": {
-        "description": "Create a named persistent volume with optional capacity and labels.",
+        "description": "Create a named persistent volume with optional capacity and labels. Part of the Microsandbox Cloud API.",
         "operationId": "create_volume",
         "requestBody": {
           "content": {
@@ -2817,12 +2954,17 @@
         "summary": "Create a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a volume (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/by-name/{name}": {
       "delete": {
-        "description": "Schedule an unused named volume for deletion by its organization-scoped name.",
+        "description": "Schedule an unused named volume for deletion by its organization-scoped name. Part of the Microsandbox Cloud API.",
         "operationId": "delete_volume_by_name",
         "parameters": [
           {
@@ -2906,10 +3048,15 @@
         "summary": "Delete a volume by name",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a volume by name (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve one named persistent volume by its organization-scoped name, including current usage.",
+        "description": "Retrieve one named persistent volume by its organization-scoped name, including current usage. Part of the Microsandbox Cloud API.",
         "operationId": "get_volume_by_name",
         "parameters": [
           {
@@ -2976,7 +3123,12 @@
         "summary": "Get a volume by name",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a volume by name (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/default": {
@@ -3029,12 +3181,18 @@
         "summary": "Get the default volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get the default volume using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get the default volume (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}": {
       "delete": {
-        "description": "Schedule an unused named volume for deletion.",
+        "description": "Schedule an unused named volume for deletion. Part of the Microsandbox Cloud API.",
         "operationId": "delete_volume",
         "parameters": [
           {
@@ -3119,10 +3277,15 @@
         "summary": "Delete a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a volume (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
-        "description": "Retrieve one persistent volume by its UUID, including current usage.",
+        "description": "Retrieve one persistent volume by its UUID, including current usage. Part of the Microsandbox Cloud API.",
         "operationId": "get_volume",
         "parameters": [
           {
@@ -3207,10 +3370,15 @@
         "summary": "Get a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a volume (Cloud API) - Microsandbox"
+          }
+        }
       },
       "patch": {
-        "description": "Update a named volume's capacity limit or labels.",
+        "description": "Update a named volume's capacity limit or labels. Part of the Microsandbox Cloud API.",
         "operationId": "update_volume",
         "parameters": [
           {
@@ -3322,7 +3490,12 @@
         "summary": "Update a volume",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Update a volume (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files": {
@@ -3459,7 +3632,13 @@
         "summary": "Delete a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Delete a file or directory using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Delete a file or directory (Cloud API) - Microsandbox"
+          }
+        }
       },
       "get": {
         "operationId": "list_directory_contents",
@@ -3582,7 +3761,13 @@
         "summary": "List directory contents",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "List directory contents using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List directory contents (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/content": {
@@ -3707,7 +3892,13 @@
         "summary": "Read a file",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Read a file using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Read a file (Cloud API) - Microsandbox"
+          }
+        }
       },
       "put": {
         "operationId": "write",
@@ -3840,7 +4031,13 @@
         "summary": "Write a file",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Write a file using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Write a file (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/copy": {
@@ -3966,7 +4163,13 @@
         "summary": "Copy a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Copy a file or directory using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Copy a file or directory (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/exists": {
@@ -4091,7 +4294,13 @@
         "summary": "Check if a file exists",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Check if a file exists using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Check if a file exists (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/mkdir": {
@@ -4217,7 +4426,13 @@
         "summary": "Create a directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Create a directory using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Create a directory (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/rename": {
@@ -4343,7 +4558,13 @@
         "summary": "Move a file or directory",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Move a file or directory using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Move a file or directory (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/files/stat": {
@@ -4468,7 +4689,13 @@
         "summary": "Get file details",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get file details using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get file details (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/volumes/{id}/metrics": {
@@ -4602,12 +4829,18 @@
         "summary": "Get volume metrics",
         "tags": [
           "Volumes"
-        ]
+        ],
+        "description": "Get volume metrics using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get volume metrics (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/quotas": {
       "get": {
-        "description": "Return current resource usage, plan limits, and organization-specific quota overrides.",
+        "description": "Return current resource usage, plan limits, and organization-specific quota overrides. Part of the Microsandbox Cloud API.",
         "operationId": "get_quotas",
         "responses": {
           "200": {
@@ -4663,7 +4896,12 @@
         "summary": "Get quota usage",
         "tags": [
           "Quotas"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get quota usage (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing": {
@@ -4706,7 +4944,13 @@
         "summary": "Get billing summary",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "Get billing summary using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get billing summary (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/invoices": {
@@ -4752,7 +4996,13 @@
         "summary": "List invoices",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "List invoices using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List invoices (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/invoices/{invoice_id}": {
@@ -4823,7 +5073,13 @@
         "summary": "Get an invoice",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "Get an invoice using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get an invoice (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/plans": {
@@ -4869,12 +5125,18 @@
         "summary": "List billing plans",
         "tags": [
           "Billing"
-        ]
+        ],
+        "description": "List billing plans using the Microsandbox Cloud API.",
+        "x-mint": {
+          "metadata": {
+            "og:title": "List billing plans (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/usage": {
       "get": {
-        "description": "Return the upcoming invoice preview and recorded usage costs from the billing provider.",
+        "description": "Return the upcoming invoice preview and recorded usage costs from the billing provider. Part of the Microsandbox Cloud API.",
         "operationId": "get_usage",
         "parameters": [
           {
@@ -4933,12 +5195,17 @@
         "summary": "Get a usage summary",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get a usage summary (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/usage/sandbox": {
       "get": {
-        "description": "Return billable usage grouped by sandbox for a selected UTC time range.",
+        "description": "Return billable usage grouped by sandbox for a selected UTC time range. Part of the Microsandbox Cloud API.",
         "operationId": "get_sandbox_breakdown",
         "responses": {
           "200": {
@@ -4977,12 +5244,17 @@
         "summary": "Get per-sandbox usage",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get per-sandbox usage (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/billing/usage/storage": {
       "get": {
-        "description": "Return persistent storage usage grouped by volume for a selected UTC time range.",
+        "description": "Return persistent storage usage grouped by volume for a selected UTC time range. Part of the Microsandbox Cloud API.",
         "operationId": "get_storage_breakdown",
         "responses": {
           "200": {
@@ -5021,12 +5293,17 @@
         "summary": "Get per-volume storage usage",
         "tags": [
           "Billing"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get per-volume storage usage (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/events": {
       "get": {
-        "description": "List audit events for the organization with cursor pagination and optional filters.",
+        "description": "List audit events for the organization with cursor pagination and optional filters. Part of the Microsandbox Cloud API.",
         "operationId": "list_events",
         "parameters": [
           {
@@ -5130,12 +5407,17 @@
         "summary": "List audit events",
         "tags": [
           "Audit events"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List audit events (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/events/{event_id}": {
       "get": {
-        "description": "Retrieve one audit event by its identifier.",
+        "description": "Retrieve one audit event by its identifier. Part of the Microsandbox Cloud API.",
         "operationId": "get_event",
         "parameters": [
           {
@@ -5203,12 +5485,17 @@
         "summary": "Get an audit event",
         "tags": [
           "Audit events"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get an audit event (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/me/org": {
       "get": {
-        "description": "Returns the organization associated with the current credential.",
+        "description": "Returns the organization associated with the current credential. Part of the Microsandbox Cloud API.",
         "operationId": "get_org",
         "responses": {
           "200": {
@@ -5247,12 +5534,17 @@
         "summary": "Get the current organization",
         "tags": [
           "Organization"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "Get the current organization (Cloud API) - Microsandbox"
+          }
+        }
       }
     },
     "/v1/members": {
       "get": {
-        "description": "List organization members and their roles with cursor pagination.",
+        "description": "List organization members and their roles with cursor pagination. Part of the Microsandbox Cloud API.",
         "operationId": "list_members",
         "parameters": [
           {
@@ -5312,7 +5604,12 @@
         "summary": "List organization members",
         "tags": [
           "Members"
-        ]
+        ],
+        "x-mint": {
+          "metadata": {
+            "og:title": "List organization members (Cloud API) - Microsandbox"
+          }
+        }
       }
     }
   },

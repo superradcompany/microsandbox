@@ -1,16 +1,41 @@
 ---
 title: Monitoring
-description: Inspect cloud sandbox metrics and logs, export metrics, and subscribe to events
+"og:title": "Cloud sandbox logs, metrics, and events - Microsandbox"
+description: "Stream live logs, query metrics, and export OpenTelemetry data on Cloud."
 icon: "chart-line"
 ---
 
-Use metrics to see how a sandbox uses resources, logs to see what it wrote, and webhooks to notify your system when something changes.
+Use live log streaming to inspect output from a running sandbox, hosted metrics to track resource usage, and webhooks to notify your system when lifecycle state changes.
 
-## Inspect a workload
+## Stream live logs
 
-In the dashboard, open a sandbox's **Metrics** tab to see CPU, memory, disk, and network activity. Use the **Logs** tab or [follow logs from the CLI or SDK](/sandboxes/logs) for output from a running sandbox. Save the stream to your own log destination when you need history.
+Our cloud exposes sandbox logs as a Server-Sent Events stream (`GET /v1/sandboxes/:id/logs`) while a sandbox is running. Follow output from the CLI or open the **Logs** tab in the dashboard:
 
-For automation, query [sandbox metrics](/api-reference/endpoints/sandboxes/get-sandbox-metrics) or [volume metrics](/api-reference/endpoints/volumes/get-volume-metrics) for the time range you need.
+```bash
+msb logs --remote workshop -f
+```
+
+Filter or format the stream with CLI flags:
+
+- `--source stdout,stderr,output` (defaults to user-program output; host `system` logs are not exposed on Cloud).
+- `--timestamps` to prefix each entry with its UTC timestamp.
+- `--grep <REGEX>` to filter matching lines locally.
+- `--json` to emit raw JSON Lines for log shippers.
+
+<Note>
+The Cloud SSE log stream (`GET /v1/sandboxes/:id/logs`) and dashboard support `?tail=` up to 10,000 recent entries while a sandbox is running. In the CLI and SDKs, bounded historical `logs()` reads, non-follow `log_stream` requests, and bounded follow filters (`--tail`, `--since`, `--until`) currently return an unsupported-operation error. Forward or save the live stream to your own logging backend when you need log history after a sandbox stops.
+</Note>
+
+## View and query metrics
+
+Our cloud collects sandbox and volume metrics on the control plane rather than inside the calling SDK process:
+
+- **Dashboard**: open a sandbox's **Metrics** tab to view CPU, memory, disk, and network activity.
+- **REST API**: query [sandbox metrics](/cloud/api-reference/endpoints/sandboxes/get-sandbox-metrics) or [volume metrics](/cloud/api-reference/endpoints/volumes/get-volume-metrics) for a time range in automation and billing workflows.
+
+<Note>
+Local SDK `metrics()` and `metrics_stream()` calls return a local-only error on Cloud. Setting `metrics_sample_interval` or `disable_metrics_sample` on sandbox creation is also rejected because our cloud owns guest metrics sampling.
+</Note>
 
 ## Export metrics to OpenTelemetry
 
@@ -22,7 +47,7 @@ Organization admins and owners can send sandbox metrics to an OpenTelemetry back
 
 When changing the destination URL, enter any authentication headers the new receiver needs. Headers saved for the previous URL are cleared on a URL change unless you supply replacements.
 
-For automation, see [Configure organization metrics export](/api-reference/personal/metrics-export/configure-organization-metrics-export).
+For automation, see [Configure organization metrics export](/cloud/api-reference/personal/metrics-export/configure-organization-metrics-export).
 
 ## Subscribe to events
 
@@ -30,4 +55,4 @@ If webhooks are enabled for your organization, open **Access → Webhooks** in t
 
 **View sample** shows the payload for each supported event type. On your receiver, verify the signature against the raw request body using the endpoint signing secret and a Standard Webhooks or Svix library. Deduplicate deliveries by event ID. Confirm that your receiver processes an event after it appears under **Messages**.
 
-Webhook capture starts when you add your first endpoint. To investigate earlier organization actions, use [Audit logs](/cloud/audit-logs). For automation, see [Create a webhook endpoint](/api-reference/personal/webhooks/create-a-webhook-endpoint).
+Webhook capture starts when you add your first endpoint. To investigate earlier organization actions, use [Audit logs](/cloud/audit-logs). For automation, see [Create a webhook endpoint](/cloud/api-reference/personal/webhooks/create-a-webhook-endpoint).

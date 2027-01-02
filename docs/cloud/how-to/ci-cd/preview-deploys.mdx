@@ -1,0 +1,97 @@
+---
+title: Create an ephemeral preview deploy
+sidebarTitle: Preview deploys
+"og:title": Create an ephemeral preview deploy on Cloud - Microsandbox
+description: Serve a built site from a time-limited Cloud microVM on a public HTTPS URL
+icon: "window-maximize"
+---
+
+Copy a static build into a Cloud microVM, publish it on a real public HTTPS URL with a Cloud [Service](/cloud/sandboxes/services), and let the sandbox expire automatically when the preview window ends. The preview cannot modify your build host or make outbound network requests.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+## Run the preview
+
+<Steps>
+<Step title="Create the preview sandbox and upload the build">
+
+Run this after producing `dist` for a pull request (for example PR #42):
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name preview-pr-42 \
+  --memory 256M --max-duration 30m \
+  --net-default-egress deny --net-default-ingress allow \
+  --security restricted --user 65534:65534 \
+  python:3.13.14-alpine3.23
+msb copy --remote ./dist preview-pr-42:/site
+msb exec --remote --no-tty --user 65534:65534 preview-pr-42 -- \
+  sh -c 'setsid python -m http.server 8080 --bind 0.0.0.0 --directory /site >/tmp/http.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name preview-pr-42 `
+  --memory 256M --max-duration 30m `
+  --net-default-egress deny --net-default-ingress allow `
+  --security restricted --user 65534:65534 `
+  python:3.13.14-alpine3.23
+msb copy --remote ./dist preview-pr-42:/site
+msb exec --remote --no-tty --user 65534:65534 preview-pr-42 -- `
+  sh -c 'setsid python -m http.server 8080 --bind 0.0.0.0 --directory /site >/tmp/http.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts Python's HTTP server in its own session so it keeps serving after `msb exec --remote` exits, while `/site` remains read-only to user `65534:65534`.
+
+Verify that the server is listening inside the guest before publishing it:
+
+```sh
+msb exec --remote preview-pr-42 -- sh -c 'until wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1; do sleep 1; done'
+```
+
+</Step>
+
+<Step title="Publish a public HTTPS URL">
+
+Create a Cloud [Service](/cloud/sandboxes/services) targeting port `8080` on `preview-pr-42`:
+
+```sh
+msb service create preview-pr-42 --target preview-pr-42:8080
+```
+
+Microsandbox prints a managed public HTTPS URL for the pull request. Pass `--format json` in CI to extract the `.url` field and post it as a pull-request comment.
+
+When a new commit is pushed to the same PR, boot a replacement sandbox (`preview-pr-42-v2`) with the new build and move the Service without changing the preview URL:
+
+```sh
+msb service update preview-pr-42 --target preview-pr-42-v2:8080
+msb stop --remote preview-pr-42
+msb rm --remote preview-pr-42
+```
+
+<Warning>
+  Cloud Service URLs are public. Add authentication in your preview app if access should be restricted. Browser JavaScript also executes outside the guest network policy, so review untrusted builds with a disposable browser profile.
+</Warning>
+
+</Step>
+
+<Step title="Clean up on PR close">
+
+Remove both the Service (which releases its slug) and the active preview sandbox (for example `preview-pr-42-v2`, or `preview-pr-42` if never replaced) when the pull request closes:
+
+```sh
+msb service remove preview-pr-42
+msb stop --remote preview-pr-42-v2
+msb rm --remote preview-pr-42-v2
+```
+
+`--max-duration 30m` stops an abandoned preview automatically when explicit cleanup does not run, which also disables its Service.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Cloud Services](/cloud/sandboxes/services)
+- [CLI sandbox and service commands](/cloud/cli/sandbox-commands#msb-service)
+- [Service limits](/cloud/services)

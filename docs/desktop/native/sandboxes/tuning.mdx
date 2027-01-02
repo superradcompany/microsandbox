@@ -1,0 +1,397 @@
+---
+title: Modify
+sidebarTitle: Modify
+"og:title": Modify a running sandbox - Microsandbox
+description: "Resize CPU, memory, and disk or update config without replacing a sandbox."
+icon: "pen-to-square"
+---
+
+Use `modify` to resize CPU, memory, or root disk capacity, update environment defaults, rotate secrets, or change mounts and ports without recreating the sandbox.
+
+<Frame>
+  <img src="/images/live-modify.svg" alt="A terminal changes CPU, memory, and a label while the sandbox remains running" />
+</Frame>
+
+Resize a running sandbox live with a single call:
+
+<CodeGroup>
+```bash CLI
+msb modify worker --cpus 4 --memory 2G
+```
+
+```typescript TypeScript
+const plan = await sandbox.modify({ cpus: 4, memory: 2048 });
+```
+
+```rust Rust
+let plan = sb.modify()
+    .cpus(4)
+    .memory(2048)
+    .apply()
+    .await?;
+```
+
+```python Python
+plan = await sb.modify(cpus=4, memory=2048)
+```
+
+```go Go
+plan, err := sb.Modify(ctx, m.ModifyOptions{
+    CPUs:      4,
+    MemoryMiB: 2048,
+})
+```
+</CodeGroup>
+
+The returned modification plan reports what changed and whether each change was applied. Use [`msb ps`](/desktop/native/cli/sandbox-commands#msb-status) and [`msb metrics`](/desktop/native/cli/sandbox-commands#msb-metrics) to check usage before resizing.
+
+<Note>
+Full `modify` support is available in the CLI, TypeScript, Rust, Python, and Go. Ruby configures these options at creation time.
+</Note>
+
+<span id="what-can-modify-change" />
+
+## What changes live vs. on restart
+
+By default, `modify` applies only changes that can complete without restarting. If a patch includes any restart-required field, the entire patch is rejected and the saved configuration stays unchanged.
+
+| Change | When it takes effect | Notes |
+| --- | --- | --- |
+| CPU and memory | Live, up to boot-time `max_*` ceilings | Workload keeps running |
+| Labels | Live | Host-side metadata; guest processes do not change |
+| Secret rotation or removal | Live | Adding a secret or changing its placeholder requires a restart |
+| Environment and workdir | Live, for new commands | Running processes and PID 1 keep old values until restart |
+| Root disk size | Live, restart, or next start | Managed and flat ext4 roots grow only; tmpfs changes on boot |
+| `max_cpus` and `max_memory` | Restart or next start | Ceilings are fixed when the VM boots |
+| Mounts | Restart or next start | Private volumes (`--mount-owned`) cannot be added or removed |
+| Published TCP/UDP ports | Restart or next start | Add, update, or remove individual host endpoints |
+| Named volume / disk image capacity | Outside `modify` | Resize the backing storage separately |
+
+<Accordion title="Edge cases and concurrency">
+
+- **Guest convergence:** A successful resize returns `accepted` once the runtime accepts the target; `plan.applied` does not confirm guest-side completion.
+- **Concurrent edits:** If another process modifies the sandbox while your patch is applying, the save returns a state-change error; inspect a fresh plan before retrying.
+- **Ephemeral sandboxes:** Running ephemeral sandboxes accept live changes only, since stopping them deletes their storage.
+- **Named volumes in use:** Removing or replacing the last saved mount of a named directory volume (or a named disk volume on Windows) requires restarting or stopping the sandbox first.
+- **Secret confirmation:** A live secret change reports `live` or fails with a [not-confirmed error](/desktop/native/sdk/errors#modification-not-confirmed); it reports `next start` only when stopped or using the next-start policy.
+
+</Accordion>
+
+## Resize CPU, memory, and root disk
+
+<span id="reserve-resize-headroom" />
+
+### Set boot-time resize limits
+
+Live growth requires capacity reserved when the VM boots. Set `max_cpus` and `max_memory` above your starting values when creating a sandbox that may scale up later:
+
+<CodeGroup>
+```typescript TypeScript
+await using sandbox = await Sandbox.builder("worker")
+  .image("python")
+  .cpus(2)
+  .memory(1024)
+  .maxCpus(8)
+  .maxMemory(4096)
+  .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .cpus(2)
+    .memory(1024)
+    .max_cpus(8)
+    .max_memory(4096)
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create(
+    "worker",
+    image="python",
+    cpus=2,
+    memory=1024,
+    max_cpus=8,
+    max_memory=4096,
+)
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithCPUs(2),
+    m.WithMemory(1024),
+    m.WithMaxCPUs(8),
+    m.WithMaxMemory(4096),
+)
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create(
+  "worker",
+  image: "python",
+  cpus: 2,
+  memory: 1024,
+  max_cpus: 8,
+  max_memory: 4096
+)
+```
+
+```bash CLI
+msb create python --name worker \
+  --cpus 2 --memory 1G \
+  --max-cpus 8 --max-memory 4G
+```
+</CodeGroup>
+
+Reserving headroom is cheap: unused vCPUs stay parked and memory is backed only when touched by the guest. You can shrink CPU or memory live at any time and grow back up to the booted ceiling later.
+
+<span id="root-disk-growth" />
+
+### Grow the root disk
+
+Grow a managed or flat ext4 root disk live without restarting, including roots backed by snapshot layers:
+
+<CodeGroup>
+```bash CLI
+msb modify worker --root-disk 8G
+```
+
+```typescript TypeScript
+await sandbox.modify({ rootDiskSize: 8192 });
+```
+
+```rust Rust
+sb.modify().root_disk_size(8192).apply().await?;
+```
+
+```python Python
+await sb.modify(root_disk_size=8192)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{RootDiskSizeMiB: 8192})
+```
+</CodeGroup>
+
+- Managed and flat OCI roots are **grow-only**; existing snapshots and sealed backing layers keep their original size. User-supplied disk images are never resized, while tmpfs roots can grow or shrink on next boot.
+- Microsandbox briefly pauses the VM to extend the disk, resumes it, and asks ext4 to expand online. If guest filesystem expansion fails, retry the same target or restart to finish recovery; snapshots and compaction stay blocked until recovery completes.
+
+## Preview plans and restart policies
+
+<span id="preview-before-applying" />
+
+### Preview with a dry run
+
+Run a dry run before applying a mixed patch to check whether a restart is required:
+
+<CodeGroup>
+```bash CLI
+msb modify worker --max-memory 16G --dry-run
+```
+
+```typescript TypeScript
+const plan = await sandbox.modify({
+  maxMemory: 16_384,
+  dryRun: true,
+});
+```
+
+```rust Rust
+let plan = sb.modify()
+    .max_memory(16_384)
+    .dry_run()
+    .await?;
+```
+
+```python Python
+plan = await sb.modify(max_memory=16_384, dry_run=True)
+```
+
+```go Go
+plan, err := sb.Modify(ctx, m.ModifyOptions{
+    MaxMemoryMiB: 16_384,
+    DryRun:       true,
+})
+```
+</CodeGroup>
+
+| Disposition | Meaning |
+| --- | --- |
+| `live` | Applies without restarting the VM |
+| `next start` | Saved now and applied on the next start |
+| `requires restart` | Rejected under the default live-only policy |
+| `unsupported` | Invalid for this sandbox or storage backing |
+
+<span id="changes-that-need-a-boot-boundary" />
+
+### Apply restart-required changes
+
+Choose `next_start` to save changes without interrupting the running VM, or `restart` to stop and start the sandbox only if the patch needs it:
+
+<CodeGroup>
+```bash CLI
+msb modify worker --max-memory 16G --next-start
+msb modify worker --max-memory 16G --restart
+```
+
+```typescript TypeScript
+await sandbox.modify({ maxMemory: 16_384, policy: "next_start" });
+await sandbox.modify({ maxMemory: 16_384, policy: "restart" });
+```
+
+```rust Rust
+sb.modify().max_memory(16_384).next_start().apply().await?;
+sb.modify().max_memory(16_384).restart().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy
+
+await sb.modify(max_memory=16_384, policy=ModificationPolicy.NEXT_START)
+await sb.modify(max_memory=16_384, policy=ModificationPolicy.RESTART)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    MaxMemoryMiB: 16_384,
+    Policy:       m.ModificationPolicyNextStart,
+})
+
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    MaxMemoryMiB: 16_384,
+    Policy:       m.ModificationPolicyRestart,
+})
+```
+</CodeGroup>
+
+If `--restart` fails to boot the sandbox with the new configuration, Microsandbox rolls back to the previous configuration and restarts it.
+
+## Update other settings
+
+<span id="environment-and-workdir" />
+
+### Environment and workdir
+
+Environment and working directory updates apply live to commands started after the patch (`exec`, `ssh`, and SDK calls):
+
+<CodeGroup>
+```bash CLI
+msb modify worker --env MODE=prod --workdir /app
+```
+
+```typescript TypeScript
+await sandbox.modify({ env: { MODE: "prod" }, workdir: "/app" });
+```
+
+```rust Rust
+sb.modify().env("MODE", "prod").workdir("/app").apply().await?;
+```
+
+```python Python
+await sb.modify(env={"MODE": "prod"}, workdir="/app")
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Env:     map[string]string{"MODE": "prod"},
+    Workdir: "/app",
+})
+```
+</CodeGroup>
+
+- `--workdir` must be an absolute path that already exists in the guest when applied to a running sandbox.
+- Already-running processes, PID 1, and existing SSH sessions keep their previous values until restart. Use `--restart` if every process needs the new defaults immediately.
+
+<span id="change-published-ports" />
+
+### Published ports
+
+Add, update, or remove published host ports on a local sandbox using `next_start` or `restart` (each mapping is keyed by bind address, host port, and protocol; loopback `127.0.0.1` TCP is the default):
+
+<CodeGroup>
+```typescript TypeScript
+await sandbox.modify({
+  ports: [{ hostPort: 8080, guestPort: 3000 }],
+  policy: "next_start",
+});
+```
+
+```rust Rust
+sb.modify().port(8080, 3000).next_start().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy
+
+await sb.modify(ports={8080: 3000}, policy=ModificationPolicy.NEXT_START)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Ports:  []m.PortBinding{{HostPort: 8080, GuestPort: 3000}},
+    Policy: m.ModificationPolicyNextStart,
+})
+```
+
+```bash CLI
+msb modify worker -p 8080:3000 --next-start
+```
+</CodeGroup>
+
+<Accordion title="Remove a port mapping or publish UDP">
+
+<CodeGroup>
+```typescript TypeScript
+await sandbox.modify({ portsRemove: [{ hostPort: 8080 }], policy: "restart" });
+```
+
+```rust Rust
+use microsandbox::sandbox::{PortProtocol, PublishedPortKey};
+
+sb.modify().remove_port(PublishedPortKey {
+    host_bind: "127.0.0.1".into(),
+    host_port: 8080,
+    protocol: PortProtocol::Tcp,
+}).restart().apply().await?;
+```
+
+```python Python
+from microsandbox import ModificationPolicy, PortEndpoint
+
+await sb.modify(ports_rm=[PortEndpoint(8080)], policy=ModificationPolicy.RESTART)
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    PortsRemove: []m.PortEndpoint{{HostPort: 8080}},
+    Policy:      m.ModificationPolicyRestart,
+})
+```
+
+```bash CLI
+msb modify worker --port-rm 8080 --restart
+msb modify worker -p 127.0.0.1:5353:53/udp --next-start
+```
+</CodeGroup>
+
+Known conflicts are rejected before saving, though host ports are not reserved until startup.
+
+</Accordion>
+
+<span id="update-labels" />
+<span id="rotate-secrets" />
+
+### Labels, secrets, and mounts
+
+These settings also work through `modify` and are covered in full in their own guides:
+
+- **[Labels](/desktop/native/sandboxes/labels#change-while-running):** Add, change, or remove labels live; lists, label filters, and [`msb-metrics`](/desktop/native/observability/msb-metrics) pick them up immediately (or on next start with `next_start`).
+- **[Secrets](/desktop/native/sandboxes/secrets#update-secrets):** Rotating an existing secret's value or allowed hosts, or removing a secret, applies live at the host network boundary. New connections use the rotated value while requests over existing connections keep using the previous value (close pooled connections to the affected host so the next request uses the new value). Adding a new secret or changing its placeholder requires `restart` or `next_start`.
+- **[Mounts](/desktop/native/sandboxes/volumes):** Add or replace bind, named, tmpfs, or disk mounts with `restart` or `next_start`. Private owned volumes (`--mount-owned`) cannot be added or removed via `modify`.
+
+## Reference
+
+For every CLI flag and result state, see [`msb modify`](/desktop/native/cli/sandbox-commands#msb-modify). For SDK planner options and resize methods, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), or [Go](/desktop/native/sdk/go/sandbox).

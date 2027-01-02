@@ -1,0 +1,128 @@
+---
+title: Configuration
+"og:title": Ruby SDK Configuration reference
+description: Configure local connections and runtime settings with the Ruby SDK.
+---
+
+## Microsandbox
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">version</span>
+
+```ruby
+Microsandbox.version # => String
+```
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">SDK version.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">installed?</span>
+
+```ruby
+Microsandbox.installed? # => Boolean
+```
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Boolean</span></div>
+    <div className="msb-param-desc">Whether a complete local runtime installation is available.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">install()</span>
+
+```ruby
+Microsandbox.install # => nil
+```
+
+Install the local runtime using the global configuration.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">nil</span></div>
+    <div className="msb-param-desc">No return value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">set_runtime_msb_path()</span>
+
+```ruby
+Microsandbox.set_runtime_msb_path(path) # => nil
+```
+
+Override the process-wide msb path. Set it before creating local sandboxes.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Path to the runtime executable.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">nil</span></div>
+    <div className="msb-param-desc">No return value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">set_runtime_libkrunfw_path()</span>
+
+```ruby
+Microsandbox.set_runtime_libkrunfw_path(path) # => nil
+```
+
+Override the process-wide libkrunfw path. Set it before creating local sandboxes.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Path to the kernel firmware library.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">nil</span></div>
+    <div className="msb-param-desc">No return value.</div>
+  </div>
+</div>
+
+## LocalContext
+
+#### new
+
+```ruby
+Microsandbox::LocalContext.new(home: nil, config_path: nil) # => LocalContext
+```
+
+Capture a local destination. Construction does not start a VM. Collections and resources retain these settings.
+
+## Context
+
+#### sandboxes / volumes / snapshots
+
+```ruby
+context.sandboxes # => Sandboxes
+context.volumes   # => Volumes
+context.snapshots # => Snapshots
+```
+
+Return collections bound to this destination.

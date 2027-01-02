@@ -23,13 +23,11 @@ Use **v0.7.3 or a later compatible patch release**. Earlier v0.7 releases have c
 | Older SDK applications and CLI jobs sharing `MSB_HOME` | Stop and upgrade them together. Older processes can write incompatible records or fail to read the upgraded database. |
 | Running sandbox VMs | Can remain running during migration. They keep their runtime and guest code until restarted. |
 
-Cloud users do not run this local migration. Cloud compatibility is handled by the service and requires server support, not just an updated SDK.
-
 ## Upgrade your installation
 
 1. **Stop older SDK applications and CLI jobs** sharing the home.
 2. **Back up the home.** Stop its sandboxes while copying their disks for a consistent backup.
-3. **Update SDK dependencies, lockfiles, and the installed runtime.** Keep `msb` and `libkrunfw` from the same bundle. A home-installed runtime takes precedence over Python and Node bundles; updating the SDK alone may still select it. See [runtime setup](/sdk/setup).
+3. **Update SDK dependencies, lockfiles, and the installed runtime.** Keep `msb` and `libkrunfw` from the same bundle. A home-installed runtime takes precedence over Python and Node bundles; updating the SDK alone may still select it. See [runtime setup](/desktop/native/sdk/setup).
 4. **Apply the code and configuration changes below**, then verify sandbox startup, saved data, and authenticated requests before removing the backup.
 
 For Python:
@@ -38,7 +36,7 @@ For Python:
 python -m pip install --upgrade 'microsandbox>=0.7.3,<0.8'
 ```
 
-Use your package manager for other SDKs. For an installed runtime, [`msb self update`](/cli/management#msb-self) installs the latest release; it cannot select a specific version.
+Use your package manager for other SDKs. For an installed runtime, [`msb self update`](/desktop/native/cli/management#msb-self) installs the latest release; it cannot select a specific version.
 
 <span id="protected-sandbox-state" />
 
@@ -52,7 +50,7 @@ A refusal does not itself delete disk data. Preserve the affected sandbox: resto
 Storage migration repair is available from v0.7.14.
 </Note>
 
-Use an SDK/CLI and runtime that include this fix, including any pinned runtime. Updating binaries does not itself migrate sandbox data. Restart older VMs with the updated runtime before snapshots, forks, disk growth, or compaction; exec and stop remain available. See [runtime setup](/sdk/setup).
+Use an SDK/CLI and runtime that include this fix, including any pinned runtime. Updating binaries does not itself migrate sandbox data. Restart older VMs with the updated runtime before snapshots, forks, disk growth, or compaction; exec and stop remain available. See [runtime setup](/desktop/native/sdk/setup).
 
 ### Migrate or repair
 
@@ -120,15 +118,15 @@ If upgrading from an earlier v0.7 release, check these changes as well. Updating
 
 - **Ruby:** requires Ruby 3.3 or newer.
 - **Go:** update the native SDK library for configured-shell execution and lossless binary output. An older library rejects configured-shell operations.
-- **Guest clock:** `--guest-clock off` requires a supporting local runtime. Full snapshots retain the policy; older tools reject those snapshots. Database downgrade is blocked while any saved or active sandbox policy is `off`; stopping alone does not clear a saved policy. See [guest clock](/sandboxes/snapshots#keep-the-guest-clock).
+- **Guest clock:** `--guest-clock off` requires a supporting local runtime. Full snapshots retain the policy; older tools reject those snapshots. Database downgrade is blocked while any saved or active sandbox policy is `off`; stopping alone does not clear a saved policy. See [guest clock](/desktop/native/sandboxes/snapshots#keep-the-guest-clock).
 - **Windows snapshots:** full snapshots now preserve all tracked bind-mount hardlink names. Restore them with an updated runtime; disk-only compatibility is unchanged.
 
 ### v0.7.8
 
-- **Disk restores:** supply mappings for every recorded external host mount. `--allow-missing-resources` explicitly permits starting without them. Older disk snapshots without mount records retain their previous behavior. Full restore also requires captured additional disks. See [external mounts](/sandboxes/snapshots#external-mounts).
-- **Detached jobs:** require a supporting local runtime. Wait for or terminate active jobs before a full snapshot or fork. Pausing remains supported; stopping the sandbox terminates its processes, and restarting does not rerun jobs. See [job controls](/sandboxes/commands#managed-jobs).
+- **Disk restores:** supply mappings for every recorded external host mount. `--allow-missing-resources` explicitly permits starting without them. Older disk snapshots without mount records retain their previous behavior. Full restore also requires captured additional disks. See [external mounts](/desktop/native/sandboxes/snapshots#external-mounts).
+- **Detached jobs:** require a supporting local runtime. Wait for or terminate active jobs before a full snapshot or fork. Pausing remains supported; stopping the sandbox terminates its processes, and restarting does not rerun jobs. See [job controls](/desktop/native/sandboxes/jobs).
 - **Secret header restrictions:** non-empty `substitution.header_fields` needs a runtime that enforces it. Older runtimes are rejected rather than silently broadening substitution. Downgrade checks also reject policies the target cannot preserve; do not remove restrictions merely to bypass that check.
-- **Filesystem state:** changing `snapshots.max_filesystem_state_mib` affects snapshot admission immediately, while running sandboxes retain their startup budget. Restart them after changing it and configure sufficient budgets on every reader. Older readers may reject larger snapshots. See [snapshot limits](/configuration#snapshots).
+- **Filesystem state:** changing `snapshots.max_filesystem_state_mib` affects snapshot admission immediately, while running sandboxes retain their startup budget. Restart them after changing it and configure sufficient budgets on every reader. Older readers may reject larger snapshots. See [snapshot limits](/desktop/native/configuration#snapshots).
 
 For features and fixes, see [v0.7.7](/changelog/v0.7.7) and [v0.7.8](/changelog/v0.7.8).
 
@@ -150,7 +148,7 @@ Review these behavior changes when using a v0.7 runtime:
 - **At least one substitution location must be enabled.** All-disabled policies migrate, but cannot launch until you enable a location or remove the policy.
 - **Explicit global passthrough defaults are preserved**, including for future secrets. Per-secret blocking actions override them.
 
-See [SDK examples](/sandboxes/secrets) and [YAML configuration](/cli/configuration#secrets).
+See [SDK examples](/desktop/native/sandboxes/secrets) and [YAML configuration](/desktop/native/cli/configuration#secrets).
 
 ## Update snapshot code
 
@@ -172,9 +170,9 @@ from microsandbox import Snapshot
 snapshot = await Snapshot.create(from_sandbox="workbench")
 ```
 
-To reuse a name, call [`Snapshot.remove()`](/sdk/python/snapshots#checkpoint-remove) first. Removal checks dependencies. **If the next capture fails, the removed checkpoint is lost.** Use a new name to keep the previous checkpoint.
+To reuse a name, call [`Snapshot.remove()`](/desktop/native/sdk/python/snapshots#snapshot-remove) first. Removal checks dependencies. **If the next capture fails, the removed checkpoint is lost.** Use a new name to keep the previous checkpoint.
 
-This applies to installed group members; direct archive output can still be overwritten. See [snapshot groups](/sandboxes/snapshots#snapshot-groups).
+This applies to installed group members; direct archive output can still be overwritten. See [snapshot groups](/desktop/native/sandboxes/snapshots#snapshot-groups).
 
 ### Restore external resources
 
@@ -187,19 +185,19 @@ For restore and fork (formerly called branch), supply host mounts, published por
 | `auto` (default) | Flushes running disk-only snapshots. Full snapshots, branches, and pause retain pending writes in memory. |
 | `required` | Requires writes on disk, useful when restoring only a full snapshot's disks. Fails for stopped or crashed sandboxes. Paused sandboxes need a prior acknowledged flush. |
 
-Restart older runtimes before live capture requiring the new flush capability. Go also needs a policy-aware native library. See [Guest flushing](/sandboxes/snapshots#guest-flushing).
+Restart older runtimes before live capture requiring the new flush capability. Go also needs a policy-aware native library. See [Guest flushing](/desktop/native/sandboxes/snapshots#guest-flushing).
 
 ## Review other application changes
 
 ### Runtime setup
 
-Local creation no longer downloads missing runtimes. Call the explicit [setup helpers](/sdk/setup) first. Python, TypeScript, and Go setup APIs were also renamed in v0.7.0; see the [old-to-new API mapping](/sdk/setup#earlier-setup-apis).
+Local creation no longer downloads missing runtimes. Call the explicit [setup helpers](/desktop/native/sdk/setup) first. Python, TypeScript, and Go setup APIs were also renamed in v0.7.0; see the [old-to-new API mapping](/desktop/native/sdk/setup#earlier-setup-apis).
 
 ### HTTPS hostname rules
 
 Strict hostname checking is on by default in v0.7.3. Hostname-only HTTPS allow rules need TLS interception. IP, CIDR, group, and default allow rules are unaffected.
 
-To opt out, use `--net-strict=false` or `network.strict: false`. Go replaces `Strict` with `DisableStrict`. See [hostname rules and HTTPS](/networking/overview#hostname-rules-and-https).
+To opt out, use `--net-strict=false` or `network.strict: false`. Go replaces `Strict` with `DisableStrict`. See [hostname rules and HTTPS](/desktop/native/networking/overview#hostname-rules-and-https).
 
 ### Shutdown and connection limits
 
@@ -216,11 +214,10 @@ To opt out, use `--net-strict=false` or `network.strict: false`. Go replaces `St
 | `load_sdk_config()` | Removed. |
 | `SnapshotSpec` | New field: `guest_flush`. |
 | `SecretsConfig` | New field: `passthrough_hosts`. |
-| `CloudSecretsConfig` | New field: `passthrough_hosts`. |
 
 Handle the new `Result` returns. In struct literals, supply the new fields or use `..Default::default()` where supported. In exhaustive patterns, include the fields or `..`.
 
-For replacements for the removed APIs, see [configuration](/operations/configuration) and [runtime setup](/sdk/setup).
+For replacements for the removed APIs, see [configuration](/desktop/native/operations/configuration) and [runtime setup](/desktop/native/sdk/setup).
 
 ## Recover from a migration error
 
@@ -246,23 +243,16 @@ msb self downgrade 0.6.18
 - Schema rollbacks and v0.6 configuration rewrites require stopped sandboxes. If the command reports active sandboxes, stop them and retry.
 - Incompatible settings are rejected before changes. For example, v0.7.0–v0.7.2 cannot preserve global secret passthrough defaults, even empty lists. Force flags do not bypass these checks.
 
-A database downgrade does not make every newer snapshot or feature usable by an older release. See [downgrade options](/cli/management#msb-self).
+A database downgrade does not make every newer snapshot or feature usable by an older release. See [downgrade options](/desktop/native/cli/management#msb-self).
 
 ### Database schema is newer than this msb binary
 
-After replacing a v0.7 binary with v0.6, even `msb list` can report:
+If you replaced v0.7 with v0.6 without downgrading the database, the older CLI can report either of these errors.
 
-```text
-database schema is newer than this msb binary
-```
+- `msb list` can report `database schema is newer than this msb binary` and identify the migration it couldn’t recognize.
+- `msb self downgrade` can report `local database was updated by a newer msb or does not contain a valid migration prefix`.
 
-Attempting downgrade from the older CLI can instead report:
-
-```text
-local database was updated by a newer msb or does not contain a valid migration prefix
-```
-
-After a binary-only downgrade, these errors indicate newer database state, not necessarily corruption.
+In this situation, the database may simply be newer than the CLI. These messages alone don’t mean that the database is corrupt.
 
 If you already uninstalled the newer CLI:
 
@@ -277,7 +267,7 @@ Do not delete the catalog or edit migration history to bypass the refusal. If th
 
 Downgrading to a release without group support is refused while groups, even empty ones, or duplicate snapshot identities remain. The error begins `snapshot groups prevent downgrade`.
 
-New v0.7 captures use a [group](/sandboxes/snapshots#snapshot-groups) by default, including disk snapshots. Existing v0.6 snapshots remain ungrouped when upgrading.
+New v0.7 captures use a [group](/desktop/native/sandboxes/snapshots#snapshot-groups) by default, including disk snapshots. Existing v0.6 snapshots remain ungrouped when upgrading.
 
 To proceed, export the snapshots you need, verify the backup, then remove the blocking snapshots and empty groups before retrying the downgrade.
 

@@ -4,6 +4,10 @@ sidebarTitle: "v0.7.14"
 description: "Repair local sandboxes that v0.7.12 refused to start, queue bursts of inbound connections, and get reliable piped input and SSH exit codes."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 November 8, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.14) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.13...v0.7.14)
 
 ## New features
@@ -15,14 +19,13 @@ msb doctor --sandbox app
 msb self repair --sandbox app
 ```
 
-Omit `--sandbox` to pick several sandboxes. Repair asks before stopping a blocking VM and leaves the repaired sandbox stopped. Cases it cannot resolve produce a diagnostic report that you review and copy yourself; nothing is uploaded. The SDKs add matching storage diagnosis and recovery APIs. [Management commands](/cli/management) · [Runtime setup](/sdk/setup)
+Omit `--sandbox` to pick several sandboxes. Repair asks before stopping a blocking VM and leaves the repaired sandbox stopped. Cases it cannot resolve produce a diagnostic report that you review and copy yourself; nothing is uploaded. The SDKs add matching storage diagnosis and recovery APIs. [Management commands](/desktop/native/cli/management) · [Runtime setup](/desktop/native/sdk/setup)
 
-**Inbound connection bursts wait instead of failing.** When a local sandbox reaches its inbound TCP limit, new connections to published ports now wait in a shared queue of up to 1,024 connections for at most 30 seconds. `msb-metrics` also reports rejected inbound and outbound TCP connections and evicted UDP sessions. [Networking](/networking/overview) · [msb-metrics](/observability/msb-metrics)
+**Inbound connection bursts wait instead of failing.** When a local sandbox reaches its inbound TCP limit, new connections to published ports now wait in a shared queue of up to 1,024 connections for at most 30 seconds. `msb-metrics` also reports rejected inbound and outbound TCP connections and evicted UDP sessions. [Networking](/desktop/native/networking/overview) · [msb-metrics](/desktop/native/observability/msb-metrics)
 
 ## Fixes
 
-- **SSH exec reports failures.** SDK SSH exec no longer reports success when a command terminates abnormally. Signals return `128 +` the Linux signal number, and a channel that closes without an outcome returns an error. [SSH](/sandboxes/ssh)
-- **TypeScript cloud sandboxes clean up at scope exit.** Cloud sandboxes created with `create()` in an `await using` scope now stop when the scope ends, and stopping an ephemeral cloud sandbox succeeds when the cloud deletes it.
+- **SSH exec reports failures.** SDK SSH exec no longer reports success when a command terminates abnormally. Signals return `128 +` the Linux signal number, and a channel that closes without an outcome returns an error. [SSH](/desktop/native/sandboxes/ssh)
 - `msb logs -f` exits when the sandbox stops, and `--init` sandboxes stop reliably.
 - Images without `/etc/passwd` and `curlimages/curl` 8.11.1 and 8.12.1 now work.
 - `msb` starts on Windows 10 again, and Windows directory listings skip junctions instead of failing.
@@ -31,7 +34,7 @@ Omit `--sandbox` to pick several sandboxes. Repair asks before stopping a blocki
 
 ## Before upgrading
 
-- **Piped input now reaches `msb run`.** Scripts that pipe data around `msb run`, such as `while read` loops, need `--no-stdin` to keep their input. [Sandbox commands](/cli/sandbox-commands)
+- **Piped input now reaches `msb run`.** Scripts that pipe data around `msb run`, such as `while read` loops, need `--no-stdin` to keep their input. [Sandbox commands](/desktop/native/cli/sandbox-commands)
 - **A taken host port stops startup.** Published ports are claimed before the VM boots, so `msb run`, `msb fork -p`, and `msb restore -p` fail and name the port instead of starting without it.
 - **Coming from v0.7.11 or earlier?** Read the v0.7.12 [Before upgrading](/changelog/v0.7.12#before-upgrading) notes first.
 

@@ -1,48 +1,43 @@
 ---
-title: Microsandbox Cloud
-sidebarTitle: Overview
-description: Run your first cloud sandbox and save a connection for later
-keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
-icon: "compass"
+title: Connect
+sidebarTitle: Connect
+"og:title": "Microsandbox Cloud: Managed MicroVMs from $0.035/hr"
+description: "Run managed microVM sandboxes from $0.035/hr (4 vCPU / 8 GiB) with 10 USD free credit, per-second billing, disk snapshots, VNC desktops, and host-side secrets."
+keywords: ["managed cloud", "hosted sandboxes", "cloud API keys", "cloud microvm", "ai agent sandbox"]
+icon: "plug"
 ---
 
 <span id="what-you-can-do" />
 <span id="what-you-get" />
+<span id="get-started" />
+<span id="run-a-cloud-sandbox" />
+<span id="create-a-named-sandbox" />
 <span id="start-locally-switch-when-you-need-to" />
 <span id="keep-the-same-sandbox-code" />
 <span id="use-the-same-cli-commands" />
-
-Microsandbox Cloud runs your sandboxes on infrastructure we manage. You choose the image, resources, and lifetime of each sandbox. When you’re ready to move a workload from your machine to the cloud, you can keep the same CLI commands and SDK code.
-
-<span id="get-started" />
+<span id="connect-remotely" />
 <span id="connect" />
 <span id="switch-connections" />
-<span id="connect-remotely" />
-<span id="switch-to-cloud" />
-<span id="run-a-cloud-sandbox" />
-<span id="sdk-contexts" />
 
-To try it, [sign up](https://microsandbox.dev/signup) and [create an API key](https://dashboard.microsandbox.dev/api-keys). Replace `msb_...` below with your key.
+[Sign up](https://microsandbox.dev/signup) and [set your API key](/cloud/quickstart#set-your-api-key) first. To run a single command on Cloud without changing your default backend, pass `--remote`:
 
 ```bash
-export MSB_API_KEY="msb_..."
-export MSB_BACKEND=remote
-msb run python -- python -V
+msb run --remote alpine -- uname -s
 ```
 
-This works on the Free plan. The sandbox is removed when it stops.
+<span id="switch-to-cloud" />
 
-<span id="plan-your-workload" />
-<span id="pricing" />
-<span id="compatibility" />
-<span id="local-and-cloud" />
-<span id="cloud-limitations" />
+## Switch to cloud
 
-Before moving a workload, check [pricing](/cloud/pricing) and [cloud limitations](/cloud/limitations).
+Use `msb run --remote alpine -- uname -a` for a single command, or set `MSB_BACKEND=remote` to send subsequent CLI commands and SDK calls to Cloud in this shell:
 
-## Create a named sandbox
+<span id="sdk-contexts" />
 
-Use a plan that supports persistent sandboxes to keep a named sandbox after it stops. For ephemeral SDK examples, see the [quickstart](/getting-started/quickstart).
+```bash
+export MSB_BACKEND=remote
+```
+
+The examples below create a persistent sandbox named `task`. Use a [plan with persistent storage](/cloud/pricing) or try a [temporary sandbox](/cloud/quickstart#run-your-first-sandbox) on the Free plan. Stop the sandbox when finished to end compute charges.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -87,35 +82,23 @@ msb create python --name task
 </CodeGroup>
 
 <span id="choose-at-startup" />
+<span id="switch-back" />
+<span id="start-locally" />
 
 New builders and lookups use the configured destination. Use an explicit [resource selector](#resource-selectors) to override it for one workflow. Existing builders and resources keep their original connection.
 
-## Switch back
-
-<span id="start-locally" />
-
-Select local execution again, then rerun the command:
-
-```bash
-export MSB_BACKEND=local
-msb run python -- python -V
-```
-
-Local execution works without an API key, a cloud account, or a daemon.
-
 <Accordion title="Connection settings">
-`MSB_BACKEND=remote` switches unqualified SDK calls and CLI commands to remote. `MSB_API_KEY` supplies credentials; setting it alone does not switch where commands run. `cloud` remains an alias for `remote`. Set `MSB_API_URL` to use another API, or save a [profile](#profiles) for later commands.
+`MSB_BACKEND=remote` switches unqualified SDK calls and CLI commands to remote. `MSB_API_KEY` supplies credentials; setting it alone does not switch where commands run. `cloud` remains an alias for `remote`. Set `MSB_API_URL` to use another API, or save a [profile](#profiles) for later commands. Set `MSB_BACKEND=local` to switch back to local execution.
 </Accordion>
 
+<span id="profiles" />
 <span id="connect-from-an-sdk" />
 <span id="connect-the-cli" />
 <span id="cli-environment" />
 
-<span id="profiles" />
-
 ## Save a connection
 
-Save a connection as a profile to use it again. Profiles live in `~/.microsandbox/config.json`.
+Save a connection as a profile in `~/.microsandbox/config.json` when you work across multiple organizations or endpoints.
 
 <Accordion title="Add profiles to config.json">
 ```json
@@ -124,27 +107,35 @@ Save a connection as a profile to use it again. Profiles live in `~/.microsandbo
     "work": {
       "kind": "remote",
       "api_key_ref": "env:MSB_API_KEY"
-    },
-    "local": {
-      "kind": "local"
     }
   }
 }
 ```
 
-Set `url` on a remote profile for a self-hosted API. See the [profiles schema](/configuration#profiles) for all fields and credential sources. Readers accept the previous `backend` and `cloud` spellings; older SDKs may reject profiles rewritten with `kind` and `remote`.
+Set `url` on a remote profile for a self-hosted API. See [Cloud configuration](/cloud/configuration#profiles) for all fields and credential sources. Readers accept the previous `backend` and `cloud` spellings; older SDKs may reject profiles rewritten with `kind` and `remote`.
 </Accordion>
 
 ### View and switch
 
-```bash
-msb context list       # List saved profiles
-msb context use work   # Use a profile for subsequent CLI commands
-msb context           # Show the current connection, without the key
-msb context reset     # Clear the saved preference
+<CodeGroup>
+```bash List profiles
+msb context list
 ```
 
-For one command, use `MSB_PROFILE`:
+```bash Use work
+msb context use work
+```
+
+```bash Show current
+msb context
+```
+
+```bash Reset
+msb context reset
+```
+</CodeGroup>
+
+For one command, pass `MSB_PROFILE`:
 
 ```bash
 MSB_PROFILE=work msb ls
@@ -152,7 +143,7 @@ MSB_PROFILE=work msb ls
 
 ### Load a profile in code
 
-New SDK calls honor the active profile. To use a different named profile explicitly:
+New SDK calls honor the active profile. To load a specific named profile explicitly:
 
 <CodeGroup>
 ```typescript TypeScript
@@ -183,9 +174,9 @@ remote = Microsandbox::RemoteContext.from_profile("work")
 
 ### Another endpoint
 
-The default endpoint is `https://api.microsandbox.dev`. Set an explicit URL to use another compatible API; an empty URL is an error.
+The default endpoint is `https://api.microsandbox.dev`. Set an explicit URL to target another compatible API; an empty URL is an error.
 
-Explicit `http://` endpoints are supported for deployments that manage transport protection separately, such as local development or an encrypted tunnel. HTTP itself does not encrypt the API key, request body or response. Use HTTPS when you need the SDK connection to provide transport encryption and server-certificate verification.
+Explicit `http://` endpoints are supported for deployments that manage transport protection separately, such as local development or an encrypted tunnel. HTTP itself does not encrypt the API key, request body, or response. Use HTTPS when you need the SDK connection to provide transport encryption and server-certificate verification.
 
 <Accordion title="Set another endpoint">
 <CodeGroup>
@@ -214,10 +205,9 @@ remote = Microsandbox::RemoteContext.with_url("https://sandbox.example.com", api
 </CodeGroup>
 </Accordion>
 
-Explicit remote context options take precedence over `MSB_API_KEY` and `MSB_API_URL` independently. A key is required. The URL defaults to `https://api.microsandbox.dev`.
+Explicit remote context options take precedence over `MSB_API_KEY` and `MSB_API_URL` independently. A key is required; the URL defaults to `https://api.microsandbox.dev`.
 
 <span id="remote-endpoints" />
-
 <span id="compute-type" />
 
 For Shared and Performance options, see [compute types](/cloud/pricing#choose-a-compute-type).
@@ -294,7 +284,7 @@ Empty URLs and keys are errors. Changing a connection does not contact the serve
 </Accordion>
 
 <Accordion title="HTTP settings">
-Request timeouts and user agents can be set when constructing or deriving a context. See the SDK references for options and validation. Custom HTTP client behavior is documented in the [Rust configuration reference](/sdk/rust/configuration#to_builder).
+Request timeouts and user agents can be set when constructing or deriving a context. See the SDK references for options and validation. Custom HTTP client behavior is documented in the [Rust configuration](/cloud/sdk/rust/configuration#to_builder).
 </Accordion>
 
 <span id="cli-profiles" />
@@ -325,26 +315,13 @@ Set `allowed_backends` to `["local"]`, `["remote"]`, or `["local", "remote"]` in
 This controls where execution is allowed. It does not switch the current connection. Changes apply to newly created contexts. See [managed configuration](/enterprise/managed-configuration).
 </Accordion>
 
-See [context commands](/cli/management#msb-context) for JSON output and troubleshooting.
-
 ## Check your connection
 
-`msb context` shows where CLI commands run. To check an object’s connection in code, see your [SDK reference](/sdk/overview#reference).
-
-See [configuration](/operations/configuration) for defaults.
-
-<span id="next-steps" />
-<span id="publish-and-manage" />
-<span id="rest-api" />
-<span id="account-and-policy" />
-<span id="your-account" />
-
-Once connected, you can [publish a Service](/cloud/services), [manage team access](/cloud/team-access), or [call the REST API](/api-reference/overview).
-
+`msb context` shows where CLI commands run. To check an object’s connection in code, see the [SDK overview](/cloud/sdk/overview#reference).
 
 ## Resource selectors
 
-For explicit selection before creation, lookup or listing, use the resource's `local()` or `remote()` selector. Sandbox, Volume and Snapshot return their existing plural collection types. Unqualified calls follow configuration and fall back to local. Explicit selectors override the configured destination and respect managed backend restrictions.
+To use the API key in your environment for one operation, call `remote()` on the resource. In Go use `SandboxRemote()` or `VolumeRemote()`.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -352,7 +329,6 @@ import { Sandbox, Volume } from "microsandbox";
 
 const sb = await Sandbox.remote().get("worker");
 const volumes = await Volume.remote().list();
-const local = Sandbox.local();
 ```
 
 ```rust Rust
@@ -360,7 +336,6 @@ use microsandbox::{Sandbox, Volume};
 
 let sb = Sandbox::remote()?.get("worker").await?;
 let volumes = Volume::remote()?.list().await?;
-let local = Sandbox::local();
 ```
 
 ```python Python
@@ -368,7 +343,6 @@ from microsandbox import Sandbox, Volume
 
 sb = await Sandbox.remote().get("worker")
 volumes = await Volume.remote().list()
-local = Sandbox.local()
 ```
 
 ```go Go
@@ -380,8 +354,6 @@ sb, err := sandboxes.Get(ctx, "worker")
 if err != nil { return err }
 volumes, err := msb.VolumeRemote()
 if err != nil { return err }
-local, err := msb.SandboxLocal()
-if err != nil { return err }
 ```
 
 ```ruby Ruby
@@ -389,14 +361,29 @@ require "microsandbox"
 
 sb = Microsandbox::Sandbox.remote.get("worker")
 volumes = Microsandbox::Volume.remote.list
-local = Microsandbox::Sandbox.local
 ```
 </CodeGroup>
 
-Remote selectors capture `MSB_API_KEY` and optional `MSB_API_URL` at the call, ignoring ambient backend/profile selection. Construction performs no remote lookup; validation or missing-provider errors happen before a usable remote collection is returned. Existing collections, deferred builders and resources keep captured credentials after environment changes. Go's local selectors also return an error because context/provider construction can fail. Rust selectors are gated by the corresponding local/cloud feature. Bindings require the corresponding installed provider and never fall back to the other destination.
-
-Use `Resource.ctx(context)` or context collections when selecting a named profile, a different account or custom local configuration. Instance resources remain bound to their original destination. Rust `local_state()` / `remote_state()` expose retained backend-specific state; they do not perform live inspection.
+Remote selectors capture `MSB_API_KEY` and optional `MSB_API_URL` at the call, ignoring ambient backend or profile selection. A resource keeps the credentials and endpoint it captured when you created it. Use `Resource.ctx(context)` or context collections when selecting a named profile or custom configuration; Rust `local_state()` and `remote_state()` expose retained backend-specific state without performing live inspection.
 
 ### Agent connection timeouts
 
 Agent connection timeout errors identify the phase that exhausted the connection deadline: `identity` is the sandbox lookup, `websocket` covers connection establishment and upgrade, and `handshake` is the guest-agent protocol handshake. The deadline covers the whole attempt. A timeout does not retry the command or change TLS verification; retain the phase when reporting an intermittent connection failure.
+
+<span id="plan-your-workload" />
+<span id="pricing" />
+<span id="compatibility" />
+<span id="local-and-cloud" />
+<span id="cloud-limitations" />
+<span id="next-steps" />
+<span id="publish-and-manage" />
+<span id="rest-api" />
+<span id="account-and-policy" />
+<span id="your-account" />
+
+## Next steps
+
+- [Check Cloud limitations](/cloud/limitations) and [pricing](/cloud/pricing) when moving an existing local workload to Cloud.
+- [Publish a port](/cloud/sandboxes/services) on a public HTTPS URL with a Cloud Service.
+- [Manage team access](/cloud/team-access), [monitor logs and metrics](/cloud/monitoring), or [review audit logs](/cloud/audit-logs).
+- [Use the REST API](/cloud/api-reference/overview) to manage sandboxes and track usage directly.

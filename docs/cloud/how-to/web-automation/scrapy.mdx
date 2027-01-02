@@ -1,0 +1,248 @@
+---
+title: Crawl a site with Scrapy
+sidebarTitle: Scrapy
+"og:title": Crawl a site with Scrapy on Cloud - Microsandbox
+description: Run a bounded Scrapy crawler with a single-site network allowlist on Cloud
+icon: "spider"
+---
+
+Run a Scrapy spider in a disposable Cloud microVM and export only its JSON result. This guide targets [Books to Scrape](https://books.toscrape.com/), a public practice site.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` to each CLI command). Persistent named sandboxes and [disk snapshots](/cloud/sandboxes/snapshots) require a [paid plan](/cloud/pricing).
+
+Use [Playwright](/cloud/how-to/browser-automation/playwright) instead when content appears only after JavaScript runs.
+
+## Crawl a site
+
+<Steps>
+
+<Step title="Create the spider">
+
+<CodeGroup>
+```python books_spider.py
+import scrapy
+
+class BooksSpider(scrapy.Spider):
+    name = "books"
+    start_urls = ["https://books.toscrape.com/"]
+    allowed_domains = ["books.toscrape.com"]
+    custom_settings = {
+        "ROBOTSTXT_OBEY": True,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": 2,
+        "DOWNLOAD_DELAY": 0.25,
+        "CLOSESPIDER_PAGECOUNT": 10,
+    }
+
+    def parse(self, response):
+        for book in response.css("article.product_pod"):
+            yield {
+                "title": book.css("h3 a::attr(title)").get(),
+                "price": book.css(".price_color::text").get(),
+            }
+
+        next_page = response.css("li.next a::attr(href)").get()
+        if next_page:
+            yield response.follow(next_page, self.parse)
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Prepare Scrapy">
+
+Install Scrapy in a persistent Cloud sandbox. `msb run --remote` stops `scrapy-base` automatically when the command finishes:
+
+<CodeGroup>
+```sh macOS & Linux
+msb run --remote --name scrapy-base \
+  --memory 1G --root-disk 3G --max-duration 5m \
+  python:3.13.14-alpine3.23 -- sh -lc \
+    'mkdir -p /work && pip install --no-cache-dir scrapy==2.17.0'
+```
+
+```powershell Windows
+msb run --remote --name scrapy-base `
+  --memory 1G --root-disk 3G --max-duration 5m `
+  python:3.13.14-alpine3.23 -- sh -lc `
+    'mkdir -p /work && pip install --no-cache-dir scrapy==2.17.0'
+```
+</CodeGroup>
+
+Capture a Cloud disk snapshot from the stopped sandbox using the SDK (or `POST /v1/snapshots`); see [Snapshots](/cloud/sandboxes/snapshots).
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+const snap = await Checkpoint.remote()
+  .builder("scrapy-runtime")
+  .fromSandbox("scrapy-base")
+  .create();
+console.log(snap.id, snap.reference);
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+let snap = Checkpoint::remote()?
+    .builder("scrapy-runtime")
+    .from_sandbox("scrapy-base")
+    .create()
+    .await?;
+println!("{} {}", snap.id(), snap.reference().value());
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+snap = await Checkpoint.remote().create(
+    "scrapy-runtime",
+    from_sandbox="scrapy-base",
+)
+print(snap.id, snap.reference)
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+    Name:        "scrapy-runtime",
+    FromSandbox: "scrapy-base",
+})
+if err != nil {
+    return err
+}
+fmt.Println(snap.ID(), snap.Reference())
+```
+</CodeGroup>
+
+The snapshot avoids reinstalling Scrapy for every crawl.
+
+</Step>
+
+<Step title="Crawl the site">
+
+The destination name must be unused. Restore applies the deny-by-default allowlist, TCP connection cap, restricted guest profile, and lifetime bound before boot. Copy the spider into the root-owned `/work` directory with `msb copy --remote` and make it read-only before running it as the unprivileged user.
+
+<CodeGroup>
+```sh macOS & Linux
+msb snap restore scrapy-runtime --remote --name scrapy-books \
+  --user 65534:65534 --memory 1G --max-duration 2m \
+  --net-default deny \
+  --net-rule 'allow@books.toscrape.com:tcp:443' \
+  --max-tcp-connections 8 --security restricted
+msb copy --remote ./books_spider.py scrapy-books:/work/books_spider.py
+msb exec --remote --user root scrapy-books -- chmod 0444 /work/books_spider.py
+msb exec --remote --workdir /work --user 65534:65534 --env HOME=/tmp \
+  --timeout 2m --rlimit fsize=8388608 \
+  scrapy-books -- scrapy runspider books_spider.py \
+    --loglevel WARNING -O /var/tmp/books.json
+```
+
+```powershell Windows
+msb snap restore scrapy-runtime --remote --name scrapy-books `
+  --user 65534:65534 --memory 1G --max-duration 2m `
+  --net-default deny `
+  --net-rule 'allow@books.toscrape.com:tcp:443' `
+  --max-tcp-connections 8 --security restricted
+msb copy --remote ./books_spider.py scrapy-books:/work/books_spider.py
+msb exec --remote --user root scrapy-books -- chmod 0444 /work/books_spider.py
+msb exec --remote --workdir /work --user 65534:65534 --env HOME=/tmp `
+  --timeout 2m --rlimit fsize=8388608 `
+  scrapy-books -- scrapy runspider books_spider.py `
+    --loglevel WARNING -O /var/tmp/books.json
+```
+</CodeGroup>
+
+The crawler and the Cloud network policy both constrain navigation to the target host. Change the spider, start URL, and network rule together when adapting the example, and respect the site's terms and robots policy.
+
+</Step>
+
+<Step title="Copy out the result">
+
+Copy the JSON output out while the worker is running, then stop it:
+
+<CodeGroup>
+```sh macOS & Linux
+mkdir -p .artifacts
+msb copy --remote scrapy-books:/var/tmp/books.json .artifacts/books.json
+msb stop --remote scrapy-books
+```
+
+```powershell Windows
+New-Item -ItemType Directory -Force .artifacts | Out-Null
+msb copy --remote scrapy-books:/var/tmp/books.json .artifacts/books.json
+msb stop --remote scrapy-books
+```
+</CodeGroup>
+
+Inspect the number of collected records:
+
+```sh
+jq 'length' .artifacts/books.json
+```
+
+Treat scraped values as untrusted data when rendering HTML, building shell commands, or exporting spreadsheets.
+
+</Step>
+
+<Step title="Clean up">
+
+Remove both Cloud sandboxes:
+
+```sh
+msb stop --remote scrapy-books
+msb rm --remote scrapy-base scrapy-books
+```
+
+Delete the reusable Cloud disk snapshot through the SDK (or `DELETE /v1/snapshots/:id`):
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+await Checkpoint.remote().remove("scrapy-runtime");
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+Checkpoint::remote()?.remove("scrapy-runtime", false).await?;
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+await Checkpoint.remote().remove("scrapy-runtime")
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+if err := remote.Checkpoints().Remove(ctx, "scrapy-runtime", false); err != nil {
+    return err
+}
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Reference
+
+- [Cloud networking](/cloud/networking/overview)
+- [Cloud snapshots](/cloud/sandboxes/snapshots)
+- [Scrapy spiders](https://docs.scrapy.org/en/latest/topics/spiders.html)
+- [Feed exports](https://docs.scrapy.org/en/latest/topics/feed-exports.html)

@@ -10,27 +10,29 @@ v0.8 changes how SDKs select a destination, interact with resources, and inspect
 
 1. **Review SDK call sites** against [SDK API migration](#sdk-api-migration).
 2. **Update SDK apps and CLI jobs sharing a local home together.** Back up important data first (stop sandboxes before copying disks).
-3. **Keep SDK and runtime versions compatible.** Upgrading an SDK does not replace the runtime inside already-running VMs. Running VMs keep their existing runtime and guest agent until restarted. See [runtime setup](/sdk/setup).
+3. **Keep SDK and runtime versions compatible.** Upgrading an SDK does not replace the runtime inside already-running VMs. Running VMs keep their existing runtime and guest agent until restarted. See [runtime setup](/desktop/native/sdk/setup).
 4. **Verify one sandbox end to end** (create/start, exec, stop, restart, data check) before rolling out broadly.
 
 Cloud users do not perform local catalog or storage migration; update SDK code for the API changes below.
 
 <Accordion title="Runtime and policy changes in v0.8.2–v0.8.4">
 
-- **Strict UDP egress (v0.8.2+):** Strict hostname policy now covers UDP egress and is enforced by `msb`. Upgrade `msb` and restart running sandboxes to apply it. See [strict hostname policy](/networking/overview).
-- **OCI cache provenance (v0.8.2+):** Unauthenticated pulls reuse only public or locally loaded cache entries; older cached entries are checked once on next reuse. On multi-tenant hosts, clear or rotate private layers in `$MSB_HOME/cache`. The `"multi-tenant"` [deployment profile](/configuration) also enables `snapshots.copy_files` and (on Unix) `runtime.strict_host_files` and `runtime.patches` staging.
-- **Strict non-HTTP rejection (v0.8.4+):** Strict hostname policy rejects non-HTTP payloads on intercepted TLS and plain TCP connections allowed only by hostname rules (WebSockets pass after upgrade). Upgrade `msb` and restart sandboxes, or allow other protocols via IP/CIDR rules or `network.strict: false`. See [hostname rules and HTTPS](/networking/overview#hostname-rules-and-https).
+- **Strict UDP egress (v0.8.2+):** Strict hostname policy now covers UDP egress and is enforced by `msb`. Upgrade `msb` and restart running sandboxes to apply it. See [strict hostname policy](/desktop/native/networking/overview).
+- **OCI cache provenance (v0.8.2+):** Unauthenticated pulls reuse only public or locally loaded cache entries; older cached entries are checked once on next reuse. On multi-tenant hosts, clear or rotate private layers in `$MSB_HOME/cache`. The `"multi-tenant"` [deployment profile](/desktop/native/configuration) also enables `snapshots.copy_files` and (on Unix) `runtime.strict_host_files` and `runtime.patches` staging.
+- **Strict non-HTTP rejection (v0.8.4+):** Strict hostname policy rejects non-HTTP payloads on intercepted TLS and plain TCP connections allowed only by hostname rules (WebSockets pass after upgrade). Upgrade `msb` and restart sandboxes, or allow other protocols via IP/CIDR rules or `network.strict: false`. See [hostname rules and HTTPS](/desktop/native/networking/overview#hostname-rules-and-https).
 - **Linux `CAP_NET_BIND_SERVICE` stop/kill fallback (v0.8.4+):** Runtimes from `v0.8.3` and earlier lack the ownership record needed when `/proc` descriptors cannot be inspected. If an updated SDK or CLI refuses to stop one, shut it down with `request_stop`, then restart on the updated runtime.
 
 </Accordion>
 
 ## SDK API migration
 
+<span id="cloud-sdk-connections" />
+
 ### Contexts and backend selection
 
 <span id="inspect-and-retain-configured-selection" />
 
-Keep unqualified calls (`Sandbox.builder`, `Sandbox.create`, `Sandbox.get`, etc.) for the configured destination (local by default). Replace removed global backend setters and backend-info getters with an explicit `RemoteContext`, `LocalContext`, or the [configured-context resolver](/sdk/overview#capture-the-configured-destination).
+Keep unqualified calls (`Sandbox.builder`, `Sandbox.create`, `Sandbox.get`, etc.) for the configured destination (local by default). Replace removed global backend setters and backend-info getters with an explicit `RemoteContext`, `LocalContext`, or the [configured-context resolver](/desktop/native/sdk/overview#capture-the-configured-destination).
 
 - **Remote constructors:** Key-only constructors honor `MSB_API_URL`. Pass explicit URLs with `RemoteContext::with_url` (Rust), `NewRemoteContextWithURL` (Go), `RemoteContext.withUrl` (TypeScript), or `RemoteContext.with_url` (Python/Ruby).
 - **Remote derivation:** Derive from an existing context with `to_builder()` (Rust), `toBuilder()` (TypeScript), `replace(...)` (Python), `with(...)` (Ruby), or `WithOptions(...)` (Go). Rust custom `reqwest::Client` instances now always use the context's API key for `Authorization`.
@@ -41,7 +43,7 @@ See [SDK contexts](/cloud/overview#sdk-contexts) for full examples.
 
 ### Resources and lifecycle
 
-`get` and `list` return live resource handles without starting stopped sandboxes. Calling `shell`, `exec`, filesystem, or SSH methods prepares the sandbox automatically when needed; use `ensure_running` only when you need [explicit preparation ahead of work](/sandboxes/lifecycle#prepare-ahead-of-time).
+`get` and `list` return live resource handles without starting stopped sandboxes. Calling `shell`, `exec`, filesystem, or SSH methods prepares the sandbox automatically when needed; use `ensure_running` only when you need [explicit preparation ahead of work](/desktop/native/sandboxes/lifecycle#prepare-ahead-of-time).
 
 <CodeGroup>
 ```typescript TypeScript
@@ -124,7 +126,7 @@ capture = ctx.checkpoints.get(id)
 ```
 </CodeGroup>
 
-On the CLI, create histories with `msb snapshot create` and append captures with `msb snapshot checkpoint`. See [Snapshot commands](/cli/snapshot-commands).
+On the CLI, create histories with `msb snapshot create` and append captures with `msb snapshot checkpoint`. See [Snapshot commands](/desktop/native/cli/snapshot-commands).
 
 ### Typed values and timeouts
 
@@ -222,7 +224,7 @@ Keep `npm install microsandbox`, `pip install microsandbox`, or `github.com/supe
 | Python | `microsandbox` | `microsandbox-local` | `microsandbox-remote` |
 | Go | `github.com/superradcompany/microsandbox/sdk/go` | `…/sdk/go/local` | `…/sdk/go/remote` |
 
-Lean local packages omit the bundled `msb` binary and `libkrunfw` firmware (provision them separately via [bring your own runtime](/sdk/setup#bring-your-own-runtime)). Lean remote packages need no host runtime.
+Lean local packages omit the bundled `msb` binary and `libkrunfw` firmware (provision them separately via [bring your own runtime](/desktop/native/sdk/setup#bring-your-own-runtime)). Lean remote packages need no host runtime.
 
 <Accordion title="Lean imports and Go FFI setup">
 
@@ -236,7 +238,7 @@ go run github.com/superradcompany/microsandbox/sdk/go/core/cmd/ffi-setup@VERSION
   --kind local --source EXACT_URL_OR_FILE --sha256 TRUSTED_SHA256
 ```
 
-See [SDK setup](/sdk/setup) for full distribution details.
+See [SDK setup](/desktop/native/sdk/setup) for full distribution details.
 
 </Accordion>
 
@@ -307,5 +309,5 @@ Keep your pre-upgrade backup and matching runtime pair until the upgrade is veri
 
 - **v0.7 SDKs/CLIs with v0.8 runtimes:** Released v0.7 clients refuse v0.8 runtimes (`no tested sandbox launch contract for runtime 0.8.0`). Keep matching versions or upgrade the launcher.
 - **v0.8.2+ isolated image caches:** Downgrading to `v0.8.1` or earlier is refused while any sandbox or retained snapshot uses `image_cache_dir`. Give older tools a separate cache root.
-- **v0.8.3+ Windows shared-drive TLS keys:** Keys stored under `%LOCALAPPDATA%\microsandbox-credentials` require `v0.8.3+` to capture, restore, or remove. See [storage on a shared drive](/troubleshooting/windows#storage-on-a-shared-drive).
+- **v0.8.3+ Windows shared-drive TLS keys:** Keys stored under `%LOCALAPPDATA%\microsandbox-credentials` require `v0.8.3+` to capture, restore, or remove. See [storage on a shared drive](/desktop/native/troubleshooting/windows#storage-on-a-shared-drive).
 - **Protected storage (v0.7.12+):** If an older sandbox cannot start due to storage layout, follow [Sandbox storage migration](/migrations/v0.7#sandbox-storage-migration).
