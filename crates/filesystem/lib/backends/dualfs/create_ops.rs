@@ -3,7 +3,7 @@
 use std::{
     ffi::CStr,
     io,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
 };
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
         backend, ensure_backend_presence, get_node, mark_metadata_authority, resolve_backend_inode,
     },
     policy::{DualNamespaceView, HintBag, OpKind, RequestCtx},
-    types::{AtomicBackendId, BackendId, FileKind, GuestNode, NodeState},
+    types::{BackendId, FileKind, GuestNode},
 };
 use crate::{
     Context, Entry, Extensions, OpenOptions,
@@ -44,7 +44,7 @@ pub(crate) fn do_create(
     name_validation::validate_name(name)?;
 
     let parent_node = get_node(&fs.state, parent)?;
-    let node_state = parent_node.state.read().unwrap().clone();
+    let node_state = parent_node.snapshot_state();
 
     let mut hook_ctx = HookCtx {
         req: RequestCtx {
@@ -127,8 +127,6 @@ pub(crate) fn do_create(
     };
     fs.state
         .file_handles
-        .write()
-        .unwrap()
         .insert(guest_handle, Arc::new(dual_handle));
 
     let mut st = child_entry.attr;
@@ -174,7 +172,7 @@ pub(crate) fn do_mkdir(
     name_validation::validate_name(name)?;
 
     let parent_node = get_node(&fs.state, parent)?;
-    let node_state = parent_node.state.read().unwrap().clone();
+    let node_state = parent_node.snapshot_state();
 
     let mut hook_ctx = HookCtx {
         req: RequestCtx {
@@ -204,10 +202,7 @@ pub(crate) fn do_mkdir(
     ensure_backend_presence(fs, ctx, parent, target)?;
 
     // Check if a whiteout existed (means a dir was previously deleted here).
-    let had_whiteout = {
-        let wh = fs.state.whiteouts.read().unwrap();
-        wh.contains(&(parent, name_bytes.to_vec(), target.other()))
-    };
+    let had_whiteout = fs.state.is_whited_out(parent, name_bytes, target.other());
 
     if !had_whiteout {
         check_name_available(fs, parent, name_bytes, target)?;
@@ -233,11 +228,7 @@ pub(crate) fn do_mkdir(
 
     // If recreating over a deleted dir, make opaque against the other backend.
     if had_whiteout {
-        fs.state
-            .opaque_dirs
-            .write()
-            .unwrap()
-            .insert((guest_inode, target.other()));
+        fs.state.whiteouts.set_opaque(guest_inode, target.other());
     }
 
     let mut st = child_entry.attr;
@@ -273,7 +264,7 @@ pub(crate) fn do_mknod(
     let req = RequestCtx {
         op: OpKind::Mknod,
         guest_inode: parent,
-        node_state: parent_node.state.read().unwrap().clone(),
+        node_state: parent_node.snapshot_state(),
         file_kind: parent_node.kind,
         flags: 0,
         name: name_bytes.to_vec(),
@@ -334,7 +325,7 @@ pub(crate) fn do_symlink(
     let req = RequestCtx {
         op: OpKind::Symlink,
         guest_inode: parent,
-        node_state: parent_node.state.read().unwrap().clone(),
+        node_state: parent_node.snapshot_state(),
         file_kind: parent_node.kind,
         flags: 0,
         name: name_bytes.to_vec(),
@@ -397,7 +388,7 @@ pub(crate) fn do_link(
     let req = RequestCtx {
         op: OpKind::Link,
         guest_inode: ino,
-        node_state: source_node.state.read().unwrap().clone(),
+        node_state: source_node.snapshot_state(),
         file_kind: source_node.kind,
         flags: 0,
         name: newname_bytes.to_vec(),
@@ -407,7 +398,7 @@ pub(crate) fn do_link(
     let target = plan.target_backend().unwrap_or(BackendId::BackendA);
 
     // Materialize source if not on target.
-    if let Some(current) = source_node.state.read().unwrap().current_backend()
+    if let Some(current) = source_node.current_backend()
         && current != target
     {
         super::materialize::do_materialize(fs, ctx, ino, current, target)?;
@@ -427,18 +418,15 @@ pub(crate) fn do_link(
     mark_metadata_authority(&fs.state, newparent, target);
 
     // Record new alias.
-    fs.state
-        .dentries
-        .write()
-        .unwrap()
-        .insert((newparent, newname_bytes.to_vec()), ino);
-    fs.state
-        .alias_index
-        .write()
-        .unwrap()
-        .entry(ino)
-        .or_default()
-        .insert((newparent, newname_bytes.to_vec()));
+    fs.state.dentries.insert(
+        newparent,
+        newname_bytes,
+        super::types::DentryTarget {
+            ino,
+            node: Arc::clone(&source_node),
+        },
+    );
+    fs.state.add_alias(ino, newparent, newname_bytes);
 
     source_node.lookup_refs.fetch_add(1, Ordering::Relaxed);
 
@@ -470,46 +458,32 @@ fn register_new_node(
 ) -> u64 {
     let guest_inode = fs.state.next_inode.fetch_add(1, Ordering::Relaxed);
 
-    let node_state = match target {
-        BackendId::BackendA => NodeState::BackendA {
-            backend_a_inode: child_inode,
-            former_backend_b_inode: None,
-        },
-        BackendId::BackendB => NodeState::BackendB {
-            backend_b_inode: child_inode,
-            former_backend_a_inode: None,
-        },
-    };
-
-    let node = Arc::new(GuestNode {
+    let node = Arc::new(GuestNode::new_single_backend(
         guest_inode,
         kind,
-        lookup_refs: std::sync::atomic::AtomicU64::new(1),
-        anchor_parent: std::sync::atomic::AtomicU64::new(parent),
-        anchor_name: std::sync::RwLock::new(name.to_vec()),
-        metadata_backend: AtomicBackendId::new(target),
-        state: std::sync::RwLock::new(node_state),
-        copy_up_lock: Mutex::new(()),
-    });
+        1,
+        parent,
+        name.to_vec(),
+        target,
+        child_inode,
+    ));
+    let dentry_target = super::types::DentryTarget {
+        ino: guest_inode,
+        node: Arc::clone(&node),
+    };
 
-    fs.state.nodes.write().unwrap().insert(guest_inode, node);
+    fs.state
+        .nodes
+        .write()
+        .unwrap()
+        .insert(guest_inode, Arc::clone(&node));
     fs.state
         .inode_map(target)
         .write()
         .unwrap()
-        .insert(child_inode, guest_inode);
-    fs.state
-        .dentries
-        .write()
-        .unwrap()
-        .insert((parent, name.to_vec()), guest_inode);
-    fs.state
-        .alias_index
-        .write()
-        .unwrap()
-        .entry(guest_inode)
-        .or_default()
-        .insert((parent, name.to_vec()));
+        .insert(child_inode, dentry_target.clone());
+    fs.state.dentries.insert(parent, name, dentry_target);
+    fs.state.add_alias(guest_inode, parent, name);
 
     guest_inode
 }
@@ -522,24 +496,12 @@ fn check_name_available(
     target: BackendId,
 ) -> io::Result<()> {
     // If whited out against other backend, the name is "deleted" — available.
-    let whited_out =
-        fs.state
-            .whiteouts
-            .read()
-            .unwrap()
-            .contains(&(parent, name.to_vec(), target.other()));
-    if whited_out {
+    if fs.state.is_whited_out(parent, name, target.other()) {
         return Ok(());
     }
 
-    // Check dentry table.
-    if fs
-        .state
-        .dentries
-        .read()
-        .unwrap()
-        .contains_key(&(parent, name.to_vec()))
-    {
+    // Check dentry table without allocating.
+    if fs.state.dentries.contains(parent, name) {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));
     }
 
@@ -548,9 +510,5 @@ fn check_name_available(
 
 /// Clear a whiteout for a name after successful creation.
 fn clear_whiteout(fs: &DualFs, parent: u64, name: &[u8], target: BackendId) {
-    fs.state
-        .whiteouts
-        .write()
-        .unwrap()
-        .remove(&(parent, name.to_vec(), target.other()));
+    fs.state.whiteouts.remove(parent, name, target.other());
 }

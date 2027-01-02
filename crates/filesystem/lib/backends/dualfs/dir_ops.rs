@@ -1,7 +1,6 @@
 //! Opendir, readdir, readdirplus, releasedir, and snapshot building.
 
 use std::{
-    collections::HashSet,
     io,
     sync::{Arc, atomic::Ordering},
 };
@@ -11,15 +10,13 @@ use super::{
     lookup::{auto_register_readdir, backend, do_forget, get_node},
     policy::{BackendChoice, DualDispatchPlan, DualNamespaceView, HintBag, OpKind, RequestCtx},
     types::{
-        BackendId, DirSnapshot, DualDirHandle, FileKind, MergedDirEntry, NodeState, ROOT_INODE,
+        BackendId, DirSnapshot, DirWhiteouts, DualDirHandle, FastHashMap, FileKind, ROOT_INODE,
+        fx_hash_bytes,
     },
 };
 use crate::{
     AddDirEntry, AddDirEntryPlus, Context, DirEntry, Entry, OpenOptions,
-    backends::shared::{
-        dir_snapshot::{self, SnapshotEntry},
-        init_binary, platform,
-    },
+    backends::shared::{init_binary, platform},
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -46,7 +43,7 @@ pub(crate) fn do_opendir(
     }
 
     // Determine readdir plan from policy.
-    let node_state = node.state.read().unwrap().clone();
+    let node_state = node.snapshot_state();
     let req_ctx = RequestCtx {
         op: OpKind::Readdir,
         guest_inode: ino,
@@ -69,38 +66,21 @@ pub(crate) fn do_opendir(
         _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
     }
 
-    // Extract child inode IDs for the handle.
-    let (backend_a_inode, backend_b_inode) = {
-        let state = node.state.read().unwrap();
-        match &*state {
-            NodeState::Root {
-                backend_a_root,
-                backend_b_root,
-            } => (Some(*backend_a_root), Some(*backend_b_root)),
-            NodeState::BackendA {
-                backend_a_inode, ..
-            } => (Some(*backend_a_inode), None),
-            NodeState::BackendB {
-                backend_b_inode, ..
-            } => (None, Some(*backend_b_inode)),
-            NodeState::MergedDir {
-                backend_a_inode,
-                backend_b_inode,
-            } => (Some(*backend_a_inode), Some(*backend_b_inode)),
-            NodeState::Init => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
-        }
-    };
+    // Extract child inode IDs for the handle lock-free.
+    let backend_a_inode = node.backend_inode(BackendId::BackendA);
+    let backend_b_inode = node.backend_inode(BackendId::BackendB);
 
     let handle = fs.state.next_handle.fetch_add(1, Ordering::Relaxed);
 
-    fs.state.dir_handles.write().unwrap().insert(
+    fs.state.dir_handles.insert(
         handle,
         Arc::new(DualDirHandle {
             guest_inode: ino,
             backend_a_inode,
             backend_b_inode,
             readdir_plan,
-            snapshot: std::sync::Mutex::new(None),
+            snapshot: std::sync::OnceLock::new(),
+            init_lock: std::sync::Mutex::new(()),
         }),
     );
 
@@ -117,14 +97,10 @@ pub(crate) fn do_readdir(
     offset: u64,
 ) -> io::Result<Vec<DirEntry<'static>>> {
     let dh = get_dir_handle(fs, handle)?;
-    let mut snapshot_guard = dh.snapshot.lock().unwrap();
-
-    // Build snapshot on first call.
-    if snapshot_guard.is_none() {
-        *snapshot_guard = Some(build_readdir_snapshot(fs, ctx, dh.guest_inode, &dh)?);
-    }
-
-    let snapshot = snapshot_guard.as_ref().unwrap();
+    let snapshot = match dh.snapshot.get() {
+        Some(s) => s,
+        None => init_snapshot(&dh, fs, ctx)?,
+    };
     serve_readdir(snapshot, offset)
 }
 
@@ -139,14 +115,24 @@ pub(crate) fn do_readdir_for_each(
     add_entry: &mut AddDirEntry<'_>,
 ) -> io::Result<()> {
     let dh = get_dir_handle(fs, handle)?;
-    let mut snapshot_guard = dh.snapshot.lock().unwrap();
+    let snapshot = match dh.snapshot.get() {
+        Some(s) => s,
+        None => init_snapshot(&dh, fs, ctx)?,
+    };
 
-    if snapshot_guard.is_none() {
-        *snapshot_guard = Some(build_readdir_snapshot(fs, ctx, dh.guest_inode, &dh)?);
+    for entry in snapshot.entries_after(offset) {
+        let dir_entry = DirEntry {
+            ino: entry.inode,
+            offset: entry.offset,
+            type_: entry.file_type,
+            name: snapshot.entry_name(entry),
+        };
+        if add_entry(dir_entry)? == 0 {
+            break;
+        }
     }
 
-    let snapshot = snapshot_guard.as_ref().unwrap();
-    dir_snapshot::serve_snapshot_entries_for_each(&snapshot.entries, offset, add_entry)
+    Ok(())
 }
 
 /// Handle readdirplus.
@@ -159,55 +145,42 @@ pub(crate) fn do_readdirplus(
     offset: u64,
 ) -> io::Result<Vec<(DirEntry<'static>, Entry)>> {
     let dh = get_dir_handle(fs, handle)?;
-    let mut snapshot_guard = dh.snapshot.lock().unwrap();
-
-    if snapshot_guard.is_none() {
-        *snapshot_guard = Some(build_readdir_snapshot(fs, ctx, dh.guest_inode, &dh)?);
-    }
-
-    let snapshot = snapshot_guard.as_ref().unwrap();
-    let dir_entries = serve_readdir(snapshot, offset)?;
+    let snapshot = match dh.snapshot.get() {
+        Some(s) => Arc::clone(s),
+        None => Arc::clone(init_snapshot(&dh, fs, ctx)?),
+    };
+    let dir_entries = serve_readdir(&snapshot, offset)?;
 
     let mut result = Vec::with_capacity(dir_entries.len());
     for de in dir_entries {
         // Build entry with attrs.
         let entry = if de.ino == init_binary::INIT_INODE {
             init_binary::init_entry(fs.cfg.entry_timeout, fs.cfg.attr_timeout)
-        } else if let Some(node) = fs.state.nodes.read().unwrap().get(&de.ino).cloned() {
-            node.lookup_refs.fetch_add(1, Ordering::Relaxed);
-            let (backend_id, child_inode) = super::lookup::resolve_active_backend_inode(&node);
-            match backend(fs, backend_id).getattr(ctx, child_inode, None) {
-                Ok((mut st, _)) => {
-                    st.st_ino = de.ino;
-                    Entry {
-                        inode: de.ino,
-                        generation: 0,
-                        attr: st,
-                        attr_flags: 0,
-                        attr_timeout: fs.cfg.attr_timeout,
-                        entry_timeout: fs.cfg.entry_timeout,
-                    }
-                }
-                Err(_) => {
-                    // Fallback: minimal entry.
-                    Entry {
-                        inode: de.ino,
-                        generation: 0,
-                        attr: unsafe { std::mem::zeroed() },
-                        attr_flags: 0,
-                        attr_timeout: fs.cfg.attr_timeout,
-                        entry_timeout: fs.cfg.entry_timeout,
-                    }
-                }
-            }
         } else {
-            Entry {
-                inode: de.ino,
-                generation: 0,
-                attr: unsafe { std::mem::zeroed() },
-                attr_flags: 0,
-                attr_timeout: fs.cfg.attr_timeout,
-                entry_timeout: fs.cfg.entry_timeout,
+            let node_opt = if de.ino == ROOT_INODE {
+                fs.state.root_node.get().cloned()
+            } else {
+                fs.state.nodes.read().unwrap().get(&de.ino).cloned()
+            };
+            if let Some(node) = node_opt {
+                node.lookup_refs.fetch_add(1, Ordering::Relaxed);
+                let (backend_id, child_inode) = node.resolve_active_backend();
+                match backend(fs, backend_id).getattr(ctx, child_inode, None) {
+                    Ok((mut st, _)) => {
+                        st.st_ino = de.ino;
+                        Entry {
+                            inode: de.ino,
+                            generation: 0,
+                            attr: st,
+                            attr_flags: 0,
+                            attr_timeout: fs.cfg.attr_timeout,
+                            entry_timeout: fs.cfg.entry_timeout,
+                        }
+                    }
+                    Err(_) => fallback_entry(fs, de.ino),
+                }
+            } else {
+                fallback_entry(fs, de.ino)
             }
         };
 
@@ -228,58 +201,53 @@ pub(crate) fn do_readdirplus_for_each(
     add_entry: &mut AddDirEntryPlus<'_>,
 ) -> io::Result<()> {
     let dh = get_dir_handle(fs, handle)?;
-    let mut snapshot_guard = dh.snapshot.lock().unwrap();
+    let snapshot = match dh.snapshot.get() {
+        Some(s) => Arc::clone(s),
+        None => Arc::clone(init_snapshot(&dh, fs, ctx)?),
+    };
 
-    if snapshot_guard.is_none() {
-        *snapshot_guard = Some(build_readdir_snapshot(fs, ctx, dh.guest_inode, &dh)?);
-    }
+    let start_idx = snapshot.entries_after_index(offset);
 
-    let snapshot = snapshot_guard.as_ref().unwrap();
-    let mut emitted_lookup_refs = Vec::new();
-
-    for snapshot_entry in dir_snapshot::snapshot_entries_after(&snapshot.entries, offset) {
+    for (rel_idx, snapshot_entry) in snapshot.entries[start_idx..].iter().enumerate() {
         let dir_entry = DirEntry {
-            ino: snapshot_entry.inode(),
-            offset: snapshot_entry.offset(),
-            type_: snapshot_entry.file_type(),
-            name: snapshot_entry.name(),
+            ino: snapshot_entry.inode,
+            offset: snapshot_entry.offset,
+            type_: snapshot_entry.file_type,
+            name: snapshot.entry_name(snapshot_entry),
         };
 
-        let lookup_ref = if dir_entry.ino == init_binary::INIT_INODE {
-            None
+        let (entry, lookup_ref) = if dir_entry.ino == init_binary::INIT_INODE {
+            (
+                init_binary::init_entry(fs.cfg.entry_timeout, fs.cfg.attr_timeout),
+                None,
+            )
         } else {
-            fs.state
-                .nodes
-                .read()
-                .unwrap()
-                .get(&dir_entry.ino)
-                .cloned()
-                .map(|node| {
-                    node.lookup_refs.fetch_add(1, Ordering::Relaxed);
-                    dir_entry.ino
-                })
-        };
-
-        let entry = if dir_entry.ino == init_binary::INIT_INODE {
-            init_binary::init_entry(fs.cfg.entry_timeout, fs.cfg.attr_timeout)
-        } else if let Some(node) = fs.state.nodes.read().unwrap().get(&dir_entry.ino).cloned() {
-            let (backend_id, child_inode) = super::lookup::resolve_active_backend_inode(&node);
-            match backend(fs, backend_id).getattr(ctx, child_inode, None) {
-                Ok((mut st, _)) => {
-                    st.st_ino = dir_entry.ino;
-                    Entry {
-                        inode: dir_entry.ino,
-                        generation: 0,
-                        attr: st,
-                        attr_flags: 0,
-                        attr_timeout: fs.cfg.attr_timeout,
-                        entry_timeout: fs.cfg.entry_timeout,
+            let node_opt = if dir_entry.ino == ROOT_INODE {
+                fs.state.root_node.get().cloned()
+            } else {
+                fs.state.nodes.read().unwrap().get(&dir_entry.ino).cloned()
+            };
+            if let Some(node) = node_opt {
+                node.lookup_refs.fetch_add(1, Ordering::Relaxed);
+                let (backend_id, child_inode) = node.resolve_active_backend();
+                let entry = match backend(fs, backend_id).getattr(ctx, child_inode, None) {
+                    Ok((mut st, _)) => {
+                        st.st_ino = dir_entry.ino;
+                        Entry {
+                            inode: dir_entry.ino,
+                            generation: 0,
+                            attr: st,
+                            attr_flags: 0,
+                            attr_timeout: fs.cfg.attr_timeout,
+                            entry_timeout: fs.cfg.entry_timeout,
+                        }
                     }
-                }
-                Err(_) => fallback_entry(fs, dir_entry.ino),
+                    Err(_) => fallback_entry(fs, dir_entry.ino),
+                };
+                (entry, Some(dir_entry.ino))
+            } else {
+                (fallback_entry(fs, dir_entry.ino), None)
             }
-        } else {
-            fallback_entry(fs, dir_entry.ino)
         };
 
         match add_entry(dir_entry, entry) {
@@ -289,17 +257,15 @@ pub(crate) fn do_readdirplus_for_each(
                 }
                 break;
             }
-            Ok(_) => {
-                if let Some(inode) = lookup_ref {
-                    emitted_lookup_refs.push(inode);
-                }
-            }
+            Ok(_) => {}
             Err(err) => {
                 if let Some(inode) = lookup_ref {
                     do_forget(fs, ctx, inode, 1);
                 }
-                for inode in emitted_lookup_refs {
-                    do_forget(fs, ctx, inode, 1);
+                for prev in &snapshot.entries[start_idx..start_idx + rel_idx] {
+                    if prev.inode != init_binary::INIT_INODE {
+                        do_forget(fs, ctx, prev.inode, 1);
+                    }
                 }
                 return Err(err);
             }
@@ -317,35 +283,81 @@ pub(crate) fn do_releasedir(
     _flags: u32,
     handle: u64,
 ) -> io::Result<()> {
-    fs.state.dir_handles.write().unwrap().remove(&handle);
+    fs.state.dir_handles.remove(&handle);
     Ok(())
-}
-
-//--------------------------------------------------------------------------------------------------
-// Trait Implementations
-//--------------------------------------------------------------------------------------------------
-
-impl SnapshotEntry for MergedDirEntry {
-    fn inode(&self) -> u64 {
-        self.inode
-    }
-
-    fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    fn file_type(&self) -> u32 {
-        self.file_type
-    }
-
-    fn name(&self) -> &[u8] {
-        &self.name
-    }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+/// Collision-safe deduplication set referencing contiguous ranges `(offset, len)` in
+/// [`DirSnapshot::names`], avoiding per-entry `Vec<u8>` heap allocations.
+enum NameRanges {
+    One((u32, u32)),
+    Many(Vec<(u32, u32)>),
+}
+
+struct SeenNames {
+    buckets: FastHashMap<u64, NameRanges>,
+}
+
+impl SeenNames {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buckets: FastHashMap::with_capacity_and_hasher(cap, Default::default()),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, arena: &[u8], hash: u64, name: &[u8]) -> bool {
+        let Some(ranges) = self.buckets.get(&hash) else {
+            return false;
+        };
+        let matches = |&(start, len): &(u32, u32)| {
+            let s = start as usize;
+            &arena[s..s + len as usize] == name
+        };
+        match ranges {
+            NameRanges::One(r) => matches(r),
+            NameRanges::Many(v) => v.iter().any(matches),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u64, range: (u32, u32)) {
+        use std::collections::hash_map::Entry;
+        match self.buckets.entry(hash) {
+            Entry::Vacant(v) => {
+                v.insert(NameRanges::One(range));
+            }
+            Entry::Occupied(mut o) => match o.get_mut() {
+                NameRanges::One(first) => {
+                    let prev = *first;
+                    *o.get_mut() = NameRanges::Many(vec![prev, range]);
+                }
+                NameRanges::Many(v) => v.push(range),
+            },
+        }
+    }
+}
+
+/// Cold path: build and install the directory snapshot once under `init_lock`.
+#[cold]
+fn init_snapshot<'a>(
+    dh: &'a DualDirHandle,
+    fs: &DualFs,
+    ctx: Context,
+) -> io::Result<&'a Arc<DirSnapshot>> {
+    let _guard = dh.init_lock.lock().unwrap();
+    if let Some(snap) = dh.snapshot.get() {
+        return Ok(snap);
+    }
+
+    let built = Arc::new(build_readdir_snapshot(fs, ctx, dh.guest_inode, dh)?);
+    let _ = dh.snapshot.set(built);
+    Ok(dh.snapshot.get().unwrap())
+}
 
 /// Build a merged readdir snapshot.
 fn build_readdir_snapshot(
@@ -354,55 +366,54 @@ fn build_readdir_snapshot(
     guest_inode: u64,
     dh: &DualDirHandle,
 ) -> io::Result<DirSnapshot> {
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut entries: Vec<MergedDirEntry> = Vec::new();
+    let mut snapshot = DirSnapshot::with_capacity(16);
+    let mut seen = SeenNames::with_capacity(16);
     let mut off = 1u64;
 
     // Standard "." and ".." entries.
-    entries.push(MergedDirEntry {
-        name: b".".to_vec(),
-        inode: guest_inode,
-        offset: off,
-        file_type: platform::DIRENT_DIR,
-    });
+    let h_dot = fx_hash_bytes(b".");
+    let range = snapshot.push_entry(b".", guest_inode, off, platform::DIRENT_DIR);
+    seen.insert(h_dot, range);
     off += 1;
-    seen.insert(b".".to_vec());
 
     // ".." — use parent or self for root.
-    let parent_inode = fs
-        .state
-        .alias_index
-        .read()
-        .unwrap()
-        .get(&guest_inode)
-        .and_then(|s| s.iter().next().map(|(p, _)| *p))
-        .unwrap_or(guest_inode);
-    entries.push(MergedDirEntry {
-        name: b"..".to_vec(),
-        inode: parent_inode,
-        offset: off,
-        file_type: platform::DIRENT_DIR,
-    });
+    let parent_inode = if guest_inode == ROOT_INODE {
+        ROOT_INODE
+    } else {
+        fs.state
+            .alias_index
+            .read()
+            .unwrap()
+            .get(&guest_inode)
+            .and_then(|s| s.first().map(|(p, _)| p))
+            .unwrap_or(guest_inode)
+    };
+    let h_dotdot = fx_hash_bytes(b"..");
+    let range = snapshot.push_entry(b"..", parent_inode, off, platform::DIRENT_DIR);
+    seen.insert(h_dotdot, range);
     off += 1;
-    seen.insert(b"..".to_vec());
 
     // init.krun injection for root.
     if guest_inode == ROOT_INODE {
-        entries.push(MergedDirEntry {
-            name: init_binary::INIT_FILENAME.to_vec(),
-            inode: init_binary::INIT_INODE,
-            offset: off,
-            file_type: platform::DIRENT_REG,
-        });
+        let h_init = fx_hash_bytes(init_binary::INIT_FILENAME);
+        let range = snapshot.push_entry(
+            init_binary::INIT_FILENAME,
+            init_binary::INIT_INODE,
+            off,
+            platform::DIRENT_REG,
+        );
+        seen.insert(h_init, range);
         off += 1;
-        seen.insert(init_binary::INIT_FILENAME.to_vec());
     }
 
-    // Collect whiteout/opaque state.
-    let whiteouts = fs.state.whiteouts.read().unwrap();
-    let opaque_dirs = fs.state.opaque_dirs.read().unwrap();
-    let opaque_a = opaque_dirs.contains(&(guest_inode, BackendId::BackendA));
-    let opaque_b = opaque_dirs.contains(&(guest_inode, BackendId::BackendB));
+    // Snapshot per-directory whiteout/opaque state once before backend I/O.
+    let dir_wh = fs.state.whiteouts.snapshot_dir(guest_inode);
+    let opaque_a = dir_wh
+        .as_deref()
+        .is_some_and(|w| w.is_opaque(BackendId::BackendA));
+    let opaque_b = dir_wh
+        .as_deref()
+        .is_some_and(|w| w.is_opaque(BackendId::BackendB));
 
     match &dh.readdir_plan {
         DualDispatchPlan::MergeReaddir {
@@ -417,9 +428,9 @@ fn build_readdir_snapshot(
                     bb_inode,
                     guest_inode,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                     BackendId::BackendB,
                 )?;
             }
@@ -431,9 +442,9 @@ fn build_readdir_snapshot(
                     guest_inode,
                     BackendId::BackendA,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                 );
             }
         }
@@ -450,9 +461,9 @@ fn build_readdir_snapshot(
                     ba_inode,
                     guest_inode,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                     BackendId::BackendA,
                 )?;
             }
@@ -466,9 +477,9 @@ fn build_readdir_snapshot(
                     bb_inode,
                     guest_inode,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                     BackendId::BackendB,
                 )?;
             }
@@ -483,9 +494,9 @@ fn build_readdir_snapshot(
                     ba_inode,
                     guest_inode,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                     BackendId::BackendA,
                 )?;
             }
@@ -500,9 +511,9 @@ fn build_readdir_snapshot(
                     bb_inode,
                     guest_inode,
                     &mut seen,
-                    &mut entries,
+                    &mut snapshot,
                     &mut off,
-                    &whiteouts,
+                    dir_wh.as_deref(),
                     BackendId::BackendB,
                 )?;
             }
@@ -511,7 +522,7 @@ fn build_readdir_snapshot(
         _ => {} // Invalid plan — return what we have.
     }
 
-    Ok(DirSnapshot { entries })
+    Ok(snapshot)
 }
 
 /// Collect entries from a backend via readdir, auto-registering unknown ones.
@@ -522,10 +533,10 @@ fn collect_backend_entries(
     backend_id: BackendId,
     backend_inode: u64,
     guest_parent: u64,
-    seen: &mut HashSet<Vec<u8>>,
-    entries: &mut Vec<MergedDirEntry>,
+    seen: &mut SeenNames,
+    snapshot: &mut DirSnapshot,
     off: &mut u64,
-    whiteouts: &std::collections::HashSet<(u64, Vec<u8>, BackendId)>,
+    dir_wh: Option<&DirWhiteouts>,
     hidden_check_backend: BackendId,
 ) -> io::Result<()> {
     let (dir_handle, _) = backend(fs, backend_id).opendir(ctx, backend_inode, 0)?;
@@ -535,8 +546,11 @@ fn collect_backend_entries(
         backend(fs, backend_id).readdir(ctx, backend_inode, dir_handle_val, u32::MAX, 0)?;
     let _ = backend(fs, backend_id).releasedir(ctx, backend_inode, 0, dir_handle_val);
 
+    let inode_map = fs.state.inode_map(backend_id);
+    let mut map_guard = Some(inode_map.read().unwrap());
+
     for entry in child_entries {
-        let name = entry.name.to_vec();
+        let name = entry.name;
 
         // Skip . and ..
         if name == b"." || name == b".." {
@@ -548,99 +562,117 @@ fn collect_backend_entries(
             continue;
         }
 
+        let hash = fx_hash_bytes(name);
+
         // Already seen?
-        if seen.contains(&name) {
+        if seen.contains(&snapshot.names, hash, name) {
             continue;
         }
 
         // Whited out?
-        if whiteouts.contains(&(guest_parent, name.clone(), hidden_check_backend)) {
+        if dir_wh.is_some_and(|w| w.is_whited_out(name, hidden_check_backend)) {
             continue;
         }
 
-        seen.insert(name.clone());
+        // Fast path: batch-check inode_map under a single read guard without cloning Arc.
+        let fast_ino = map_guard
+            .as_ref()
+            .and_then(|g| g.get(&entry.ino).map(|t| t.ino));
 
-        // Auto-register if needed.
-        if let Some(guest_ino) = auto_register_readdir(
-            fs,
-            ctx,
-            entry.ino,
-            &name,
-            entry.type_,
-            guest_parent,
-            backend_inode,
-            backend_id,
-        ) {
-            entries.push(MergedDirEntry {
+        let guest_ino = if let Some(ino) = fast_ino {
+            ino
+        } else {
+            // Drop read guard before calling auto_register_readdir (which may acquire write lock).
+            drop(map_guard.take());
+            let Some(target) = auto_register_readdir(
+                fs,
+                ctx,
+                entry.ino,
                 name,
-                inode: guest_ino,
-                offset: *off,
-                file_type: entry.type_,
-            });
-            *off += 1;
-        }
+                entry.type_,
+                guest_parent,
+                backend_inode,
+                backend_id,
+            ) else {
+                map_guard = Some(inode_map.read().unwrap());
+                continue;
+            };
+            map_guard = Some(inode_map.read().unwrap());
+            target.ino
+        };
+
+        let range = snapshot.push_entry(name, guest_ino, *off, entry.type_);
+        seen.insert(hash, range);
+        *off += 1;
     }
 
     Ok(())
 }
 
-/// Collect entries from dentries for a specific backend side.
+/// Collect entries from dentries for a specific backend side in O(D_dir) without locking `nodes`.
 fn collect_dentry_entries(
     fs: &DualFs,
     guest_parent: u64,
     backend_filter: BackendId,
-    seen: &mut HashSet<Vec<u8>>,
-    entries: &mut Vec<MergedDirEntry>,
+    seen: &mut SeenNames,
+    snapshot: &mut DirSnapshot,
     off: &mut u64,
-    whiteouts: &std::collections::HashSet<(u64, Vec<u8>, BackendId)>,
+    dir_wh: Option<&DirWhiteouts>,
 ) {
-    let dentries = fs.state.dentries.read().unwrap();
-    let nodes = fs.state.nodes.read().unwrap();
+    fs.state
+        .dentries
+        .for_each_in_dir(guest_parent, |name, target| {
+            let hash = fx_hash_bytes(name);
+            if seen.contains(&snapshot.names, hash, name) {
+                return;
+            }
+            if dir_wh.is_some_and(|w| w.is_whited_out(name, backend_filter)) {
+                return;
+            }
 
-    for ((parent, name), &child_ino) in dentries.iter() {
-        if *parent != guest_parent {
-            continue;
-        }
-        if seen.contains(name) {
-            continue;
-        }
-        if whiteouts.contains(&(guest_parent, name.clone(), backend_filter)) {
-            continue;
-        }
-
-        let child_node = match nodes.get(&child_ino) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        // Only include nodes that are on the filter backend or merged.
-        let state = child_node.state.read().unwrap();
-        let include = matches!(
-            (&*state, backend_filter),
-            (NodeState::BackendA { .. }, BackendId::BackendA)
-                | (NodeState::BackendB { .. }, BackendId::BackendB)
-                | (NodeState::MergedDir { .. }, _)
-        );
-
-        if include {
-            seen.insert(name.clone());
-            entries.push(MergedDirEntry {
-                name: name.clone(),
-                inode: child_ino,
-                offset: *off,
-                file_type: child_node.kind.to_dtype(),
-            });
-            *off += 1;
-        }
-    }
+            if target.node.is_present_on(backend_filter) {
+                let range =
+                    snapshot.push_entry(name, target.ino, *off, target.node.kind.to_dtype());
+                seen.insert(hash, range);
+                *off += 1;
+            }
+        });
 }
 
-/// Serve readdir results from a snapshot starting at the given offset.
+/// Serve readdir results from a snapshot starting strictly after `offset`.
 fn serve_readdir(snapshot: &DirSnapshot, offset: u64) -> io::Result<Vec<DirEntry<'static>>> {
-    Ok(dir_snapshot::serve_snapshot_entries(
-        &snapshot.entries,
-        offset,
-    ))
+    let slice = snapshot.entries_after(offset);
+    if slice.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let total_name_bytes: usize = slice.iter().map(|e| e.name_len as usize).sum();
+    let mut names_buf = Vec::with_capacity(total_name_bytes);
+    let mut result = Vec::with_capacity(slice.len());
+
+    for entry in slice {
+        let name_start = names_buf.len();
+        names_buf.extend_from_slice(snapshot.entry_name(entry));
+        let name_end = names_buf.len();
+        result.push((
+            entry.inode,
+            entry.offset,
+            entry.file_type,
+            name_start,
+            name_end,
+        ));
+    }
+
+    let leaked: &'static [u8] = Box::leak(names_buf.into_boxed_slice());
+    Ok(result
+        .into_iter()
+        .map(|(ino, off, typ, start, end)| DirEntry {
+            ino,
+            offset: off,
+            type_: typ,
+            name: &leaked[start..end],
+        })
+        .collect())
 }
 
 /// Build a minimal fallback entry when backend attributes cannot be read.
@@ -659,9 +691,6 @@ fn fallback_entry(fs: &DualFs, inode: u64) -> Entry {
 fn get_dir_handle(fs: &DualFs, handle: u64) -> io::Result<Arc<DualDirHandle>> {
     fs.state
         .dir_handles
-        .read()
-        .unwrap()
         .get(&handle)
-        .cloned()
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
 }

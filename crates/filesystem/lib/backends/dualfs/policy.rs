@@ -162,11 +162,7 @@ pub struct BackendOp {
 impl DualNamespaceView<'_> {
     /// Check if a dentry exists.
     pub fn has_dentry(&self, parent: u64, name: &[u8]) -> bool {
-        self.state
-            .dentries
-            .read()
-            .unwrap()
-            .contains_key(&(parent, name.to_vec()))
+        self.state.dentries.contains(parent, name)
     }
 
     /// Check if a name is hidden for a specific backend.
@@ -181,12 +177,15 @@ impl DualNamespaceView<'_> {
 
     /// Get node state for a guest inode.
     pub fn node_state(&self, inode: u64) -> Option<NodeState> {
+        if inode == super::types::ROOT_INODE {
+            return self.state.root_node.get().map(|n| n.snapshot_state());
+        }
         self.state
             .nodes
             .read()
             .unwrap()
             .get(&inode)
-            .map(|n| n.state.read().unwrap().clone())
+            .map(|n| n.snapshot_state())
     }
 
     /// Check if a backend_b inode has been seen before.

@@ -4,11 +4,11 @@
 use super::{
     DualFs,
     lookup::{backend, get_node, resolve_backend_inode},
-    types::{BackendId, FileKind, NodeState, ROOT_INODE},
+    types::{BackendId, DentryTarget, FileKind, NodeState, ROOT_INODE},
 };
 use crate::backends::shared::platform;
 use crate::{Context, Extensions, SetattrValid};
-use std::{ffi::CString, io, sync::atomic::Ordering};
+use std::{ffi::CString, io};
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -27,31 +27,22 @@ pub(crate) fn do_materialize(
     let node = get_node(&fs.state, guest_inode)?;
 
     // Fast check: already on target?
-    {
-        let state = node.state.read().unwrap();
-        if state.backend_inode(target).is_some() && state.current_backend() == Some(target) {
-            return Ok(());
-        }
+    if node.backend_inode(target).is_some() && node.current_backend() == Some(target) {
+        return Ok(());
     }
 
     // Acquire copy_up_lock.
     let _lock = node.copy_up_lock.lock().unwrap();
 
     // Double-check under lock.
-    {
-        let state = node.state.read().unwrap();
-        if state.current_backend() == Some(target) {
-            return Ok(());
-        }
+    if node.current_backend() == Some(target) {
+        return Ok(());
     }
 
     // Get source inode.
-    let source_inode = {
-        let state = node.state.read().unwrap();
-        state
-            .backend_inode(source)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?
-    };
+    let source_inode = node
+        .backend_inode(source)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 
     // Ensure ancestors are present on target.
     ensure_ancestors(fs, ctx, guest_inode, target)?;
@@ -63,7 +54,7 @@ pub(crate) fn do_materialize(
             .read()
             .unwrap()
             .get(&guest_inode)
-            .and_then(|s| s.iter().next().cloned())
+            .and_then(|s| s.first_cloned())
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?
     };
 
@@ -110,26 +101,18 @@ pub(crate) fn do_materialize(
     };
 
     // Transition state.
-    let state_before = node.state.read().unwrap().clone();
-    let new_state = match target {
-        BackendId::BackendA => NodeState::BackendA {
-            backend_a_inode: target_inode,
-            former_backend_b_inode: Some(source_inode),
-        },
-        BackendId::BackendB => NodeState::BackendB {
-            backend_b_inode: target_inode,
-            former_backend_a_inode: Some(source_inode),
-        },
-    };
-    *node.state.write().unwrap() = new_state;
-    node.metadata_backend.store(target, Ordering::Relaxed);
+    let state_before = node.snapshot_state();
+    node.transition_to_backend(source, source_inode, target, target_inode);
+    let state_after = node.snapshot_state();
 
     // Register target inode in dedup map.
-    fs.state
-        .inode_map(target)
-        .write()
-        .unwrap()
-        .insert(target_inode, guest_inode);
+    fs.state.inode_map(target).write().unwrap().insert(
+        target_inode,
+        DentryTarget {
+            ino: guest_inode,
+            node: std::sync::Arc::clone(&node),
+        },
+    );
 
     // Release retained source pin.
     backend(fs, source).forget(
@@ -147,7 +130,7 @@ pub(crate) fn do_materialize(
         h.after_commit(&super::hooks::CommitEvent {
             op: super::policy::OpKind::Open,
             guest_inode,
-            transition: Some((state_before.clone(), node.state.read().unwrap().clone())),
+            transition: Some((state_before.clone(), state_after.clone())),
             dentry_changes: vec![],
         });
     });
@@ -164,28 +147,21 @@ pub(crate) fn promote_directory_to_merged(
 ) -> io::Result<()> {
     let node = get_node(&fs.state, guest_inode)?;
 
-    let (src_backend, src_inode) = {
-        let state = node.state.read().unwrap();
-        match &*state {
-            NodeState::MergedDir { .. } | NodeState::Root { .. } => return Ok(()),
-            NodeState::BackendA {
-                backend_a_inode, ..
-            } if target == BackendId::BackendA => {
-                return Ok(());
-            }
-            NodeState::BackendB {
-                backend_b_inode, ..
-            } if target == BackendId::BackendB => {
-                return Ok(());
-            }
-            NodeState::BackendA {
-                backend_a_inode, ..
-            } => (BackendId::BackendA, *backend_a_inode),
-            NodeState::BackendB {
-                backend_b_inode, ..
-            } => (BackendId::BackendB, *backend_b_inode),
-            NodeState::Init => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+    let (src_backend, src_inode) = match node.snapshot_state() {
+        NodeState::MergedDir { .. } | NodeState::Root { .. } => return Ok(()),
+        NodeState::BackendA { .. } if target == BackendId::BackendA => {
+            return Ok(());
         }
+        NodeState::BackendB { .. } if target == BackendId::BackendB => {
+            return Ok(());
+        }
+        NodeState::BackendA {
+            backend_a_inode, ..
+        } => (BackendId::BackendA, backend_a_inode),
+        NodeState::BackendB {
+            backend_b_inode, ..
+        } => (BackendId::BackendB, backend_b_inode),
+        NodeState::Init => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
     };
 
     // Get source metadata.
@@ -198,7 +174,7 @@ pub(crate) fn promote_directory_to_merged(
         .read()
         .unwrap()
         .get(&guest_inode)
-        .and_then(|s| s.iter().next().cloned())
+        .and_then(|s| s.first_cloned())
         .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
 
     // Ensure parent has target presence (recursive, root-to-leaf).
@@ -227,27 +203,16 @@ pub(crate) fn promote_directory_to_merged(
     copy_metadata(fs, ctx, target, entry.inode, &src_stat)?;
 
     // Transition to MergedDir.
-    let new_state = match (target, src_backend) {
-        (BackendId::BackendA, BackendId::BackendB) => NodeState::MergedDir {
-            backend_a_inode: entry.inode,
-            backend_b_inode: src_inode,
-        },
-        (BackendId::BackendB, BackendId::BackendA) => NodeState::MergedDir {
-            backend_a_inode: src_inode,
-            backend_b_inode: entry.inode,
-        },
-        _ => unreachable!("promotion requires opposite backends"),
-    };
-
-    *node.state.write().unwrap() = new_state;
-    node.metadata_backend.store(target, Ordering::Relaxed);
+    node.promote_to_merged(src_backend, src_inode, target, entry.inode);
 
     // Register target inode.
-    fs.state
-        .inode_map(target)
-        .write()
-        .unwrap()
-        .insert(entry.inode, guest_inode);
+    fs.state.inode_map(target).write().unwrap().insert(
+        entry.inode,
+        DentryTarget {
+            ino: guest_inode,
+            node,
+        },
+    );
 
     Ok(())
 }
@@ -255,6 +220,19 @@ pub(crate) fn promote_directory_to_merged(
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+/// Check whether `node` is a single-backed directory that needs promotion to `target`.
+fn needs_dir_promotion(node: &super::types::GuestNode, target: BackendId) -> bool {
+    if node.kind != FileKind::Directory {
+        return false;
+    }
+    !matches!(
+        (node.current_backend(), target),
+        (None, _)
+            | (Some(BackendId::BackendA), BackendId::BackendA)
+            | (Some(BackendId::BackendB), BackendId::BackendB)
+    )
+}
 
 /// Ensure all ancestors of a guest inode have presence on the target backend.
 fn ensure_ancestors(
@@ -274,7 +252,7 @@ fn ensure_ancestors(
             .read()
             .unwrap()
             .get(&current)
-            .and_then(|s| s.iter().next().cloned());
+            .and_then(|s| s.first_cloned());
 
         match alias {
             Some((parent, _)) => {
@@ -295,15 +273,7 @@ fn ensure_ancestors(
             Some(n) => n,
             None => continue,
         };
-        let needs_promotion = {
-            let state = node.state.read().unwrap();
-            match &*state {
-                NodeState::MergedDir { .. } | NodeState::Root { .. } => false,
-                NodeState::BackendA { .. } if target == BackendId::BackendA => false,
-                NodeState::BackendB { .. } if target == BackendId::BackendB => false,
-                _ => node.kind == FileKind::Directory,
-            }
-        };
+        let needs_promotion = needs_dir_promotion(&node, target);
         if needs_promotion {
             promote_directory_to_merged(fs, ctx, ancestor, target)?;
         }
@@ -328,15 +298,7 @@ fn ensure_backend_presence_recursive(
         None => return Err(io::Error::from_raw_os_error(libc::ENOENT)),
     };
 
-    let needs_promotion = {
-        let state = node.state.read().unwrap();
-        match &*state {
-            NodeState::MergedDir { .. } | NodeState::Root { .. } => false,
-            NodeState::BackendA { .. } if target == BackendId::BackendA => false,
-            NodeState::BackendB { .. } if target == BackendId::BackendB => false,
-            _ => node.kind == FileKind::Directory,
-        }
-    };
+    let needs_promotion = needs_dir_promotion(&node, target);
 
     if needs_promotion {
         // Ensure parent first.
@@ -346,7 +308,7 @@ fn ensure_backend_presence_recursive(
             .read()
             .unwrap()
             .get(&guest_inode)
-            .and_then(|s| s.iter().next().map(|(p, _)| *p))
+            .and_then(|s| s.first().map(|(p, _)| p))
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
 
         ensure_backend_presence_recursive(fs, ctx, parent_ino, target)?;

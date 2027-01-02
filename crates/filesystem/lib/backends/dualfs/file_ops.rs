@@ -11,7 +11,7 @@ use super::{
         DispatchStep, HookCtx, StepResult, decode_ok, decode_open, handle_hook_decision,
         notify_observers, run_decision_hooks,
     },
-    lookup::{backend, get_node, resolve_backend_inode},
+    lookup::{backend, get_node},
     policy::{DualDispatchPlan, DualNamespaceView, HintBag, OpKind, RequestCtx},
     types::{BackendId, DualHandle, NodeState},
 };
@@ -47,7 +47,7 @@ pub(crate) fn do_open(
         flags &= !(libc::O_APPEND as u32);
     }
 
-    let node_state = node.state.read().unwrap().clone();
+    let node_state = node.snapshot_state();
     let mut hook_ctx = HookCtx {
         req: RequestCtx {
             op: OpKind::Open,
@@ -104,11 +104,12 @@ pub(crate) fn do_open(
     match plan {
         DualDispatchPlan::MaterializeToBackendThen { source, target, .. } => {
             super::materialize::do_materialize(fs, ctx, ino, source, target)?;
-            open_on_backend(fs, ctx, ino, kill_priv, flags, target, &mut hook_ctx)
+            open_on_backend(fs, ctx, &node, ino, kill_priv, flags, target, &mut hook_ctx)
         }
         DualDispatchPlan::UseBackendA { .. } => open_on_backend(
             fs,
             ctx,
+            &node,
             ino,
             kill_priv,
             flags,
@@ -118,6 +119,7 @@ pub(crate) fn do_open(
         DualDispatchPlan::UseBackendB { .. } => open_on_backend(
             fs,
             ctx,
+            &node,
             ino,
             kill_priv,
             flags,
@@ -412,7 +414,7 @@ pub(crate) fn do_release(
     flock_release: bool,
     lock_owner: Option<u64>,
 ) -> io::Result<()> {
-    let fh = match fs.state.file_handles.write().unwrap().remove(&handle) {
+    let fh = match fs.state.file_handles.remove(&handle) {
         Some(fh) => fh,
         None => return Ok(()),
     };
@@ -499,15 +501,13 @@ pub(crate) fn do_readlink(fs: &DualFs, ctx: Context, ino: u64) -> io::Result<Vec
     }
 
     let node = get_node(&fs.state, ino)?;
-    let state = node.state.read().unwrap();
-
-    match &*state {
+    match node.snapshot_state() {
         NodeState::BackendA {
             backend_a_inode, ..
-        } => fs.backend_a.readlink(ctx, *backend_a_inode),
+        } => fs.backend_a.readlink(ctx, backend_a_inode),
         NodeState::BackendB {
             backend_b_inode, ..
-        } => fs.backend_b.readlink(ctx, *backend_b_inode),
+        } => fs.backend_b.readlink(ctx, backend_b_inode),
         _ => Err(platform::einval()),
     }
 }
@@ -517,17 +517,18 @@ pub(crate) fn do_readlink(fs: &DualFs, ctx: Context, ino: u64) -> io::Result<Vec
 //--------------------------------------------------------------------------------------------------
 
 /// Open a file on a specific backend.
+#[allow(clippy::too_many_arguments)]
 fn open_on_backend(
     fs: &DualFs,
     ctx: Context,
+    node: &super::types::GuestNode,
     ino: u64,
     kill_priv: bool,
     flags: u32,
     target: BackendId,
     hook_ctx: &mut HookCtx,
 ) -> io::Result<(Option<u64>, OpenOptions)> {
-    let target_inode =
-        resolve_backend_inode(&fs.state, ino, target).ok_or_else(platform::einval)?;
+    let target_inode = node.backend_inode(target).ok_or_else(platform::einval)?;
 
     let step = DispatchStep {
         backend: target,
@@ -563,8 +564,6 @@ fn open_on_backend(
 
     fs.state
         .file_handles
-        .write()
-        .unwrap()
         .insert(guest_handle, Arc::new(dual_handle));
 
     notify_observers(&fs.hooks, |h| {
@@ -576,11 +575,5 @@ fn open_on_backend(
 
 /// Get a file handle by guest handle ID.
 fn get_file_handle(fs: &DualFs, handle: u64) -> io::Result<Arc<DualHandle>> {
-    fs.state
-        .file_handles
-        .read()
-        .unwrap()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+    super::lookup::get_file_handle(&fs.state, handle)
 }

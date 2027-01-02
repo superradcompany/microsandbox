@@ -21,16 +21,13 @@ use crate::{Context, backends::shared::init_binary, statvfs64};
 /// Handle statfs. Core-dispatched: always merges both backends.
 pub(crate) fn do_statfs(fs: &DualFs, ctx: Context, _ino: u64) -> io::Result<statvfs64> {
     let root_node = get_node(&fs.state, ROOT_INODE)?;
-    let state = root_node.state.read().unwrap();
-
-    let (ba_root, bb_root) = match &*state {
+    let (ba_root, bb_root) = match root_node.snapshot_state() {
         NodeState::Root {
             backend_a_root,
             backend_b_root,
-        } => (*backend_a_root, *backend_b_root),
+        } => (backend_a_root, backend_b_root),
         _ => return Err(io::Error::from_raw_os_error(libc::EIO)),
     };
-    drop(state);
 
     let ba_stat = fs.backend_a.statfs(ctx, ba_root)?;
     let bb_stat = fs.backend_b.statfs(ctx, bb_root)?;
@@ -349,11 +346,5 @@ pub(crate) fn do_fallocate(
 
 /// Get a file handle by guest handle ID.
 fn get_file_handle(fs: &DualFs, handle: u64) -> io::Result<Arc<DualHandle>> {
-    fs.state
-        .file_handles
-        .read()
-        .unwrap()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+    super::lookup::get_file_handle(&fs.state, handle)
 }

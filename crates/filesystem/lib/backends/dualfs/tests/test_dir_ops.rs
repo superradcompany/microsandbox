@@ -258,3 +258,65 @@ fn test_readdir_opaque_stops() {
         "opaque should hide old backend_b child2"
     );
 }
+
+#[test]
+fn test_readdirplus_for_each_buffer_full_and_error_rollback() {
+    let sb = DualFsTestSandbox::new();
+    for i in 0..8 {
+        sb.create_file_with_content(ROOT_INODE, &format!("rp_{i}.txt"), b"data")
+            .unwrap();
+    }
+
+    let dir = sb.fuse_mkdir_root("rp_sub").unwrap();
+    let handle = sb.fuse_opendir(dir.inode).unwrap();
+
+    // Buffer full after 1 entry (".") must keep "." lookup ref and roll back the rejected entry ("..").
+    let mut accepted = 0usize;
+    sb.fs
+        .readdirplus_for_each(
+            DualFsTestSandbox::ctx(),
+            dir.inode,
+            handle,
+            4096,
+            0,
+            &mut |_de, _entry| {
+                accepted += 1;
+                if accepted == 1 { Ok(0) } else { Ok(1) }
+            },
+        )
+        .unwrap();
+    assert_eq!(accepted, 1);
+
+    // Mid-stream error must roll back previously emitted lookup refs cleanly so subsequent
+    // forget + eviction leaves the child node removable.
+    let err = sb.fs.readdirplus_for_each(
+        DualFsTestSandbox::ctx(),
+        dir.inode,
+        handle,
+        4096,
+        0,
+        &mut |_de, _entry| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+    );
+    assert_eq!(err.unwrap_err().raw_os_error(), Some(libc::EIO));
+
+    // Emit again after error rollback: all entries must remain intact.
+    let mut count = 0usize;
+    sb.fs
+        .readdirplus_for_each(
+            DualFsTestSandbox::ctx(),
+            dir.inode,
+            handle,
+            4096,
+            0,
+            &mut |_de, _entry| {
+                count += 1;
+                Ok(1)
+            },
+        )
+        .unwrap();
+    assert_eq!(count, 2); // "." and ".."
+
+    sb.fs
+        .releasedir(DualFsTestSandbox::ctx(), dir.inode, 0, handle)
+        .unwrap();
+}

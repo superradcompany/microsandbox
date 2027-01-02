@@ -218,3 +218,137 @@ fn test_rename_dir_cross_backend() {
     );
     DualFsTestSandbox::assert_errno(result, LINUX_EXDEV);
 }
+
+#[test]
+fn test_rename_replaces_single_alias_and_updates_dotdot() {
+    let sb = DualFsTestSandbox::new();
+    let dir_a = sb.fuse_mkdir_root("dir_a").unwrap();
+    let dir_b = sb.fuse_mkdir_root("dir_b").unwrap();
+    let sub = sb.fuse_mkdir(dir_a.inode, "sub", 0o755).unwrap();
+
+    // Cross-directory rename of a singly linked directory must replace the sole alias so
+    // directory snapshots report the new parent as "..".
+    sb.fs
+        .rename(
+            DualFsTestSandbox::ctx(),
+            dir_a.inode,
+            &DualFsTestSandbox::cstr("sub"),
+            dir_b.inode,
+            &DualFsTestSandbox::cstr("moved"),
+            0,
+        )
+        .unwrap();
+
+    let first = sb
+        .fs
+        .state
+        .alias_index
+        .read()
+        .unwrap()
+        .get(&sub.inode)
+        .and_then(|s| s.first_cloned());
+    assert_eq!(first, Some((dir_b.inode, b"moved".to_vec())));
+
+    let dh = sb.fuse_opendir(sub.inode).unwrap();
+    let entries = sb
+        .fs
+        .readdir(DualFsTestSandbox::ctx(), sub.inode, dh, 4096, 0)
+        .unwrap();
+    let dotdot = entries.iter().find(|e| e.name == b"..").unwrap();
+    assert_eq!(dotdot.ino, dir_b.inode);
+    sb.fs
+        .releasedir(DualFsTestSandbox::ctx(), sub.inode, 0, dh)
+        .unwrap();
+}
+
+#[test]
+fn test_rename_and_exchange_allow_eviction_of_singly_linked_files() {
+    let sb = DualFsTestSandbox::new();
+    let (src_entry, src_h) = sb.fuse_create_root("src.txt").unwrap();
+    sb.fs
+        .release(
+            DualFsTestSandbox::ctx(),
+            src_entry.inode,
+            0,
+            src_h,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let (dst_entry, dst_h) = sb.fuse_create_root("dst.txt").unwrap();
+    sb.fs
+        .release(
+            DualFsTestSandbox::ctx(),
+            dst_entry.inode,
+            0,
+            dst_h,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+    // RENAME_EXCHANGE on two singly linked files must replace each inode's sole alias
+    // without leaving stale old aliases behind.
+    sb.fs
+        .rename(
+            DualFsTestSandbox::ctx(),
+            ROOT_INODE,
+            &DualFsTestSandbox::cstr("src.txt"),
+            ROOT_INODE,
+            &DualFsTestSandbox::cstr("dst.txt"),
+            RENAME_EXCHANGE,
+        )
+        .unwrap();
+
+    {
+        let aliases = sb.fs.state.alias_index.read().unwrap();
+        assert_eq!(
+            aliases.get(&src_entry.inode).and_then(|s| s.first_cloned()),
+            Some((ROOT_INODE, b"dst.txt".to_vec()))
+        );
+        assert_eq!(
+            aliases.get(&dst_entry.inode).and_then(|s| s.first_cloned()),
+            Some((ROOT_INODE, b"src.txt".to_vec()))
+        );
+    }
+
+    // Normal rename of singly linked dst.txt -> moved.txt replaces the sole alias cleanly.
+    sb.fs
+        .rename(
+            DualFsTestSandbox::ctx(),
+            ROOT_INODE,
+            &DualFsTestSandbox::cstr("dst.txt"),
+            ROOT_INODE,
+            &DualFsTestSandbox::cstr("moved.txt"),
+            0,
+        )
+        .unwrap();
+
+    // Unlinking the renamed name removes the final alias so forget can evict the inode.
+    sb.fs
+        .unlink(
+            DualFsTestSandbox::ctx(),
+            ROOT_INODE,
+            &DualFsTestSandbox::cstr("moved.txt"),
+        )
+        .unwrap();
+    assert!(
+        !sb.fs
+            .state
+            .alias_index
+            .read()
+            .unwrap()
+            .contains_key(&src_entry.inode)
+    );
+    sb.fs.forget(DualFsTestSandbox::ctx(), src_entry.inode, 10);
+    assert!(
+        !sb.fs
+            .state
+            .nodes
+            .read()
+            .unwrap()
+            .contains_key(&src_entry.inode)
+    );
+}
