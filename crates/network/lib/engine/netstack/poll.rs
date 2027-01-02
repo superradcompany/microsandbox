@@ -878,9 +878,7 @@ pub(crate) fn run_poll_loop(
                 conn.to_smoltcp,
                 shared.clone(),
                 Arc::clone(&current_policy),
-                // Load the current snapshot per connection so live secret
-                // updates apply to traffic the guest starts afterwards.
-                secrets.load(),
+                secrets.clone(),
                 tls_state.clone(),
                 strict,
                 conn.proxy_connect,

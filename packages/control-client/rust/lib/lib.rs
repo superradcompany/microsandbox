@@ -31,7 +31,7 @@ pub use microsandbox_utils::size;
 pub use protocol::{ControlClient, ControlProtocol, ControlReady};
 pub use request::{
     CompactDisks, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, GetCapabilities,
-    GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GrowRootDisk, ManageJob,
-    ManageLabels, ManageResize, ModifyNetwork, PauseRuntime, ResumeRuntime, SetCpuTarget,
-    SetMemoryTarget, UpdateSecrets,
+    GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GrowRootDisk,
+    InstallSecrets, ManageJob, ManageLabels, ManageResize, ModifyNetwork, PauseRuntime,
+    ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
 };

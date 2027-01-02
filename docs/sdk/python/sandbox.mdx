@@ -630,7 +630,7 @@ await sb.modify(env={"MODE": "prod"}, policy=ModificationPolicy.RESTART)
 # Grow the owned OCI root disk while it is running
 await sb.modify(root_disk_size=8192)
 
-# Add or rotate a host-environment secret; restart if it is newly added
+# Add or rotate a secret from the host environment on a running local sandbox
 await sb.modify(
     secrets={
         "API_KEY": {
@@ -638,7 +638,6 @@ await sb.modify(
             "allowed_hosts": ["api.example.com"],
         },
     },
-    policy=ModificationPolicy.RESTART,
 )
 
 # Remove an existing secret
@@ -658,6 +657,8 @@ After a successful apply, this sandbox object uses the config the running VM now
 Labels update live. Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
 Secrets are keyed by name. Each `SecretModifySpec` can set one source (`env`, `value`, or `store`) and optional settings listed below. Omitted fields stay unchanged. Plans never include secret values. Use `secrets_rm` to remove secrets.
+
+On compatible local runtimes, [new secrets](/sandboxes/secrets#add-or-remove-secrets) apply live to future commands. On managed cloud, save additions for the next start.
 
 Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `policy=ModificationPolicy.RESTART` to apply now, or `policy=ModificationPolicy.NEXT_START` to save for the next start. Omitted options keep their current settings.
 

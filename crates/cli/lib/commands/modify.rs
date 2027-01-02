@@ -125,8 +125,8 @@ pub struct ModifyArgs {
     /// Add or rotate a secret from a host environment variable
     /// (`NAME[:OPTIONS]@HOST[,HOST...]`).
     ///
-    /// On a local sandbox, open connections keep the old value after
-    /// live rotation. Reconnect to the affected host to use the new value.
+    /// On compatible local runtimes, the next inspected HTTP request uses
+    /// the rotated value, even when it reuses an open connection.
     ///
     /// `no-headers`, `headers=`, `query`, or `body` replace the whole
     /// substitution rule; without them the current rule is kept.

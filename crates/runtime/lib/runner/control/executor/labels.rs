@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
 use microsandbox_protocol::codec;
-use microsandbox_protocol::control::ControlError;
+use microsandbox_protocol::control::{
+    ControlError, ErrorEffect, SecretInstallBatch, SecretsInstall,
+};
 use microsandbox_protocol::exec::{ExecDefaultsUpdateRequest, ExecDefaultsUpdated};
 use microsandbox_protocol::labels::{
     CallerOverridesDelta, ExecDefaultsUpdate, LabelsRequest, LabelsResponse, WorkdirUpdate,
@@ -19,6 +21,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::RuntimeControlExecutor;
+#[cfg(feature = "net")]
+use super::secrets::SecretInstallation;
 use crate::control::RuntimeLifecycle;
 use crate::retention::{RetentionJournal, RetentionTransition, catalog_file_identity};
 use crate::runner::workload_control::{WORKLOAD_CONTROL_ID, WorkloadControl};
@@ -47,6 +51,8 @@ struct ActiveMetadataUpdate<'a> {
     labels_remove: &'a [String],
     exec_defaults: Option<&'a ExecDefaultsUpdate>,
     guest: Option<&'a Arc<WorkloadControl>>,
+    #[cfg(feature = "net")]
+    install: Option<SecretInstallation<'a>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -58,7 +64,63 @@ impl RuntimeControlExecutor {
         &self,
         request: LabelsRequest,
     ) -> Result<LabelsResponse, ControlError> {
-        let mut state = self.state.lock().unwrap();
+        self.commit_metadata(request, None)
+    }
+
+    pub(crate) fn secrets_install_supported(&self) -> bool {
+        #[cfg(feature = "net")]
+        {
+            self.secrets.is_some()
+                && self.network_settings.is_some()
+                && self.signal_workload.supports_exec_defaults()
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn install_secrets(&self, request: SecretsInstall) -> Result<(), ControlError> {
+        if !self.secrets_install_supported() {
+            return Err(error(
+                "unsupported_feature",
+                "live secret installation is unavailable",
+            ));
+        }
+        let delta = LabelsRequest::UpdateDelta {
+            runtime_boot_id: request.runtime_boot_id,
+            expected_active_sha256: request.expected_active_sha256,
+            expected_desired_sha256: request.expected_desired_sha256,
+            desired_delta_json: request.desired_delta_json,
+            caller_overrides: Some(request.caller_overrides),
+            set: request.set,
+            remove: request.remove,
+            exec_defaults: request.exec_defaults,
+        };
+        self.commit_metadata(delta, Some(request.batch)).map(|_| ())
+    }
+
+    fn commit_metadata(
+        &self,
+        request: LabelsRequest,
+        install: Option<SecretInstallBatch>,
+    ) -> Result<LabelsResponse, ControlError> {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        #[cfg(feature = "net")]
+        if install.is_some() && (state.guest_trust_uncertain || state.user_pause.is_some()) {
+            return Err(error(
+                "runtime_busy",
+                "cannot install secrets while paused or guest trust is uncertain",
+            ));
+        }
+        #[cfg(not(feature = "net"))]
+        if install.is_some() {
+            return Err(error(
+                "unsupported_feature",
+                "runtime was built without networking",
+            ));
+        }
         let runtime_boot_id = state.runtime_boot_id.clone();
         let (expected_boot, expected_active_sha256, desired, set, remove, exec_defaults) =
             match &request {
@@ -144,6 +206,13 @@ impl RuntimeControlExecutor {
                 labels_remove: remove,
                 exec_defaults,
                 guest: Some(&self.signal_workload),
+                #[cfg(feature = "net")]
+                install: install.as_ref().map(|batch| SecretInstallation {
+                    executor: self,
+                    batch,
+                    checkpoint: &mut state.checkpoint,
+                    trust_uncertain: &mut state.guest_trust_uncertain,
+                }),
             },
             |journal, source| journal.confirm(source),
         ));
@@ -152,7 +221,7 @@ impl RuntimeControlExecutor {
         if result.is_ok()
             || result
                 .as_ref()
-                .is_err_and(|e| e.code == "configuration_outcome_unknown")
+                .is_err_and(|e| e.effect == ErrorEffect::Unknown)
         {
             state.revision = revision;
         }
@@ -209,6 +278,8 @@ async fn update_labels_with(
             labels_remove: remove,
             exec_defaults: None,
             guest: None,
+            #[cfg(feature = "net")]
+            install: None,
         },
         confirm,
     )
@@ -228,6 +299,8 @@ async fn update_labels_plan(
         labels_remove: remove,
         exec_defaults,
         guest,
+        #[cfg(feature = "net")]
+        install,
     } = update;
     // Match existing SDK rules: reserved keys may be removed to repair an old record.
     if set.keys().any(|key| {
@@ -444,20 +517,37 @@ async fn update_labels_plan(
     if let Some(exec_defaults) = exec_defaults {
         apply_exec_defaults_to_active(object, exec_defaults)?;
     }
+    #[cfg(feature = "net")]
+    let (guest_update, mut prepared) = if let Some(install) = install {
+        let guest = guest
+            .filter(|guest| guest.supports_exec_defaults())
+            .ok_or_else(|| {
+                error(
+                    "unsupported_feature",
+                    "guest cannot install secret placeholders",
+                )
+            })?;
+        let mut request = guest_update.map(|(_, request)| request).unwrap_or_default();
+        let prepared = install.prepare(object, &desired, &mut request).await?;
+        (Some((guest, request)), Some(prepared))
+    } else {
+        (guest_update, None)
+    };
     let after_json = serde_json::to_string(&after)
         .map_err(|_| error("configuration_not_applied", "cannot encode updated labels"))?;
     // A valid catalog value is not evidence that an old writer's other settings were
     // applied. Preserve unknown source unless the journal/catalog provenance agrees.
-    let known = journal
-        .select_live_configuration(db)
-        .await
-        .map_err(|_| {
-            error(
-                "configuration_not_applied",
-                "cannot validate retained label source",
-            )
-        })?
-        .is_some();
+    let selection = journal.select_live_configuration(db).await.map_err(|_| {
+        error(
+            "configuration_not_applied",
+            "cannot validate retained label source",
+        )
+    })?;
+    let known = selection.is_some();
+    #[cfg(feature = "net")]
+    let prior_source = prepared
+        .as_ref()
+        .and_then(|_| selection?.configuration().source.clone());
     let guest_update = if let Some((guest, request)) = guest_update {
         let frame = guest_exec_defaults_message(&request)?;
         let mut probe = request;
@@ -500,6 +590,18 @@ async fn update_labels_plan(
             "configuration_not_applied",
             "label change refused before application: cannot record configuration transition",
         ));
+    }
+    #[cfg(feature = "net")]
+    if let Some(install) = &mut prepared
+        && let Err(error) = install.install_trust().await
+    {
+        if error.effect == ErrorEffect::None {
+            let _ = journal.confirm(prior_source);
+        }
+        if let Some((_, _, gate)) = &guest_update {
+            gate.release();
+        }
+        return Err(error);
     }
     let mut values = vec![after_json.into(), desired_config_json.to_owned().into()];
     let overrides_set = if let Some((_, next)) = &overrides_update {
@@ -569,6 +671,16 @@ async fn update_labels_plan(
             }
             Ok(true) => unreachable!("successful commit bypasses catalog failure"),
         };
+        #[cfg(feature = "net")]
+        if let Some(install) = &mut prepared {
+            if let Err(error) = install.rollback_trust().await {
+                gate.release();
+                return Err(error);
+            }
+            if unchanged {
+                let _ = journal.confirm(prior_source);
+            }
+        }
         guest.set_exec_defaults_pending(!unchanged);
         gate.release();
         if !unchanged {
@@ -589,6 +701,16 @@ async fn update_labels_plan(
             "configuration_not_applied",
             "active run changed before label publication",
         ));
+    }
+    #[cfg(feature = "net")]
+    if let Some(install) = prepared
+        && let Err(error) = install.publish()
+    {
+        // Keep new execs blocked on unconfirmed defaults, but allow existing streams to drain.
+        if let Some((_, _, gate)) = &guest_update {
+            gate.release();
+        }
+        return Err(error);
     }
     if let Some((guest, message, gate)) = guest_update {
         // Catalog writes are complete. The runtime settles the guest even if the
@@ -858,7 +980,7 @@ fn prune_stale_env_provenance(active: &mut serde_json::Map<String, Value>, envir
 fn error(code: &str, message: &str) -> ControlError {
     let mut error = ControlError::rejected(code, message);
     if code == "configuration_outcome_unknown" {
-        error.effect = microsandbox_protocol::control::ErrorEffect::Unknown;
+        error.effect = ErrorEffect::Unknown;
     }
     error
 }

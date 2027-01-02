@@ -1243,8 +1243,8 @@ pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecReq
         .map(|var| format!("{}={}", var.key, var.value))
         .collect();
 
-    // Inject TERM for TTY sessions if not already set.
-    if tty && !env.iter().any(|e| e.starts_with("TERM=")) {
+    // The guest applies request variables after its secret placeholders.
+    if tty && !config.has_term_secret() && !env.iter().any(|e| e.starts_with("TERM=")) {
         env.push(format!("TERM={}", default_tty_term()));
     }
 
@@ -1662,6 +1662,38 @@ mod tests {
     #[test]
     fn test_default_tty_term_falls_back_from_dumb() {
         assert_eq!(super::select_tty_term(Some("dumb")), "xterm");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn test_default_tty_term_with_network_disabled_and_saved_secret() {
+        let config = super::Sandbox::builder("offline")
+            .image("alpine")
+            .secret(|s| s.env("TERM").value("fixture").allow("api.example.com"))
+            .disable_network()
+            .finish(None, None)
+            .unwrap();
+        let secrets = config.spec.network.secrets.as_ref().unwrap();
+        assert!(secrets.contains_env_var("TERM"));
+
+        let request = super::build_exec_request_from_spec(super::ExecRequestSpec {
+            config: &config,
+            cmd: "sh".into(),
+            args: vec![],
+            cwd: None,
+            user: None,
+            env: &[],
+            rlimits: &[],
+            tty: true,
+            rows: 24,
+            cols: 80,
+        });
+
+        assert!(
+            request
+                .env
+                .contains(&format!("TERM={}", super::default_tty_term()))
+        );
     }
 
     #[test]

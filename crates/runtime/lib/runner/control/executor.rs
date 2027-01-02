@@ -35,6 +35,9 @@ use crate::vm::VmConfig;
 mod labels;
 #[path = "executor/network.rs"]
 mod network;
+#[cfg(feature = "net")]
+#[path = "executor/secrets.rs"]
+mod secrets;
 
 //--------------------------------------------------------------------------------------------------
 // Constants

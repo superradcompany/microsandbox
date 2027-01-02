@@ -839,6 +839,7 @@ fn runtime_capabilities_generation_two_omits_generation_three_fields() {
         configuration_capture: true,
         network_modify: true,
         network_guest_trust: true,
+        secrets_install: true,
         cpu_resize: true,
         ..Default::default()
     };
@@ -849,6 +850,7 @@ fn runtime_capabilities_generation_two_omits_generation_three_fields() {
     };
     assert!(gen3_fields.contains(&field("network_modify", Value::Bool(true))));
     assert!(gen3_fields.contains(&field("network_guest_trust", Value::Bool(true))));
+    assert!(gen3_fields.contains(&field("secrets_install", Value::Bool(true))));
 
     let gen2_env = Envelope::new(2, "control.capabilities.result", &full.generation_two()).unwrap();
     let Value::Map(gen2_fields) = wire::decode_value(&gen2_env.p).unwrap() else {
@@ -857,8 +859,122 @@ fn runtime_capabilities_generation_two_omits_generation_three_fields() {
     assert!(
         !gen2_fields
             .iter()
-            .any(|(k, _)| matches!(k, Value::Text(name) if name == "network_modify" || name == "network_guest_trust"))
+            .any(|(k, _)| matches!(k, Value::Text(name) if name == "network_modify" || name == "network_guest_trust" || name == "secrets_install"))
     );
     assert!(gen2_fields.contains(&field("configuration_capture", Value::Bool(true))));
     assert!(gen2_fields.contains(&field("cpu_resize", Value::Bool(true))));
+}
+
+fn secret_install_request() -> SecretsInstall {
+    SecretsInstall {
+        runtime_boot_id: "boot".into(),
+        expected_active_sha256: "active".into(),
+        expected_desired_sha256: "desired".into(),
+        desired_delta_json: "private-config".into(),
+        caller_overrides: microsandbox_protocol::labels::CallerOverridesDelta {
+            expected_sha256: None,
+            delta_json: "private-overrides".into(),
+        },
+        batch: SecretInstallBatch {
+            additions: [("TOKEN".into(), SecretValue("private-token".into()))].into(),
+            changes: vec![],
+        },
+        set: Default::default(),
+        remove: vec![],
+        exec_defaults: None,
+    }
+}
+
+#[test]
+fn secret_install_requires_generation_three_and_redacts_the_batch() {
+    let request = secret_install_request();
+    for name in ["control.secrets.install", "control.secrets.installed"] {
+        assert_eq!(control_message_min_generation(name), Some(3));
+    }
+    let old = Envelope::new(2, "control.secrets.install", &request).unwrap();
+    assert!(ControlOperation::from_envelope(&old, 2).is_err());
+    let current = Envelope::new(3, "control.secrets.install", &request).unwrap();
+    let operation = ControlOperation::from_envelope(&current, 3).unwrap();
+    assert!(!format!("{operation:?}").contains("private-"));
+    let ControlOperation::SecretsInstall(decoded) = operation else {
+        panic!("expected a secret install");
+    };
+    assert_eq!(decoded.batch.additions["TOKEN"].0, "private-token");
+}
+
+#[test]
+fn secret_install_omits_absent_defaults_and_accepts_opaque_extensions() {
+    let mut request = secret_install_request();
+    let mut envelope = Envelope::new(3, "control.secrets.install", &request).unwrap();
+    let Value::Map(mut fields) = wire::decode_value(&envelope.p).unwrap() else {
+        panic!("expected install record");
+    };
+    assert!(
+        !fields
+            .iter()
+            .any(|(key, _)| key.as_text() == Some("exec_defaults"))
+    );
+
+    let extension = field("future", Value::Map(vec![(1.into(), 2.into())]));
+    fields.push(extension.clone());
+    envelope.p = bytes(&Value::Map(fields.clone()));
+    let ControlOperation::SecretsInstall(decoded) =
+        ControlOperation::from_envelope(&envelope, 3).unwrap()
+    else {
+        panic!("expected install");
+    };
+    assert!(decoded.exec_defaults.is_none());
+    assert_eq!(decoded.batch.additions["TOKEN"].0, "private-token");
+
+    fields.push(extension);
+    envelope.p = bytes(&Value::Map(fields));
+    assert_eq!(
+        ControlOperation::from_envelope(&envelope, 3).unwrap_err(),
+        WireError::DuplicateKey
+    );
+
+    request.exec_defaults = Some(microsandbox_protocol::labels::ExecDefaultsUpdate {
+        env_remove: vec!["OLD".into()],
+        ..Default::default()
+    });
+    let envelope = Envelope::new(3, "control.secrets.install", &request).unwrap();
+    let ControlOperation::SecretsInstall(decoded) =
+        ControlOperation::from_envelope(&envelope, 3).unwrap()
+    else {
+        panic!("expected install");
+    };
+    assert_eq!(decoded.exec_defaults.unwrap().env_remove, ["OLD"]);
+}
+
+#[test]
+fn secret_install_checks_required_fields_and_nested_keys() {
+    let mut envelope =
+        Envelope::new(3, "control.secrets.install", &secret_install_request()).unwrap();
+    let Value::Map(mut fields) = wire::decode_value(&envelope.p).unwrap() else {
+        panic!("expected install record");
+    };
+    let batch = fields
+        .iter()
+        .position(|(key, _)| key.as_text() == Some("batch"))
+        .unwrap();
+    fields.remove(batch);
+    envelope.p = bytes(&Value::Map(fields.clone()));
+    assert_eq!(
+        ControlOperation::from_envelope(&envelope, 3).unwrap_err(),
+        WireError::InvalidRecord
+    );
+
+    let token = field("TOKEN", "private-token".into());
+    fields.push(field(
+        "batch",
+        Value::Map(vec![
+            field("additions", Value::Map(vec![token.clone(), token])),
+            field("changes", Value::Array(vec![])),
+        ]),
+    ));
+    envelope.p = bytes(&Value::Map(fields));
+    assert_eq!(
+        ControlOperation::from_envelope(&envelope, 3).unwrap_err(),
+        WireError::DuplicateKey
+    );
 }

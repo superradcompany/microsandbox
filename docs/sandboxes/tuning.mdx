@@ -6,7 +6,7 @@ icon: "pen-to-square"
 
 <Tooltip tip="On our managed cloud, modify changes secrets only: a value, allowed hosts and removal can apply live; other secret changes need the next-start policy."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
-Use `modify` to resize a local sandbox, update its metadata and defaults for future commands, rotate secrets, and update network access rules and settings while it runs. For settings that need a restart, choose whether to apply them now or save them for the next start. On our managed cloud, `modify` changes secrets. Use the dashboard to [change cloud sandbox resources](#change-cloud-sandbox-resources).
+Use `modify` to resize a local sandbox, update its metadata and defaults for future commands, add or rotate secrets, and update network access rules and settings while it runs. For settings that need a restart, choose whether to apply them now or save them for the next start. On our managed cloud, `modify` changes secrets. Use the dashboard to [change cloud sandbox resources](#change-cloud-sandbox-resources).
 
 <span id="what-can-modify-change" />
 
@@ -20,7 +20,7 @@ When a change takes effect depends on the setting:
 | --- | --- | --- |
 | CPU and memory | Live, within the boot-time `max_*` ceilings | The VM and workload keep running |
 | Labels | Live | Host-side metadata; guest processes do not change |
-| Existing secret material or removal | Live | Adding a secret or changing its placeholder needs a restart |
+| [Add, rotate or remove a secret](/sandboxes/secrets#add-or-remove-secrets) | Live | New commands receive the updated placeholders. [Rotation](/sandboxes/secrets#rotate-secrets), removal and reuse of a removed placeholder affect the next inspected HTTP request, even on an open connection. Changing an existing secret’s placeholder requires a restart |
 | Environment and workdir | Live, for new commands | Running processes, PID 1 and its services, and the startup command keep their values |
 | Network policy, published ports, DNS, HTTP, TLS, limits, and proxy | Live (when supported) or restart / next start | Interface settings, rate limits, TCP accept queue size, and enabling or disabling networking require a restart |
 | `max_cpus` and `max_memory` | Restart or next start | These ceilings are fixed when the VM boots |
@@ -311,7 +311,7 @@ msb modify worker --max-memory 16G --restart
 
 `--next-start` saves the desired configuration without touching the running VM. `--restart` stops and starts the sandbox only when the patch needs it; if the sandbox cannot start with the changes, its previous configuration is restored and it is started again. The default policy does neither and rejects restart-required changes. On a running sandbox that has no recorded active configuration (one started by an older release), `--next-start` cannot stage removing the last reference to a named volume; use `--restart` or stop the sandbox first. A stopped sandbox is not started by `modify`; its saved configuration takes effect when you next start it.
 
-These are alternative ways to apply the same change. The same choice applies to network settings, adding a secret, changing a secret's placeholder, or resizing a tmpfs root.
+These are alternative ways to apply the same change. The same choice applies to restart-required network settings, changing a secret's placeholder, or resizing a tmpfs root.
 
 <span id="preview-a-mixed-network-change" />
 

@@ -34,8 +34,12 @@ pub const CONTROL_GENERATION_TWO_MESSAGES: &[&str] = &[
 ];
 
 /// Application messages introduced by framed control generation three.
-pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] =
-    &["control.network.modify", "control.network.modify.result"];
+pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] = &[
+    "control.network.modify",
+    "control.network.modify.result",
+    "control.secrets.install",
+    "control.secrets.installed",
+];
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -97,6 +101,8 @@ pub enum ControlMessageType {
 pub enum ControlOperation {
     /// Apply one sparse network modification: policy, published ports, and engine settings.
     NetworkModify(Box<NetworkModify>),
+    /// Install new host credentials and guest placeholders together.
+    SecretsInstall(Box<super::SecretsInstall>),
     /// A released generation-one operation.
     GenerationOne(ControlRequest),
     /// Create one full checkpoint.
@@ -153,6 +159,26 @@ impl ControlOperation {
             return Err(WireError::InvalidRecord);
         }
         let operation = match envelope.t.as_str() {
+            "control.secrets.install" if generation >= 3 => {
+                let value = decode_value(&envelope.p)?;
+                // Only known records have text-keyed maps. Future top-level
+                // extensions can contain arbitrary CBOR values.
+                validate_record(&value)?;
+                let Value::Map(fields) = &value else {
+                    unreachable!()
+                };
+                for (key, field) in fields {
+                    if matches!(
+                        key.as_text(),
+                        Some("caller_overrides" | "batch" | "set" | "exec_defaults")
+                    ) {
+                        Self::validate_nested_records(field)?;
+                    }
+                }
+                Self::SecretsInstall(Box::new(
+                    value.deserialized().map_err(|_| WireError::InvalidRecord)?,
+                ))
+            }
             "control.network.modify" if generation >= 3 => {
                 // Check every nested modification record before serde can collapse duplicate
                 // keys. Unknown top-level extension values remain opaque.

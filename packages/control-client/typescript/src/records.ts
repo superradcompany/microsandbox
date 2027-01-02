@@ -23,6 +23,7 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
 /** Application messages introduced by framed control generation three. */
 export const CONTROL_GENERATION_THREE_MESSAGES = [
   "control.network.modify", "control.network.modify.result",
+  "control.secrets.install", "control.secrets.installed",
 ] as const;
 
 export type ControlHello = {
@@ -43,6 +44,8 @@ export type RuntimeCapabilities = Capabilities & {
   network_modify?: boolean;
   /** `control.network.modify` can also update what the guest trusts. */
   network_guest_trust?: boolean;
+  /** The runtime can install new secret bindings for future commands. */
+  secrets_install?: boolean;
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
   branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
@@ -124,6 +127,7 @@ export const ControlMessageType = {
   BranchCreate: "control.branch.create", BranchResult: "control.branch.result",
   Pause: "control.pause", Resume: "control.resume", PauseState: "control.pause.state",
   RootDiskGrow: "control.root-disk.grow", RootDiskState: "control.root-disk.state",
+  SecretsInstall: "control.secrets.install", SecretsInstalled: "control.secrets.installed",
   NetworkModify: "control.network.modify", NetworkModifyResult: "control.network.modify.result",
   DiskCompact: "control.disk.compact", DiskCompactResult: "control.disk.compact.result",
 } as const;
@@ -193,6 +197,7 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
     network_modify: optional("network_modify"),
     network_guest_trust: optional("network_guest_trust"),
+    secrets_install: optional("secrets_install"),
     disk_compact: optional("disk_compact"), disk_compact_owned: optional("disk_compact_owned"),
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),

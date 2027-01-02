@@ -36,11 +36,13 @@ impl RuntimeSession {
     ) -> MicrosandboxResult<Cow<'_, super::SandboxConfig>> {
         if let Some(active) = record.active_config()?
             && (self.config.spec.env != active.spec.env
-                || self.config.spec.runtime.workdir != active.spec.runtime.workdir)
+                || self.config.spec.runtime.workdir != active.spec.runtime.workdir
+                || self.config.has_term_secret() != active.has_term_secret())
         {
             let mut config = self.config.clone();
             config.spec.env = active.spec.env;
             config.spec.runtime.workdir = active.spec.runtime.workdir;
+            config.spec.network.secrets = active.spec.network.secrets;
             return Ok(Cow::Owned(config));
         }
         Ok(Cow::Borrowed(&self.config))

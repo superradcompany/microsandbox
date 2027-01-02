@@ -1,5 +1,7 @@
 //! Existing host operations, with both legacy JSON and framed observations.
 
+#[cfg(feature = "net")]
+use microsandbox_network::secrets::handle::{SecretsHandle, SecretsUpdateError};
 use microsandbox_protocol::{
     control::*,
     exec_control::ExecControlResponse,
@@ -111,6 +113,7 @@ pub(crate) enum Reply {
     Capabilities(Capabilities),
     RuntimeCapabilities(RuntimeCapabilities),
     NetworkModify(NetworkModifyResult),
+    SecretsInstalled,
     Memory(MemoryState),
     Cpu(CpuState),
     Secrets(SecretsResult),
@@ -166,6 +169,9 @@ impl Reply {
             }
             Self::RuntimeCapabilities(value) => {
                 Envelope::new(generation, "control.capabilities.result", value)
+            }
+            Self::SecretsInstalled => {
+                Envelope::new(generation, "control.secrets.installed", &Empty {})
             }
             Self::NetworkModify(value) => {
                 Envelope::new(generation, "control.network.modify.result", value)
@@ -249,6 +255,18 @@ impl Handler for ControlContext {
         reply_limit: u32,
     ) -> Response {
         let request = match request {
+            ControlOperation::SecretsInstall(request) => {
+                return match self.executor.install_secrets(*request) {
+                    Ok(()) => Response {
+                        json: JsonControlResponse {
+                            ok: true,
+                            ..Default::default()
+                        },
+                        framed: Reply::SecretsInstalled,
+                    },
+                    Err(error) => Response::error(error, "secret installation failed"),
+                };
+            }
             ControlOperation::NetworkModify(request) => {
                 return match self.executor.modify_network(*request, reply_limit) {
                     Ok(result) => Response {
@@ -340,6 +358,7 @@ impl Handler for ControlContext {
                 disk_checkpoint_create: caps.disk_checkpoint_create,
                 network_modify: self.executor.network_modify_supported(),
                 network_guest_trust: self.executor.network_guest_trust_supported(),
+                secrets_install: generation >= 3 && self.executor.secrets_install_supported(),
             };
             if generation >= 3 {
                 Reply::RuntimeCapabilities(capabilities)
@@ -414,7 +433,7 @@ fn operation_to_legacy(
     };
 
     Ok(match operation {
-        ControlOperation::NetworkModify(_) => {
+        ControlOperation::NetworkModify(_) | ControlOperation::SecretsInstall(_) => {
             return Err(ControlError::rejected(
                 "unsupported_feature",
                 "network modification requires framed control generation three",
@@ -499,17 +518,39 @@ fn operation_to_legacy(
 /// Shared execution path, also exercised against the actual host secret store.
 #[cfg(feature = "net")]
 pub(super) fn apply_secret_changes(
-    secrets: Option<&microsandbox_network::secrets::handle::SecretsHandle>,
+    secrets: Option<&SecretsHandle>,
     changes: Vec<SecretChange>,
 ) -> Response {
-    use microsandbox_network::secrets::handle::SecretsUpdateError;
-
     let Some(secrets) = secrets else {
         return Response::error(
             ControlError::rejected("unsupported_operation", "secret updates are unavailable"),
             "live secret reconfiguration is not available for this sandbox",
         );
     };
+
+    if changes.len() <= 1 {
+        return apply_in_order(secrets, changes);
+    }
+
+    // The executor serializes writers. Publish once so a concurrent request
+    // cannot see a rotated value before its new host restrictions. On error
+    // the legacy contract still applies every entry before the failed one.
+    let staged = SecretsHandle::new((*secrets.load()).clone());
+    let response = apply_in_order(&staged, changes);
+    if !matches!(
+        response.framed,
+        Reply::Secrets(SecretsResult::Failed {
+            applied_count: 0,
+            ..
+        })
+    ) {
+        secrets.publish((*staged.load()).clone());
+    }
+    response
+}
+
+#[cfg(feature = "net")]
+fn apply_in_order(secrets: &SecretsHandle, changes: Vec<SecretChange>) -> Response {
     let mut applied_count = 0u32;
     for change in changes {
         let result = match change {

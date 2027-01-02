@@ -527,7 +527,6 @@ pub(crate) async fn intercept_relay(
     upstream_stream: Option<TcpStream>,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
 ) -> io::Result<()> {
-    // Per-connection snapshot: live secret updates apply to later connections.
     let secrets = tls_state.secrets.load();
     let mut secrets_handler = if via_connect {
         SecretsHandler::new_tls_intercepted_via_connect(&secrets, sni_name)
@@ -536,6 +535,8 @@ pub(crate) async fn intercept_relay(
     }
     .with_guest_dst(guest_dst)
     .with_require_http(require_http);
+    secrets_handler.follow_secrets(&tls_state.secrets, &secrets);
+    drop(secrets);
 
     // Get or generate per-domain certificate (includes cached ServerConfig).
     let domain_cert = tls_state
@@ -1865,6 +1866,71 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), check)
             .await
             .expect("TLS secret denial fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_refreshes_secrets_on_one_tls_connection() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let check = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let tls = test_tls_state(host_bound_secret_config());
+            let secrets = tls.secrets.clone();
+            let mut client = guest_client(&tls);
+            let (from_tx, from_rx) = mpsc::channel(8);
+            let (to_tx, mut to_rx) = mpsc::channel(8);
+            let relay = tokio::spawn(intercept_relay(
+                "203.0.113.10:443".parse().unwrap(),
+                UpstreamTcpTarget::direct(upstream),
+                "example.com",
+                true,
+                false,
+                Vec::new(),
+                from_rx,
+                to_tx,
+                Arc::new(SharedState::new(4)),
+                tls,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                None,
+            ));
+
+            send_client_tls_output(&mut client, &from_tx).await;
+            complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+            let stream = accept_with_deadline(listener).await.unwrap();
+            let mut server = TlsAcceptor::from(upstream_server_config())
+                .accept(stream)
+                .await
+                .unwrap();
+
+            let request = |token: &str| {
+                format!(
+                    "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+            };
+            let mut exchange = async |token: &str| {
+                client
+                    .writer()
+                    .write_all(request("$MSB_KEY").as_bytes())
+                    .unwrap();
+                send_client_tls_output(&mut client, &from_tx).await;
+                let expected = request(token);
+                let mut received = vec![0; expected.len()];
+                server.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected.as_bytes());
+            };
+
+            exchange("real-secret-value").await;
+            secrets.rotate_value("API_KEY", "rotated".into()).unwrap();
+            exchange("rotated").await;
+            secrets.remove("API_KEY");
+            exchange("$MSB_KEY").await;
+            server.shutdown().await.unwrap();
+            relay.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .expect("TLS secret updates timed out");
     }
 
     #[tokio::test]

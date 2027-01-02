@@ -374,17 +374,17 @@ impl SandboxModificationBuilder {
     /// start. When the policy is `restart`, the existing stop/start lifecycle
     /// path makes restart-required changes active; if that start fails, the
     /// previous saved config is restored and tried when it differs and the
-    /// sandbox still has the expected state. `apply` returns an error. Live secret rotation, removal, and allowed-host updates go
-    /// through the runtime control socket; the durable config records
-    /// host-side source references for source-based specs and persists the
-    /// value for value-based specs (the same at-rest property as create's
-    /// `secret_env`).
+    /// sandbox still has the expected state. `apply` returns an error. On compatible local runtimes, adding a
+    /// secret installs its placeholder for future commands. Existing processes keep
+    /// their environment. Removal clears the placeholder for future commands.
+    /// Rotation, removal and allowed-host changes apply to subsequent inspected
+    /// HTTP requests, including on pooled connections. Requests in progress keep
+    /// their original settings. Older runtimes may require a new connection.
+    /// The runtime enables interception and updates guest trust
+    /// when the first TLS-dependent secret needs them. Older runtimes require
+    /// `restart` or `next_start` for additions. Local configuration stores references
+    /// to host environment variables or the host secret store, including for literals.
     ///
-    /// Configuring a secret that requires TLS identity on a sandbox with
-    /// interception off also turns interception on. That is planned as a
-    /// `tls` change and, like every other restart-backed change, needs
-    /// `restart` or `next_start` on a running sandbox. Existing secrets that
-    /// opt out of TLS identity continue to support live plain-HTTP updates.
     /// Changes to an existing secret's substitution, violation action, TLS
     /// identity requirement, or placeholder passthrough hosts require restart
     /// or next-start policy, even when combined with otherwise live edits.
@@ -414,7 +414,7 @@ impl SandboxModificationBuilder {
     ///   change with `live` or fails with `ModificationNotConfirmed`. A crashed Local sandbox
     ///   counts as stopped, so a change to it reads `next start`.
     /// - A value from an environment-variable source is read once, when `apply` runs.
-    /// - On Local and Cloud, a connection that is already open keeps the value and settings
+    /// - On Cloud, a connection that is already open keeps the value and settings
     ///   it started with until it closes: a live rotation, narrowing of allowed hosts or
     ///   removal reaches only new connections, and revokes nothing on an open one.
     /// - The last request the server receives wins: if another caller's newer change arrives
@@ -502,8 +502,10 @@ impl SecretPatchBuilder {
 
     /// Set the guest-visible placeholder. New secrets default to
     /// `$MSB_<env_var>`, matching create-time secret configuration.
-    /// Placeholder changes cannot reach already-running processes, so they
-    /// classify as restart-required on a running sandbox.
+    /// Changing an existing secret's placeholder requires a restart. On a
+    /// compatible local runtime, a new secret can reuse a placeholder removed
+    /// earlier or in this update. Processes still sending that placeholder
+    /// use the new secret wherever its policy allows substitution.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.spec.placeholder = Some(placeholder.into());
         self

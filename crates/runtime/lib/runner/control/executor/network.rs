@@ -16,7 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 #[cfg(all(feature = "net", not(unix)))]
 use std::path::PathBuf;
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", test))]
 use std::sync::Arc;
 #[cfg(feature = "net")]
 use std::time::Duration;
@@ -350,23 +350,7 @@ impl RuntimeControlExecutor {
             }
 
             // Derive the checkpoint CA fingerprint before mutating guest trust or listeners.
-            let next_intercept_ca_sha256 = prepared
-                .as_ref()
-                .map(|prepared| {
-                    prepared
-                        .ca_cert_pem()
-                        .map(|ca_pem| {
-                            let der = CertificateDer::from_pem_slice(&ca_pem).map_err(|error| {
-                                ControlError::rejected(
-                                    "settings_update_rejected",
-                                    format!("invalid active interception CA certificate: {error}"),
-                                )
-                            })?;
-                            Ok(hex::encode(Sha256::digest(der.as_ref())))
-                        })
-                        .transpose()
-                })
-                .transpose()?;
+            let next_intercept_ca_sha256 = prepared.as_ref().map(intercept_digest).transpose()?;
 
             let previous_source = state
                 .retention
@@ -391,7 +375,7 @@ impl RuntimeControlExecutor {
             // The guest takes its exact new trust first. If it refuses, nothing else changed;
             // a retry repeats the whole request because the engine has not advanced.
             if let Some((_, after)) = &trust
-                && let Err(error) = self.update_guest_trust(after)
+                && let Err(error) = self.signal_runtime.block_on(self.update_guest_trust(after))
             {
                 state.guest_trust_uncertain = error.effect == ErrorEffect::Unknown;
                 if error.effect == ErrorEffect::None {
@@ -411,7 +395,9 @@ impl RuntimeControlExecutor {
                             format!("network settings were not changed: {error}"),
                         );
                         if let Some((before, _)) = &trust
-                            && let Err(rollback) = self.update_guest_trust(before)
+                            && let Err(rollback) = self
+                                .signal_runtime
+                                .block_on(self.update_guest_trust(before))
                         {
                             state.guest_trust_uncertain = true;
                             error.message = format!(
@@ -502,7 +488,7 @@ impl RuntimeControlExecutor {
     /// The raw bundles under `/.msb/tls` change first and are restored if the guest rejects
     /// the update. A lost or late reply, or a failed restore, leaves the effect unknown.
     #[cfg(feature = "net")]
-    fn update_guest_trust(&self, trust: &GuestTrust) -> Result<(), ControlError> {
+    pub(super) async fn update_guest_trust(&self, trust: &GuestTrust) -> Result<(), ControlError> {
         let previous = GuestTrustFiles::read(&self.guest_tls_dir).map_err(|error| {
             ControlError::rejected(
                 "guest_trust_failed",
@@ -525,7 +511,7 @@ impl RuntimeControlExecutor {
             return Err(error);
         }
 
-        let result = self.send_guest_trust(trust);
+        let result = self.send_guest_trust(trust).await;
         if let Err(error) = &result
             && error.effect == ErrorEffect::None
             && let Err(restore) = previous.write(&self.guest_tls_dir)
@@ -545,7 +531,7 @@ impl RuntimeControlExecutor {
 
     /// Ask the guest agent to replace its OS trust roots.
     #[cfg(feature = "net")]
-    fn send_guest_trust(&self, trust: &GuestTrust) -> Result<(), ControlError> {
+    async fn send_guest_trust(&self, trust: &GuestTrust) -> Result<(), ControlError> {
         let unknown = |message: String| ControlError {
             code: "guest_trust_failed".into(),
             message,
@@ -564,18 +550,13 @@ impl RuntimeControlExecutor {
             ControlError::rejected("guest_trust_failed", format!("guest trust update: {error}"))
         })?;
 
-        let workload = Arc::clone(&self.signal_workload);
-        let reply = self
-            .signal_runtime
-            .block_on(async move {
-                tokio::time::timeout(
-                    GUEST_TRUST_TIMEOUT,
-                    workload.request(request, TLS_TRUST_ATTEMPT),
-                )
-                .await
-            })
-            .map_err(|_| unknown("the guest did not confirm its trust update in time".into()))?
-            .map_err(|error| unknown(format!("guest trust update: {error}")))?;
+        let reply = tokio::time::timeout(
+            GUEST_TRUST_TIMEOUT,
+            self.signal_workload.request(request, TLS_TRUST_ATTEMPT),
+        )
+        .await
+        .map_err(|_| unknown("the guest did not confirm its trust update in time".into()))?
+        .map_err(|error| unknown(format!("guest trust update: {error}")))?;
 
         match reply.t {
             MessageType::TlsTrustUpdated => Ok(()),
@@ -602,6 +583,24 @@ impl RuntimeControlExecutor {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "net")]
+pub(super) fn intercept_digest(
+    prepared: &microsandbox_network::network::PreparedNetworkSettings,
+) -> Result<Option<String>, ControlError> {
+    prepared
+        .ca_cert_pem()
+        .map(|pem| {
+            let der = CertificateDer::from_pem_slice(&pem).map_err(|_| {
+                ControlError::rejected(
+                    "settings_update_rejected",
+                    "invalid active interception CA certificate",
+                )
+            })?;
+            Ok(hex::encode(Sha256::digest(der.as_ref())))
+        })
+        .transpose()
+}
 
 #[cfg(feature = "net")]
 fn retained_source_after_network_modify(
@@ -1753,6 +1752,7 @@ mod tests {
         use microsandbox_network::identity::generate_dedicated_ca;
         use microsandbox_network::network::SmoltcpNetwork;
         use microsandbox_protocol::core::{Pong, Ready, WORKLOAD_TRANSPORT_BARRIER_VERSION};
+        use microsandbox_protocol::restore_transport::GuestReady;
         use microsandbox_types::DeploymentProfile;
 
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1776,9 +1776,13 @@ mod tests {
         let workload = WorkloadControl::new();
         workload.install_ready(
             MessageType::TlsTrustUpdate.min_protocol_version(),
-            Ready {
-                workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-                ..Ready::default()
+            GuestReady {
+                private_exec_defaults: true,
+                public: Ready {
+                    workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
+                    ..Ready::default()
+                },
+                ..GuestReady::default()
             },
             false,
         );
@@ -1800,7 +1804,7 @@ mod tests {
         let executor = Arc::new(
             RuntimeControlExecutor::new(
                 vm.control_handle(),
-                None,
+                Some(network.secrets_handle()),
                 &root.path().join("run"),
                 &config,
                 &GuestBootstrap {
@@ -1842,6 +1846,14 @@ mod tests {
         let control_ctx = crate::runner::control::ControlContext {
             executor: Arc::clone(&executor),
         };
+        let legacy = crate::runner::control::legacy::respond_to_line(
+            r#"{"op":"capabilities"}"#,
+            &control_ctx,
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy["capabilities"]["secrets_update"], true);
+        assert!(legacy["capabilities"].get("secrets_install").is_none());
+
         let gen2_env = crate::runner::control::handler::Handler::handle(
             &control_ctx,
             microsandbox_protocol::control::ControlOperation::GenerationOne(
@@ -1853,6 +1865,7 @@ mod tests {
         .envelope(2)
         .unwrap();
         let gen2_fields: std::collections::BTreeMap<String, bool> = gen2_env.payload().unwrap();
+        assert!(!gen2_fields.contains_key("secrets_install"));
         assert!(!gen2_fields.contains_key("network_modify"));
         assert!(!gen2_fields.contains_key("network_guest_trust"));
 
@@ -1867,6 +1880,7 @@ mod tests {
         .envelope(3)
         .unwrap();
         let gen3_fields: std::collections::BTreeMap<String, bool> = gen3_env.payload().unwrap();
+        assert_eq!(gen3_fields.get("secrets_install"), Some(&true));
         assert_eq!(gen3_fields.get("network_modify"), Some(&true));
         assert_eq!(gen3_fields.get("network_guest_trust"), Some(&true));
 

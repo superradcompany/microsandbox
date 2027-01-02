@@ -678,6 +678,158 @@ async fn forked_sandbox_clones_managed_secret_independently_from_parent() {
 }
 
 #[msb_test]
+async fn live_secret_removal_can_disable_interception_together() {
+    let name = "remove-last-tls-secret";
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| s.env("API_KEY").value("before").allow("api.example.com"))
+        .create()
+        .await
+        .unwrap();
+
+    let before = sb
+        .shell(r#"test -n "$API_KEY" && test -n "$SSL_CERT_FILE""#)
+        .await
+        .unwrap();
+    assert!(before.status().success);
+    sb.modify()
+        .remove_secret("API_KEY")
+        .network(|network| network.tls(|tls| tls.enabled(false)))
+        .apply()
+        .await
+        .unwrap();
+    let after = sb
+        .shell(r#"test -z "${API_KEY+x}" && test -z "$SSL_CERT_FILE""#)
+        .await
+        .unwrap();
+    teardown(sb, name).await;
+    assert!(after.status().success);
+}
+
+/// One guest process sends the same placeholder on the same socket throughout.
+#[msb_test]
+async fn live_secret_updates_on_one_http_connection() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener_v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let name = "plain-http-live-secret";
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value("before")
+                .allow("host.microsandbox.internal")
+                .require_tls_identity(false)
+        })
+        .network(|n| n.policy(NetworkPolicy::allow_all()))
+        .create()
+        .await
+        .unwrap();
+
+    let check = async {
+        let script = format!(
+            r#"while read -r next; do
+  printf 'GET / HTTP/1.1\r\nHost: host.microsandbox.internal:{port}\r\nAuthorization: Bearer %s\r\n\r\n' "$API_KEY"
+done | nc host.microsandbox.internal {port}"#
+        );
+        let mut client = sb
+            .exec_stream_with("sh", |exec| exec.args(["-c", &script]).stdin_pipe())
+            .await
+            .unwrap();
+        let stdin = client.take_stdin().unwrap();
+        stdin.write(b"first\n").await.unwrap();
+        let (socket, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = listener_v6.accept() => result.unwrap(),
+        };
+        let mut reader = BufReader::new(socket);
+        let mut assert_request = async |expected: &str| {
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.contains(&format!("Authorization: Bearer {expected}\r\n")));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        };
+
+        assert_request("before").await;
+        sb.modify()
+            .secret(|s| s.env("API_KEY").value("after"))
+            .apply()
+            .await
+            .unwrap();
+        stdin.write(b"second\n").await.unwrap();
+        assert_request("after").await;
+
+        sb.modify().remove_secret("API_KEY").apply().await.unwrap();
+        let env = sb.shell(r#"printf %s "${API_KEY-unset}""#).await.unwrap();
+        assert_eq!(env.stdout().unwrap(), "unset");
+        stdin.write(b"third\n").await.unwrap();
+        assert_request("$MSB_API_KEY").await;
+
+        // Allowing a restart must still keep the original process and socket alive.
+        sb.modify()
+            .secret(|s| {
+                s.env("REPLACEMENT")
+                    .placeholder("$MSB_API_KEY")
+                    .value("replacement")
+                    .allow("host.microsandbox.internal")
+                    .require_tls_identity(false)
+            })
+            .restart()
+            .apply()
+            .await
+            .unwrap();
+        let env = sb
+            .shell(r#"printf '%s %s' "${API_KEY-unset}" "$REPLACEMENT""#)
+            .await
+            .unwrap();
+        assert_eq!(env.stdout().unwrap(), "unset $MSB_API_KEY");
+        stdin.write(b"fourth\n").await.unwrap();
+        assert_request("replacement").await;
+
+        // Hand the placeholder back in one update, without a gap in substitution.
+        sb.modify()
+            .remove_secret("REPLACEMENT")
+            .secret(|s| {
+                s.env("API_KEY")
+                    .value("restored")
+                    .allow("host.microsandbox.internal")
+                    .require_tls_identity(false)
+            })
+            .apply()
+            .await
+            .unwrap();
+        let env = sb
+            .shell(r#"printf '%s %s' "$API_KEY" "${REPLACEMENT-unset}""#)
+            .await
+            .unwrap();
+        assert_eq!(env.stdout().unwrap(), "$MSB_API_KEY unset");
+        stdin.write(b"fifth\n").await.unwrap();
+        assert_request("restored").await;
+
+        stdin.close().await.unwrap();
+        drop(reader);
+        client.wait().await.unwrap();
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), check).await;
+    teardown(sb, name).await;
+    result.expect("live secret requests timed out");
+}
+
+#[msb_test]
 async fn plain_http_substitutes_secret_in_authorization_header() {
     let mut server = HostHttp::start().await.expect("http fixture");
     let port = server.port();
