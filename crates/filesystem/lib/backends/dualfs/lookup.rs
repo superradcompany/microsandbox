@@ -3,7 +3,7 @@
 use std::{
     ffi::CStr,
     io,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
 };
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
         handle_hook_decision, notify_observers, run_decision_hooks,
     },
     policy::{BackendChoice, DualDispatchPlan, DualNamespaceView, HintBag, OpKind, RequestCtx},
-    types::{AtomicBackendId, BackendId, DualState, FileKind, GuestNode, NodeState, ROOT_INODE},
+    types::{BackendId, DentryTarget, DualState, FileKind, GuestNode, NodeState, ROOT_INODE},
 };
 use crate::{
     Context, Entry,
@@ -51,19 +51,20 @@ pub(crate) fn do_lookup(fs: &DualFs, ctx: Context, parent: u64, name: &CStr) -> 
     // Validate name.
     name_validation::validate_name(name)?;
 
-    // Get parent node.
+    // Fast path: check sharded dentry cache first without locking `nodes`.
+    // Only directories ever appear as parents in `dentries`.
+    if let Some(entry) = dentry_lookup(fs, parent, name_bytes)? {
+        return Ok(entry);
+    }
+
+    // Get parent node for the miss / policy path.
     let parent_node = get_node(&fs.state, parent)?;
     if parent_node.kind != FileKind::Directory {
         return Err(platform::enotdir());
     }
 
-    // Dentry cache check.
-    if let Some(entry) = dentry_lookup(fs, parent, name_bytes)? {
-        return Ok(entry);
-    }
-
     // Build hook context.
-    let node_state = parent_node.state.read().unwrap().clone();
+    let node_state = parent_node.snapshot_state();
     let mut hook_ctx = HookCtx {
         req: RequestCtx {
             op: OpKind::Lookup,
@@ -118,9 +119,15 @@ pub(crate) fn do_lookup(fs: &DualFs, ctx: Context, parent: u64, name: &CStr) -> 
 
     // Dispatch.
     let result = match plan {
-        DualDispatchPlan::MergeLookup { precedence } => {
-            execute_merge_lookup(fs, ctx, parent, name, precedence, &mut hook_ctx)
-        }
+        DualDispatchPlan::MergeLookup { precedence } => execute_merge_lookup(
+            fs,
+            ctx,
+            &parent_node,
+            parent,
+            name,
+            precedence,
+            &mut hook_ctx,
+        ),
         DualDispatchPlan::UseBackendA { .. } => {
             // Single-backend lookup (e.g., BackendAOnly policy).
             execute_single_backend_lookup(fs, ctx, parent, name, BackendId::BackendA, &mut hook_ctx)
@@ -171,7 +178,15 @@ pub(crate) fn do_batch_forget(fs: &DualFs, _ctx: Context, requests: Vec<(u64, u6
 //--------------------------------------------------------------------------------------------------
 
 /// Get a GuestNode by guest inode.
+#[inline]
 pub(crate) fn get_node(state: &DualState, ino: u64) -> io::Result<Arc<GuestNode>> {
+    if ino == ROOT_INODE {
+        return state
+            .root_node
+            .get()
+            .cloned()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT));
+    }
     state
         .nodes
         .read()
@@ -181,50 +196,37 @@ pub(crate) fn get_node(state: &DualState, ino: u64) -> io::Result<Arc<GuestNode>
         .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
 }
 
+/// Get a file handle by guest handle ID.
+#[inline]
+pub(crate) fn get_file_handle(
+    state: &DualState,
+    handle: u64,
+) -> io::Result<Arc<super::types::DualHandle>> {
+    state
+        .file_handles
+        .get(&handle)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+}
+
 /// Resolve a child backend inode for a given backend.
+#[inline]
 pub(crate) fn resolve_backend_inode(
     state: &DualState,
     guest_inode: u64,
     backend: BackendId,
 ) -> Option<u64> {
+    if guest_inode == ROOT_INODE {
+        return Some(ROOT_INODE);
+    }
     let nodes = state.nodes.read().unwrap();
     let node = nodes.get(&guest_inode)?;
-    node.state.read().unwrap().backend_inode(backend)
+    node.backend_inode(backend)
 }
 
 /// Resolve the active backend inode for read-only direct-dispatch ops.
+#[inline]
 pub(crate) fn resolve_active_backend_inode(node: &GuestNode) -> (BackendId, u64) {
-    let metadata = node.metadata_backend.load(Ordering::Relaxed);
-    let state = node.state.read().unwrap();
-    match &*state {
-        NodeState::Root {
-            backend_a_root,
-            backend_b_root,
-        } => {
-            if metadata == BackendId::BackendB {
-                (BackendId::BackendB, *backend_b_root)
-            } else {
-                (BackendId::BackendA, *backend_a_root)
-            }
-        }
-        NodeState::BackendA {
-            backend_a_inode, ..
-        } => (BackendId::BackendA, *backend_a_inode),
-        NodeState::BackendB {
-            backend_b_inode, ..
-        } => (BackendId::BackendB, *backend_b_inode),
-        NodeState::MergedDir {
-            backend_a_inode,
-            backend_b_inode,
-        } => {
-            if metadata == BackendId::BackendB {
-                (BackendId::BackendB, *backend_b_inode)
-            } else {
-                (BackendId::BackendA, *backend_a_inode)
-            }
-        }
-        NodeState::Init => unreachable!("INIT_INODE handled by caller"),
-    }
+    node.resolve_active_backend()
 }
 
 /// Get the backend reference from DualFs by BackendId.
@@ -233,16 +235,6 @@ pub(crate) fn backend(fs: &DualFs, id: BackendId) -> &dyn DynFileSystem {
         BackendId::BackendA => fs.backend_a.as_ref(),
         BackendId::BackendB => fs.backend_b.as_ref(),
     }
-}
-
-/// Check if a name is whited out for a specific backend.
-pub(crate) fn is_whited_out(
-    state: &DualState,
-    parent: u64,
-    name: &[u8],
-    hidden_backend: BackendId,
-) -> bool {
-    state.is_whited_out(parent, name, hidden_backend)
 }
 
 /// Check if a directory is opaque against a specific backend.
@@ -266,14 +258,11 @@ pub(crate) fn ensure_backend_presence(
     }
 
     let node = get_node(&fs.state, dir_guest_inode)?;
-    let state = node.state.read().unwrap();
-
-    match &*state {
+    match node.snapshot_state() {
         NodeState::Root { .. } | NodeState::MergedDir { .. } => Ok(()),
         NodeState::BackendA { .. } if target == BackendId::BackendA => Ok(()),
         NodeState::BackendB { .. } if target == BackendId::BackendB => Ok(()),
         NodeState::BackendA { .. } | NodeState::BackendB { .. } => {
-            drop(state);
             super::materialize::promote_directory_to_merged(fs, ctx, dir_guest_inode, target)
         }
         NodeState::Init => Err(platform::enotdir()),
@@ -291,24 +280,13 @@ pub(crate) fn ensure_alias_linked(
     parent: u64,
     name: &[u8],
 ) -> io::Result<()> {
-    // Verify the dentry exists.
-    let exists = state
-        .dentries
-        .read()
-        .unwrap()
-        .contains_key(&(parent, name.to_vec()));
-    if !exists {
+    // Verify the dentry exists without allocating.
+    if !state.dentries.contains(parent, name) {
         return Err(io::Error::from_raw_os_error(libc::ENOENT));
     }
 
     // Ensure alias_index includes this link (may have been deferred).
-    state
-        .alias_index
-        .write()
-        .unwrap()
-        .entry(guest_inode)
-        .or_default()
-        .insert((parent, name.to_vec()));
+    state.add_alias(guest_inode, parent, name);
 
     Ok(())
 }
@@ -322,22 +300,17 @@ pub(crate) fn mark_metadata_authority(state: &DualState, guest_inode: u64, targe
 
 /// Dentry lookup — returns an Entry if the name is already registered.
 fn dentry_lookup(fs: &DualFs, parent: u64, name: &[u8]) -> io::Result<Option<Entry>> {
-    let child_ino = {
-        let dentries = fs.state.dentries.read().unwrap();
-        match dentries.get(&(parent, name.to_vec())) {
-            Some(&ino) => ino,
-            None => return Ok(None),
-        }
+    let Some(target) = fs.state.dentries.get(parent, name) else {
+        return Ok(None);
     };
 
-    let node = get_node(&fs.state, child_ino)?;
-    node.lookup_refs.fetch_add(1, Ordering::Relaxed);
+    target.node.lookup_refs.fetch_add(1, Ordering::Relaxed);
 
-    // Get attrs from active backend.
-    let st = get_child_attrs(fs, &node, child_ino)?;
+    // Get attrs from active backend without acquiring `nodes` or per-node locks.
+    let st = get_child_attrs(fs, &target.node, target.ino)?;
 
     Ok(Some(Entry {
-        inode: child_ino,
+        inode: target.ino,
         generation: 0,
         attr: st,
         attr_flags: 0,
@@ -352,51 +325,22 @@ fn get_child_attrs(fs: &DualFs, node: &GuestNode, guest_inode: u64) -> io::Resul
         return Ok(init_binary::init_stat());
     }
 
-    let state = node.state.read().unwrap();
-    match &*state {
-        NodeState::Init => Ok(init_binary::init_stat()),
-        _ => {
-            let (backend_id, child_inode) = match &*state {
-                NodeState::Root { backend_a_root, .. } => (BackendId::BackendA, *backend_a_root),
-                NodeState::BackendA {
-                    backend_a_inode, ..
-                } => (BackendId::BackendA, *backend_a_inode),
-                NodeState::BackendB {
-                    backend_b_inode, ..
-                } => (BackendId::BackendB, *backend_b_inode),
-                NodeState::MergedDir {
-                    backend_a_inode, ..
-                } => {
-                    let md = node.metadata_backend.load(Ordering::Relaxed);
-                    if md == BackendId::BackendB {
-                        (
-                            BackendId::BackendB,
-                            state.backend_inode(BackendId::BackendB).unwrap(),
-                        )
-                    } else {
-                        (BackendId::BackendA, *backend_a_inode)
-                    }
-                }
-                NodeState::Init => unreachable!(),
-            };
-            drop(state);
-
-            let ctx = Context {
-                uid: 0,
-                gid: 0,
-                pid: 0,
-            };
-            let (mut st, _) = backend(fs, backend_id).getattr(ctx, child_inode, None)?;
-            st.st_ino = guest_inode;
-            Ok(st)
-        }
-    }
+    let (backend_id, child_inode) = node.resolve_active_backend();
+    let ctx = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+    let (mut st, _) = backend(fs, backend_id).getattr(ctx, child_inode, None)?;
+    st.st_ino = guest_inode;
+    Ok(st)
 }
 
 /// Execute merge lookup with precedence order.
 fn execute_merge_lookup(
     fs: &DualFs,
     ctx: Context,
+    parent_node: &GuestNode,
     parent: u64,
     name: &CStr,
     precedence: BackendChoice,
@@ -409,11 +353,17 @@ fn execute_merge_lookup(
         BackendChoice::BackendAFirst => (BackendId::BackendA, BackendId::BackendB),
     };
 
+    // Check whiteouts/opaque flags under one shard read guard without cloning Arc,
+    // and read both backend parent inodes lock-free from `parent_node`.
+    let (first_hidden, second_hidden) = fs
+        .state
+        .whiteouts
+        .dir_hidden_flags(parent, name_bytes, first_id, second_id);
+    let first_parent = parent_node.backend_inode(first_id);
+    let second_parent = parent_node.backend_inode(second_id);
+
     // Try preferred backend.
-    if !is_whited_out(&fs.state, parent, name_bytes, first_id)
-        && !is_opaque_against(&fs.state, parent, first_id)
-        && let Some(first_parent) = resolve_backend_inode(&fs.state, parent, first_id)
-    {
+    if !first_hidden && let Some(first_parent) = first_parent {
         let step = DispatchStep {
             backend: first_id,
             op: OpKind::Lookup,
@@ -465,13 +415,11 @@ fn execute_merge_lookup(
     }
 
     // Try other backend.
-    if is_whited_out(&fs.state, parent, name_bytes, second_id)
-        || is_opaque_against(&fs.state, parent, second_id)
-    {
+    if second_hidden {
         return Err(platform::enoent());
     }
 
-    if let Some(second_parent) = resolve_backend_inode(&fs.state, parent, second_id) {
+    if let Some(second_parent) = second_parent {
         let step = DispatchStep {
             backend: second_id,
             op: OpKind::Lookup,
@@ -583,49 +531,46 @@ pub(crate) fn register(
     // Check hardlink dedup.
     {
         let map = inode_map.read().unwrap();
-        if let Some(&guest_inode) = map.get(&child_entry.inode) {
-            let nodes = fs.state.nodes.read().unwrap();
-            if let Some(existing_node) = nodes.get(&guest_inode) {
-                existing_node.lookup_refs.fetch_add(1, Ordering::Relaxed);
+        if let Some(existing) = map.get(&child_entry.inode) {
+            let guest_inode = existing.ino;
+            let existing_node = Arc::clone(&existing.node);
+            drop(map);
 
-                // Record dentry and alias.
-                drop(nodes);
-                fs.state
-                    .dentries
-                    .write()
-                    .unwrap()
-                    .insert((parent, name.to_vec()), guest_inode);
-                fs.state
-                    .alias_index
-                    .write()
-                    .unwrap()
-                    .entry(guest_inode)
-                    .or_default()
-                    .insert((parent, name.to_vec()));
+            existing_node.lookup_refs.fetch_add(1, Ordering::Relaxed);
 
-                // Immediately forget the transient lookup ref.
-                backend(fs, source).forget(
-                    Context {
-                        uid: 0,
-                        gid: 0,
-                        pid: 0,
-                    },
-                    child_entry.inode,
-                    1,
-                );
+            // Record dentry and alias.
+            fs.state.dentries.insert(
+                parent,
+                name,
+                DentryTarget {
+                    ino: guest_inode,
+                    node: existing_node,
+                },
+            );
+            fs.state.add_alias(guest_inode, parent, name);
 
-                let mut st = child_entry.attr;
-                st.st_ino = guest_inode;
+            // Immediately forget the transient lookup ref.
+            backend(fs, source).forget(
+                Context {
+                    uid: 0,
+                    gid: 0,
+                    pid: 0,
+                },
+                child_entry.inode,
+                1,
+            );
 
-                return Ok(Entry {
-                    inode: guest_inode,
-                    generation: 0,
-                    attr: st,
-                    attr_flags: 0,
-                    attr_timeout: fs.cfg.attr_timeout,
-                    entry_timeout: fs.cfg.entry_timeout,
-                });
-            }
+            let mut st = child_entry.attr;
+            st.st_ino = guest_inode;
+
+            return Ok(Entry {
+                inode: guest_inode,
+                generation: 0,
+                attr: st,
+                attr_flags: 0,
+                attr_timeout: fs.cfg.attr_timeout,
+                entry_timeout: fs.cfg.entry_timeout,
+            });
         }
     }
 
@@ -633,45 +578,27 @@ pub(crate) fn register(
     let guest_inode = fs.state.next_inode.fetch_add(1, Ordering::Relaxed);
     let kind = FileKind::from_mode(platform::mode_u32(child_entry.attr.st_mode));
 
-    let node_state = match source {
-        BackendId::BackendA => NodeState::BackendA {
-            backend_a_inode: child_entry.inode,
-            former_backend_b_inode: None,
-        },
-        BackendId::BackendB => NodeState::BackendB {
-            backend_b_inode: child_entry.inode,
-            former_backend_a_inode: None,
-        },
-    };
-
-    let node = Arc::new(GuestNode {
+    let node = Arc::new(GuestNode::new_single_backend(
         guest_inode,
         kind,
-        lookup_refs: std::sync::atomic::AtomicU64::new(1),
-        anchor_parent: std::sync::atomic::AtomicU64::new(parent),
-        anchor_name: std::sync::RwLock::new(name.to_vec()),
-        metadata_backend: AtomicBackendId::new(source),
-        state: std::sync::RwLock::new(node_state),
-        copy_up_lock: Mutex::new(()),
-    });
+        1,
+        parent,
+        name.to_vec(),
+        source,
+        child_entry.inode,
+    ));
+    let target = DentryTarget {
+        ino: guest_inode,
+        node: Arc::clone(&node),
+    };
 
     fs.state.nodes.write().unwrap().insert(guest_inode, node);
     inode_map
         .write()
         .unwrap()
-        .insert(child_entry.inode, guest_inode);
-    fs.state
-        .dentries
-        .write()
-        .unwrap()
-        .insert((parent, name.to_vec()), guest_inode);
-    fs.state
-        .alias_index
-        .write()
-        .unwrap()
-        .entry(guest_inode)
-        .or_default()
-        .insert((parent, name.to_vec()));
+        .insert(child_entry.inode, target.clone());
+    fs.state.dentries.insert(parent, name, target);
+    fs.state.add_alias(guest_inode, parent, name);
 
     // hooks.after_commit
     notify_observers(&fs.hooks, |h| {
@@ -711,7 +638,7 @@ pub(crate) fn auto_register_readdir(
     guest_parent: u64,
     anchor_parent_inode: u64,
     source: BackendId,
-) -> Option<u64> {
+) -> Option<DentryTarget> {
     // Skip internal staging directory.
     if guest_parent == ROOT_INODE && name == STAGING_DIR_NAME {
         return None;
@@ -722,8 +649,8 @@ pub(crate) fn auto_register_readdir(
     // Already known?
     {
         let map = inode_map.read().unwrap();
-        if let Some(&guest_ino) = map.get(&backend_inode) {
-            return Some(guest_ino);
+        if let Some(existing) = map.get(&backend_inode) {
+            return Some(existing.clone());
         }
     }
 
@@ -740,48 +667,37 @@ pub(crate) fn auto_register_readdir(
     let guest_ino = fs.state.next_inode.fetch_add(1, Ordering::Relaxed);
     let kind = FileKind::from_dtype(dtype);
 
-    let node_state = match source {
-        BackendId::BackendA => NodeState::BackendA {
-            backend_a_inode: backend_inode,
-            former_backend_b_inode: None,
-        },
-        BackendId::BackendB => NodeState::BackendB {
-            backend_b_inode: backend_inode,
-            former_backend_a_inode: None,
-        },
+    let node = Arc::new(GuestNode::new_single_backend(
+        guest_ino,
+        kind,
+        0,
+        guest_parent,
+        name.to_vec(),
+        source,
+        backend_inode,
+    ));
+    let target = DentryTarget {
+        ino: guest_ino,
+        node: Arc::clone(&node),
     };
 
-    let node = Arc::new(GuestNode {
-        guest_inode: guest_ino,
-        kind,
-        lookup_refs: std::sync::atomic::AtomicU64::new(0),
-        anchor_parent: std::sync::atomic::AtomicU64::new(guest_parent),
-        anchor_name: std::sync::RwLock::new(name.to_vec()),
-        metadata_backend: AtomicBackendId::new(source),
-        state: std::sync::RwLock::new(node_state),
-        copy_up_lock: Mutex::new(()),
-    });
-
     fs.state.nodes.write().unwrap().insert(guest_ino, node);
-    inode_map.write().unwrap().insert(backend_inode, guest_ino);
-    fs.state
-        .dentries
+    inode_map
         .write()
         .unwrap()
-        .insert((guest_parent, name.to_vec()), guest_ino);
-    fs.state
-        .alias_index
-        .write()
-        .unwrap()
-        .entry(guest_ino)
-        .or_default()
-        .insert((guest_parent, name.to_vec()));
+        .insert(backend_inode, target.clone());
+    fs.state.dentries.insert(guest_parent, name, target.clone());
+    fs.state.add_alias(guest_ino, guest_parent, name);
 
-    Some(guest_ino)
+    Some(target)
 }
 
 /// Forget one guest inode ref-count, evicting if appropriate.
 fn forget_one(fs: &DualFs, ino: u64, count: u64) {
+    if ino == ROOT_INODE {
+        return;
+    }
+
     let node = match fs.state.nodes.read().unwrap().get(&ino).cloned() {
         Some(n) => n,
         None => return,
@@ -812,31 +728,26 @@ fn forget_one(fs: &DualFs, ino: u64, count: u64) {
 
         if aliases_empty {
             // Evict: release retained child pins.
-            let state = node.state.read().unwrap();
-            match &*state {
+            match node.snapshot_state() {
                 NodeState::BackendA {
                     backend_a_inode,
                     former_backend_b_inode,
                 } => {
-                    let ba_ino = *backend_a_inode;
-                    let former = *former_backend_b_inode;
-                    drop(state);
-
                     fs.backend_a.forget(
                         Context {
                             uid: 0,
                             gid: 0,
                             pid: 0,
                         },
-                        ba_ino,
+                        backend_a_inode,
                         1,
                     );
                     fs.state
                         .backend_a_inode_map
                         .write()
                         .unwrap()
-                        .remove(&ba_ino);
-                    if let Some(sec_ino) = former {
+                        .remove(&backend_a_inode);
+                    if let Some(sec_ino) = former_backend_b_inode {
                         fs.state
                             .backend_b_inode_map
                             .write()
@@ -848,25 +759,21 @@ fn forget_one(fs: &DualFs, ino: u64, count: u64) {
                     backend_b_inode,
                     former_backend_a_inode,
                 } => {
-                    let bb_ino = *backend_b_inode;
-                    let former = *former_backend_a_inode;
-                    drop(state);
-
                     fs.backend_b.forget(
                         Context {
                             uid: 0,
                             gid: 0,
                             pid: 0,
                         },
-                        bb_ino,
+                        backend_b_inode,
                         1,
                     );
                     fs.state
                         .backend_b_inode_map
                         .write()
                         .unwrap()
-                        .remove(&bb_ino);
-                    if let Some(pri_ino) = former {
+                        .remove(&backend_b_inode);
+                    if let Some(pri_ino) = former_backend_a_inode {
                         fs.state
                             .backend_a_inode_map
                             .write()
@@ -878,41 +785,36 @@ fn forget_one(fs: &DualFs, ino: u64, count: u64) {
                     backend_a_inode,
                     backend_b_inode,
                 } => {
-                    let ba_ino = *backend_a_inode;
-                    let bb_ino = *backend_b_inode;
-                    drop(state);
-
                     fs.backend_a.forget(
                         Context {
                             uid: 0,
                             gid: 0,
                             pid: 0,
                         },
-                        ba_ino,
+                        backend_a_inode,
                         1,
                     );
                     fs.state
                         .backend_a_inode_map
                         .write()
                         .unwrap()
-                        .remove(&ba_ino);
+                        .remove(&backend_a_inode);
                     fs.backend_b.forget(
                         Context {
                             uid: 0,
                             gid: 0,
                             pid: 0,
                         },
-                        bb_ino,
+                        backend_b_inode,
                         1,
                     );
                     fs.state
                         .backend_b_inode_map
                         .write()
                         .unwrap()
-                        .remove(&bb_ino);
+                        .remove(&backend_b_inode);
                 }
                 NodeState::Root { .. } | NodeState::Init => {
-                    drop(state);
                     // Root and Init are never evicted.
                     return;
                 }

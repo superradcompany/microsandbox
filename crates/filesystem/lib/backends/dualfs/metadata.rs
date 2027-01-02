@@ -41,7 +41,7 @@ pub(crate) fn do_getattr(
         req: RequestCtx {
             op: OpKind::Getattr,
             guest_inode: ino,
-            node_state: node.state.read().unwrap().clone(),
+            node_state: node.snapshot_state(),
             file_kind: node.kind,
             flags: 0,
             name: Vec::new(),
@@ -104,7 +104,7 @@ pub(crate) fn do_setattr(
 
     let node = get_node(&fs.state, ino)?;
 
-    let node_state = node.state.read().unwrap().clone();
+    let node_state = node.snapshot_state();
     let mut hook_ctx = HookCtx {
         req: RequestCtx {
             op: OpKind::Setattr,
@@ -161,7 +161,7 @@ pub(crate) fn do_setattr(
     let target = plan.target_backend().unwrap_or(BackendId::BackendA);
 
     // Materialize if needed.
-    let current_backend = node.state.read().unwrap().current_backend();
+    let current_backend = node.current_backend();
     if let Some(current) = current_backend
         && current != target
     {
@@ -169,8 +169,7 @@ pub(crate) fn do_setattr(
     }
 
     // Dispatch setattr.
-    let target_inode = super::lookup::resolve_backend_inode(&fs.state, ino, target)
-        .ok_or_else(platform::einval)?;
+    let target_inode = node.backend_inode(target).ok_or_else(platform::einval)?;
 
     let step = DispatchStep {
         backend: target,
@@ -217,7 +216,7 @@ pub(crate) fn do_access(fs: &DualFs, ctx: Context, ino: u64, mask: u32) -> io::R
         req: RequestCtx {
             op: OpKind::Access,
             guest_inode: ino,
-            node_state: node.state.read().unwrap().clone(),
+            node_state: node.snapshot_state(),
             file_kind: node.kind,
             flags: mask,
             name: Vec::new(),

@@ -193,3 +193,113 @@ fn test_concurrent_policy_plan() {
         "filesystem should be functional after concurrent plans"
     );
 }
+
+#[test]
+fn test_concurrent_cross_shard_rename_exchange() {
+    let sb = DualFsTestSandbox::new();
+    // Create 4 pairs of directories where each pair hashes to two distinct dentry shards (mod 64).
+    let mut pairs = Vec::with_capacity(4);
+    let mut next_id = 0u32;
+    for _ in 0..4 {
+        let dir_a = sb.fuse_mkdir_root(&format!("exch_a_{next_id}")).unwrap();
+        next_id += 1;
+        let mut dir_b = sb.fuse_mkdir_root(&format!("exch_b_{next_id}")).unwrap();
+        next_id += 1;
+        while (dir_b.inode & 63) == (dir_a.inode & 63) {
+            dir_b = sb.fuse_mkdir_root(&format!("exch_b_{next_id}")).unwrap();
+            next_id += 1;
+        }
+        let (fa, _) = sb.fuse_create(dir_a.inode, "left", 0o644).unwrap();
+        let (fb, _) = sb.fuse_create(dir_b.inode, "right", 0o644).unwrap();
+        pairs.push((dir_a.inode, dir_b.inode, fa.inode, fb.inode));
+    }
+
+    let fs = &sb.fs;
+    let left = DualFsTestSandbox::cstr("left");
+    let right = DualFsTestSandbox::cstr("right");
+    let left = &left;
+    let right = &right;
+
+    // 4 threads concurrently run 64 RENAME_EXCHANGE ops on disjoint cross-shard pairs.
+    std::thread::scope(|s| {
+        for &(dir_a, dir_b, _, _) in &pairs {
+            s.spawn(move || {
+                for _ in 0..64 {
+                    fs.rename(
+                        DualFsTestSandbox::ctx(),
+                        dir_a,
+                        left,
+                        dir_b,
+                        right,
+                        2, // RENAME_EXCHANGE
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+
+    // Even number of swaps (64) restores each inode to its original directory.
+    for (dir_a, dir_b, ino_a, ino_b) in pairs {
+        assert_eq!(sb.lookup(dir_a, "left").unwrap().inode, ino_a);
+        assert_eq!(sb.lookup(dir_b, "right").unwrap().inode, ino_b);
+    }
+}
+
+#[test]
+fn test_concurrent_warm_readdir_for_each_shared_handle() {
+    let sb = DualFsTestSandbox::new();
+    for i in 0..32 {
+        sb.create_file_with_content(ROOT_INODE, &format!("warm_{i:02}.txt"), b"x")
+            .unwrap();
+    }
+
+    let handle = sb.fuse_opendir(ROOT_INODE).unwrap();
+    // Warm snapshot once.
+    let mut expected = Vec::new();
+    sb.fs
+        .readdir_for_each(
+            DualFsTestSandbox::ctx(),
+            ROOT_INODE,
+            handle,
+            65536,
+            0,
+            &mut |de| {
+                expected.push((de.ino, de.offset, de.name.to_vec()));
+                Ok(1)
+            },
+        )
+        .unwrap();
+    assert!(expected.len() >= 34); // ., .., init.krun + 32 files
+
+    let fs = &sb.fs;
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let expected = &expected;
+            s.spawn(move || {
+                let start_offset = (t * 8) as u64;
+                for _ in 0..100 {
+                    let mut got = Vec::new();
+                    fs.readdir_for_each(
+                        DualFsTestSandbox::ctx(),
+                        ROOT_INODE,
+                        handle,
+                        65536,
+                        start_offset,
+                        &mut |de| {
+                            got.push((de.ino, de.offset, de.name.to_vec()));
+                            Ok(1)
+                        },
+                    )
+                    .unwrap();
+                    let skip = (start_offset as usize).min(expected.len());
+                    assert_eq!(got.as_slice(), &expected[skip..]);
+                }
+            });
+        }
+    });
+
+    sb.fs
+        .releasedir(DualFsTestSandbox::ctx(), ROOT_INODE, 0, handle)
+        .unwrap();
+}

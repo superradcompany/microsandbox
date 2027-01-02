@@ -71,7 +71,7 @@ pub(crate) fn do_setxattr(
     let req = RequestCtx {
         op: OpKind::Setxattr,
         guest_inode: ino,
-        node_state: node.state.read().unwrap().clone(),
+        node_state: node.snapshot_state(),
         file_kind: node.kind,
         flags,
         name: Vec::new(),
@@ -81,14 +81,15 @@ pub(crate) fn do_setxattr(
     let target = plan.target_backend().unwrap_or(BackendId::BackendA);
 
     // Materialize if needed.
-    let current_backend = node.state.read().unwrap().current_backend();
+    let current_backend = node.current_backend();
     if let Some(current) = current_backend
         && current != target
     {
         super::materialize::do_materialize(fs, ctx, ino, current, target)?;
     }
 
-    let target_inode = super::lookup::resolve_backend_inode(&fs.state, ino, target)
+    let target_inode = node
+        .backend_inode(target)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 
     backend(fs, target).setxattr(ctx, target_inode, name, value, flags)?;
@@ -109,7 +110,7 @@ pub(crate) fn do_removexattr(fs: &DualFs, ctx: Context, ino: u64, name: &CStr) -
     let req = RequestCtx {
         op: OpKind::Removexattr,
         guest_inode: ino,
-        node_state: node.state.read().unwrap().clone(),
+        node_state: node.snapshot_state(),
         file_kind: node.kind,
         flags: 0,
         name: Vec::new(),
@@ -119,14 +120,15 @@ pub(crate) fn do_removexattr(fs: &DualFs, ctx: Context, ino: u64, name: &CStr) -
     let target = plan.target_backend().unwrap_or(BackendId::BackendA);
 
     // Materialize if needed.
-    let current_backend = node.state.read().unwrap().current_backend();
+    let current_backend = node.current_backend();
     if let Some(current) = current_backend
         && current != target
     {
         super::materialize::do_materialize(fs, ctx, ino, current, target)?;
     }
 
-    let target_inode = super::lookup::resolve_backend_inode(&fs.state, ino, target)
+    let target_inode = node
+        .backend_inode(target)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
 
     backend(fs, target).removexattr(ctx, target_inode, name)?;

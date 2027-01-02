@@ -27,16 +27,13 @@ use std::{
     ffi::CStr,
     fs::File,
     io,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use hooks::DualDispatchHook;
 use policy::DualDispatchPolicy;
-use types::{AtomicBackendId, BackendId, DualState, FileKind, GuestNode, NodeState, ROOT_INODE};
+use types::{BackendId, DualState, GuestNode, ROOT_INODE};
 
 use crate::{
     AddDirEntry, AddDirEntryPlus, Context, DirEntry, DynFileSystem, Entry, Extensions, FsOptions,
@@ -191,19 +188,8 @@ impl DynFileSystem for DualFs {
 
         // Register root node: root always has both backends.
         // Backend_a root = 1, backend_b root = 1 (FUSE convention).
-        let root_node = Arc::new(GuestNode {
-            guest_inode: ROOT_INODE,
-            kind: FileKind::Directory,
-            lookup_refs: AtomicU64::new(u64::MAX / 2),
-            anchor_parent: AtomicU64::new(ROOT_INODE),
-            anchor_name: std::sync::RwLock::new(Vec::new()),
-            metadata_backend: AtomicBackendId::new(BackendId::BackendA),
-            state: std::sync::RwLock::new(NodeState::Root {
-                backend_a_root: 1,
-                backend_b_root: 1,
-            }),
-            copy_up_lock: Mutex::new(()),
-        });
+        let root_node = Arc::new(GuestNode::new_root(1, 1));
+        self.state.root_node.set(Arc::clone(&root_node)).ok();
         self.state
             .nodes
             .write()
@@ -211,16 +197,7 @@ impl DynFileSystem for DualFs {
             .insert(ROOT_INODE, root_node);
 
         // Register init node.
-        let init_node = Arc::new(GuestNode {
-            guest_inode: init_binary::INIT_INODE,
-            kind: FileKind::RegularFile,
-            lookup_refs: AtomicU64::new(u64::MAX / 2),
-            anchor_parent: AtomicU64::new(ROOT_INODE),
-            anchor_name: std::sync::RwLock::new(init_binary::INIT_FILENAME.to_vec()),
-            metadata_backend: AtomicBackendId::new(BackendId::BackendA),
-            state: std::sync::RwLock::new(NodeState::Init),
-            copy_up_lock: Mutex::new(()),
-        });
+        let init_node = Arc::new(GuestNode::new_init(init_binary::INIT_FILENAME.to_vec()));
         self.state
             .nodes
             .write()
@@ -231,8 +208,8 @@ impl DynFileSystem for DualFs {
     }
 
     fn destroy(&self) {
-        self.state.file_handles.write().unwrap().clear();
-        self.state.dir_handles.write().unwrap().clear();
+        self.state.file_handles.clear();
+        self.state.dir_handles.clear();
         self.backend_a.destroy();
         self.backend_b.destroy();
     }
