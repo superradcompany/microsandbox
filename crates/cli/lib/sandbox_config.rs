@@ -20,7 +20,7 @@ use microsandbox::sandbox::{
     DnsConfigPatch, HttpConfigPatch, NetworkPolicy, NetworkProfile, NetworkSpecPatch,
     SecretsConfigPatch, TlsConfigPatch,
 };
-use microsandbox::{SandboxConfig, SandboxConfigPatch};
+use microsandbox::{SandboxConfig, SandboxConfigPatch, VolumeKind};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
@@ -279,6 +279,9 @@ struct MountObject {
     disk: Option<PathBuf>,
     target: Option<String>,
     create: Option<NamedCreateInput>,
+    kind: Option<VolumeKindInput>,
+    size: Option<String>,
+    quota: Option<String>,
     format: Option<DiskFormatInput>,
     fstype: Option<String>,
     readonly: Option<bool>,
@@ -303,6 +306,13 @@ enum NamedCreateInput {
     Existing,
     Create,
     EnsureExists,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum VolumeKindInput {
+    Dir,
+    Disk,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -744,6 +754,15 @@ impl From<DiskFormatInput> for DiskImageFormat {
             DiskFormatInput::Qcow2 => Self::Qcow2,
             DiskFormatInput::Raw => Self::Raw,
             DiskFormatInput::Vmdk => Self::Vmdk,
+        }
+    }
+}
+
+impl From<VolumeKindInput> for VolumeKind {
+    fn from(value: VolumeKindInput) -> Self {
+        match value {
+            VolumeKindInput::Dir => Self::Directory,
+            VolumeKindInput::Disk => Self::Disk,
         }
     }
 }
@@ -1782,6 +1801,7 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     if object.create.is_some() && object.named.is_none() {
         anyhow::bail!("mount.create is only valid for a named mount");
     }
+    validate_named_volume_storage(object)?;
     if (object.format.is_some() || object.fstype.is_some()) && object.disk.is_none() {
         anyhow::bail!("mount.format and mount.fstype are only valid for a disk mount");
     }
@@ -1806,6 +1826,16 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
         .and_then(|tmpfs| tmpfs.size.as_deref())
         .map(|size| parse_size("mount.tmpfs.size", size))
         .transpose()?;
+    let volume_size = object
+        .size
+        .as_deref()
+        .map(|size| parse_size("mount.size", size))
+        .transpose()?;
+    let volume_quota = object
+        .quota
+        .as_deref()
+        .map(|quota| parse_size("mount.quota", quota))
+        .transpose()?;
     let object = object.clone();
     let mut mount = MountBuilder::new(target);
     if let Some(path) = object.bind {
@@ -1815,11 +1845,26 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
         );
         mount = mount.bind(path);
     } else if let Some(name) = object.named {
-        mount = match object.create.unwrap_or(NamedCreateInput::Existing) {
-            NamedCreateInput::Existing => mount.named(name),
-            NamedCreateInput::Create => mount.named_with(name, |value| value.create()),
-            NamedCreateInput::EnsureExists => mount.named_with(name, |value| value.ensure_exists()),
-        };
+        mount = mount.named_with(name, |mut volume| {
+            volume = match object.create.unwrap_or(NamedCreateInput::Existing) {
+                NamedCreateInput::Existing => volume.existing(),
+                NamedCreateInput::Create => volume.create(),
+                NamedCreateInput::EnsureExists => volume.ensure_exists(),
+            };
+            if let Some(kind) = object.kind {
+                volume = match kind.into() {
+                    VolumeKind::Directory => volume.directory(),
+                    VolumeKind::Disk => volume.disk(),
+                };
+            }
+            if let Some(size) = volume_size {
+                volume = volume.size(size);
+            }
+            if let Some(quota) = volume_quota {
+                volume = volume.quota(quota);
+            }
+            volume
+        });
     } else if object.tmpfs.is_some() {
         mount = mount.tmpfs();
         if let Some(size) = tmpfs_size {
@@ -1857,6 +1902,48 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
         mount = mount.owner(uid, gid);
     }
     mount.build().map_err(Into::into)
+}
+
+/// Reject storage options that the volume could not honor.
+///
+/// The SDK drops creation settings for an existing-only mount, so they must fail here instead of
+/// being ignored.
+fn validate_named_volume_storage(object: &MountObject) -> anyhow::Result<()> {
+    let has_storage_options =
+        object.kind.is_some() || object.size.is_some() || object.quota.is_some();
+    if has_storage_options && object.named.is_none() {
+        anyhow::bail!("mount.kind, mount.size, and mount.quota are only valid for a named mount");
+    }
+    if has_storage_options && matches!(object.create, None | Some(NamedCreateInput::Existing)) {
+        anyhow::bail!(
+            "mount.kind, mount.size, and mount.quota require mount.create to be `create` or `ensure-exists`"
+        );
+    }
+
+    if !matches!(object.kind, Some(VolumeKindInput::Disk)) {
+        if object.size.is_some() {
+            anyhow::bail!("mount.size requires mount.kind to be `disk`");
+        }
+        return Ok(());
+    }
+
+    if object.size.is_none() {
+        anyhow::bail!("mount.kind `disk` requires mount.size");
+    }
+    if object.quota.is_some() {
+        anyhow::bail!("mount.kind `disk` does not support mount.quota");
+    }
+    if object.stat_virtualization.is_some()
+        || object.host_permissions.is_some()
+        || object.uid.is_some()
+        || object.gid.is_some()
+    {
+        anyhow::bail!(
+            "mount.kind `disk` does not support mount.stat_virtualization, mount.host_permissions, or mount.uid/gid"
+        );
+    }
+
+    Ok(())
 }
 
 fn materialize_patch_files(
@@ -2313,6 +2400,7 @@ mod tests {
     #[cfg(feature = "net")]
     use std::env;
 
+    use microsandbox::sandbox::NamedVolumeMode;
     #[cfg(feature = "net")]
     use microsandbox_types::{HostPattern, SandboxSpec, SecretSource};
 
@@ -3431,6 +3519,108 @@ mounts:
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("only valid for bind or named mounts"));
+    }
+
+    #[test]
+    fn yaml_named_mounts_accept_creation_storage_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(
+            dir.path(),
+            "volumes.yaml",
+            r#"
+image: alpine
+mounts:
+  - named: docker-data
+    target: "/var/lib/docker"
+    create: ensure-exists
+    kind: disk
+    size: "20G"
+  - named: cache
+    target: "/cache"
+    create: create
+    kind: dir
+    quota: "64M"
+"#,
+        );
+        let mounts = load_root(&config).unwrap().mounts.unwrap();
+
+        let VolumeMount::Named {
+            create: Some(disk), ..
+        } = materialize_mount(&mounts[0]).unwrap()
+        else {
+            panic!("expected a named mount with creation settings");
+        };
+        assert_eq!(disk.mode(), NamedVolumeMode::EnsureExists);
+        assert_eq!(disk.kind(), VolumeKind::Disk);
+        assert_eq!(disk.capacity_mib(), Some(20 * 1024));
+        assert_eq!(disk.quota_mib(), None);
+
+        let VolumeMount::Named {
+            create: Some(directory),
+            ..
+        } = materialize_mount(&mounts[1]).unwrap()
+        else {
+            panic!("expected a named mount with creation settings");
+        };
+        assert_eq!(directory.mode(), NamedVolumeMode::Create);
+        assert_eq!(directory.kind(), VolumeKind::Directory);
+        assert_eq!(directory.capacity_mib(), None);
+        assert_eq!(directory.quota_mib(), Some(64));
+    }
+
+    #[test]
+    fn yaml_mounts_reject_storage_options_that_cannot_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "bind: ./data\n    kind: dir",
+                "only valid for a named mount",
+            ),
+            ("tmpfs: {}\n    size: 1G", "only valid for a named mount"),
+            (
+                "named: data\n    kind: disk\n    size: 1G",
+                "require mount.create",
+            ),
+            (
+                "named: data\n    create: existing\n    quota: 1G",
+                "require mount.create",
+            ),
+            (
+                "named: data\n    create: ensure-exists\n    size: 1G",
+                "mount.size requires mount.kind",
+            ),
+            (
+                "named: data\n    create: ensure-exists\n    kind: disk",
+                "requires mount.size",
+            ),
+            (
+                "named: data\n    create: ensure-exists\n    kind: disk\n    size: 1G\n    quota: 1G",
+                "does not support mount.quota",
+            ),
+            (
+                "named: data\n    create: ensure-exists\n    kind: disk\n    size: 1G\n    host_permissions: mirror",
+                "does not support mount.stat_virtualization",
+            ),
+            (
+                "named: data\n    create: ensure-exists\n    kind: disk\n    size: lots",
+                "mount.size",
+            ),
+        ];
+
+        for (index, (mount, expected)) in cases.into_iter().enumerate() {
+            let config = write_config(
+                dir.path(),
+                &format!("invalid-{index}.yaml"),
+                &format!("image: alpine\nmounts:\n  - {mount}\n    target: /data\n"),
+            );
+
+            let error =
+                resolve(&SandboxConfigSources::default().source(SandboxConfigKind::Root, config))
+                    .unwrap_err()
+                    .to_string();
+
+            assert!(error.contains(expected), "{mount:?}: {error}");
+        }
     }
 
     #[test]
