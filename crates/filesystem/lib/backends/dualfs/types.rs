@@ -760,11 +760,32 @@ impl GuestNode {
     /// Resolve the active backend and child inode for read-only dispatch without locking.
     #[inline]
     pub(crate) fn resolve_active_backend(&self) -> (BackendId, u64) {
+        let (backend, inode) = match self.state_kind.load(Ordering::Acquire) {
+            STATE_BACKEND_A => (BackendId::BackendA, self.backend_a.load(Ordering::Acquire)),
+            STATE_BACKEND_B => (BackendId::BackendB, self.backend_b.load(Ordering::Acquire)),
+            STATE_ROOT | STATE_MERGED_DIR => {
+                if self.metadata_backend.load(Ordering::Acquire) == BackendId::BackendB {
+                    (BackendId::BackendB, self.backend_b.load(Ordering::Acquire))
+                } else {
+                    (BackendId::BackendA, self.backend_a.load(Ordering::Acquire))
+                }
+            }
+            _ => unreachable!("INIT_INODE handled by caller"),
+        };
+        if inode != 0 {
+            return (backend, inode);
+        }
+        self.resolve_active_backend_slow()
+    }
+
+    #[cold]
+    fn resolve_active_backend_slow(&self) -> (BackendId, u64) {
+        let _lock = self.copy_up_lock.lock().unwrap();
         match self.state_kind.load(Ordering::Acquire) {
             STATE_BACKEND_A => (BackendId::BackendA, self.backend_a.load(Ordering::Relaxed)),
             STATE_BACKEND_B => (BackendId::BackendB, self.backend_b.load(Ordering::Relaxed)),
             STATE_ROOT | STATE_MERGED_DIR => {
-                if self.metadata_backend.load(Ordering::Relaxed) == BackendId::BackendB {
+                if self.metadata_backend.load(Ordering::Acquire) == BackendId::BackendB {
                     (BackendId::BackendB, self.backend_b.load(Ordering::Relaxed))
                 } else {
                     (BackendId::BackendA, self.backend_a.load(Ordering::Relaxed))
@@ -809,6 +830,55 @@ impl GuestNode {
     pub(crate) fn snapshot_state(&self) -> NodeState {
         match self.state_kind.load(Ordering::Acquire) {
             STATE_ROOT => NodeState::Root {
+                backend_a_root: self.backend_a.load(Ordering::Acquire),
+                backend_b_root: self.backend_b.load(Ordering::Acquire),
+            },
+            STATE_BACKEND_A => {
+                let backend_a_inode = self.backend_a.load(Ordering::Acquire);
+                if backend_a_inode == 0 {
+                    return self.snapshot_state_slow();
+                }
+                NodeState::BackendA {
+                    backend_a_inode,
+                    former_backend_b_inode: {
+                        let v = self.former_backend_b.load(Ordering::Relaxed);
+                        (v != 0).then_some(v)
+                    },
+                }
+            }
+            STATE_BACKEND_B => {
+                let backend_b_inode = self.backend_b.load(Ordering::Acquire);
+                if backend_b_inode == 0 {
+                    return self.snapshot_state_slow();
+                }
+                NodeState::BackendB {
+                    backend_b_inode,
+                    former_backend_a_inode: {
+                        let v = self.former_backend_a.load(Ordering::Relaxed);
+                        (v != 0).then_some(v)
+                    },
+                }
+            }
+            STATE_MERGED_DIR => {
+                let backend_a_inode = self.backend_a.load(Ordering::Acquire);
+                let backend_b_inode = self.backend_b.load(Ordering::Acquire);
+                if backend_a_inode == 0 || backend_b_inode == 0 {
+                    return self.snapshot_state_slow();
+                }
+                NodeState::MergedDir {
+                    backend_a_inode,
+                    backend_b_inode,
+                }
+            }
+            _ => NodeState::Init,
+        }
+    }
+
+    #[cold]
+    fn snapshot_state_slow(&self) -> NodeState {
+        let _lock = self.copy_up_lock.lock().unwrap();
+        match self.state_kind.load(Ordering::Acquire) {
+            STATE_ROOT => NodeState::Root {
                 backend_a_root: self.backend_a.load(Ordering::Relaxed),
                 backend_b_root: self.backend_b.load(Ordering::Relaxed),
             },
@@ -842,22 +912,27 @@ impl GuestNode {
         target: BackendId,
         target_inode: u64,
     ) {
+        // Publish the new backend slot and metadata authority before exposing the new
+        // `state_kind`, and clear the old backend slot last. Concurrent readers that
+        // observed the previous `state_kind` and then read `0` from the cleared slot
+        // fall back to `copy_up_lock` and observe the published target state.
         match (source, target) {
             (BackendId::BackendB, BackendId::BackendA) => {
                 self.former_backend_b.store(source_inode, Ordering::Relaxed);
                 self.backend_a.store(target_inode, Ordering::Release);
-                self.backend_b.store(0, Ordering::Release);
+                self.metadata_backend.store(target, Ordering::Release);
                 self.state_kind.store(STATE_BACKEND_A, Ordering::Release);
+                self.backend_b.store(0, Ordering::Release);
             }
             (BackendId::BackendA, BackendId::BackendB) => {
                 self.former_backend_a.store(source_inode, Ordering::Relaxed);
                 self.backend_b.store(target_inode, Ordering::Release);
-                self.backend_a.store(0, Ordering::Release);
+                self.metadata_backend.store(target, Ordering::Release);
                 self.state_kind.store(STATE_BACKEND_B, Ordering::Release);
+                self.backend_a.store(0, Ordering::Release);
             }
             _ => unreachable!("materialization requires opposite backends"),
         }
-        self.metadata_backend.store(target, Ordering::Relaxed);
     }
 
     /// Promote a single-backend directory to a merged directory (caller holds `copy_up_lock`).
@@ -879,8 +954,8 @@ impl GuestNode {
             }
             _ => unreachable!("promotion requires opposite backends"),
         }
+        self.metadata_backend.store(target, Ordering::Release);
         self.state_kind.store(STATE_MERGED_DIR, Ordering::Release);
-        self.metadata_backend.store(target, Ordering::Relaxed);
     }
 }
 

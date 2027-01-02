@@ -247,6 +247,56 @@ fn test_concurrent_cross_shard_rename_exchange() {
 }
 
 #[test]
+fn test_concurrent_reads_during_copy_up_transition() {
+    use super::super::types::{BackendId, FileKind, GuestNode, NodeState};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let node = GuestNode::new_single_backend(
+        42,
+        FileKind::RegularFile,
+        1,
+        ROOT_INODE,
+        b"raced.bin".to_vec(),
+        BackendId::BackendB,
+        77,
+    );
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let node = &node;
+        let done = &done;
+        for _ in 0..4 {
+            s.spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let (_, ino) = node.resolve_active_backend();
+                    assert_ne!(ino, 0, "concurrent reader observed zeroed child inode");
+                    match node.snapshot_state() {
+                        NodeState::BackendB {
+                            backend_b_inode, ..
+                        } => assert_ne!(backend_b_inode, 0),
+                        NodeState::BackendA {
+                            backend_a_inode, ..
+                        } => assert_ne!(backend_a_inode, 0),
+                        other => panic!("unexpected node state during copy-up: {other:?}"),
+                    }
+                }
+            });
+        }
+
+        let _guard = node.copy_up_lock.lock().unwrap();
+        for i in 0..2_000u64 {
+            node.transition_to_backend(BackendId::BackendB, 77, BackendId::BackendA, 100 + i);
+            node.transition_to_backend(BackendId::BackendA, 100 + i, BackendId::BackendB, 200 + i);
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let (backend, ino) = node.resolve_active_backend();
+    assert_eq!(backend, BackendId::BackendB);
+    assert_ne!(ino, 0);
+}
+
+#[test]
 fn test_concurrent_warm_readdir_for_each_shared_handle() {
     let sb = DualFsTestSandbox::new();
     for i in 0..32 {

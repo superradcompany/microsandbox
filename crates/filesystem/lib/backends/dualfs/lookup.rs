@@ -294,7 +294,7 @@ pub(crate) fn ensure_alias_linked(
 /// Mark metadata authority on a node.
 pub(crate) fn mark_metadata_authority(state: &DualState, guest_inode: u64, target: BackendId) {
     if let Some(node) = state.nodes.read().unwrap().get(&guest_inode) {
-        node.metadata_backend.store(target, Ordering::Relaxed);
+        node.metadata_backend.store(target, Ordering::Release);
     }
 }
 
