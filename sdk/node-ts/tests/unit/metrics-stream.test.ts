@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MissedRotationError } from "../../dist/errors.js";
 import { FsReadStream } from "../../dist/fs.js";
 import { VolumeFsReadStream } from "../../dist/volume-fs.js";
 import { LogStream } from "../../dist/logs.js";
@@ -71,6 +72,50 @@ describe("MetricsStream disposal", () => {
     const recv = vi.fn().mockResolvedValue(null);
     const stream = new MetricsStream({ recv } as never);
     expect((await stream[Symbol.asyncIterator]().next()).done).toBe(true);
+    expect(await stream.recv()).toBeNull();
+    expect(recv).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("LogStream lifecycle", () => {
+  it("shares EOF from recv() with paused and new iterators", async () => {
+    const recv = vi.fn().mockResolvedValue(null).mockResolvedValueOnce({
+      timestampMs: 1000, source: "stdout", sessionId: null, data: Buffer.from("hello"), cursor: "first",
+    });
+    const stream = new LogStream({ recv } as never);
+    const iterator = stream[Symbol.asyncIterator]();
+
+    expect(await iterator.next()).toMatchObject({ done: false, value: { cursor: "first" } });
+    expect(await stream.recv()).toBeNull();
+    expect((await iterator.next()).done).toBe(true);
+    expect((await stream[Symbol.asyncIterator]().next()).done).toBe(true);
+    expect(await stream.recv()).toBeNull();
+    expect(recv).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])("preserves a pending iterator failure during disposal (tagged=%s)", async tagged => {
+    let reject!: (reason: Error) => void;
+    const recv = vi.fn().mockResolvedValue(null).mockReturnValueOnce(
+      new Promise<never>((_, fail) => { reject = fail; }),
+    );
+    const stream = new LogStream({ recv } as never);
+    const iterator = stream[Symbol.asyncIterator]();
+    const pending = iterator.next().catch(error => error);
+    const queued = iterator.next();
+
+    await stream[Symbol.asyncDispose]();
+    const failure = new Error(tagged ? "[MissedRotation] [Runtime] read failed" : "read failed");
+    reject(failure);
+
+    const received = await pending;
+    if (tagged) {
+      expect(received).toBeInstanceOf(MissedRotationError);
+      expect(received.message).toBe("[Runtime] read failed");
+      expect(received.cause).toBe(failure);
+    } else {
+      expect(received).toBe(failure);
+    }
+    expect((await queued).done).toBe(true);
     expect(await stream.recv()).toBeNull();
     expect(recv).toHaveBeenCalledTimes(1);
   });
