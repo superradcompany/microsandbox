@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::num::NonZero;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -70,6 +70,7 @@ use crate::maintenance::{
 };
 use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
 use crate::relay::{self, AgentRelay};
+use crate::runner::logging::stderr;
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -202,8 +203,9 @@ pub struct Config {
     #[cfg(unix)]
     pub parent_watchdog: Option<OwnedFd>,
 
-    /// Whether to forward VM console output to stdout.
-    pub forward_output: bool,
+    /// Rotate the Windows text log only for a launcher with rotation-aware readers.
+    #[cfg(windows)]
+    pub rotate_runtime_log: bool,
 
     /// Idle timeout in seconds (None = no idle timeout).
     pub idle_timeout_secs: Option<u64>,
@@ -693,15 +695,7 @@ pub fn enter(config: Config) -> ! {
         Ok(infallible) => match infallible {},
         Err(e) => {
             release_reserved_metrics_slot(metrics_slot.as_ref(), &run_dir, &sandbox_name);
-            // Write the structured boot-error record so the parent CLI
-            // can surface a real cause inline. Best-effort: any failure
-            // to write falls back to the existing eprintln path, which
-            // is already captured into runtime.log via setup_log_capture.
-            let boot_err = crate::boot_error::BootError::from_runtime_error(&e);
-            if let Err(write_err) = boot_err.write_atomic(&log_dir) {
-                eprintln!("failed to write boot-error.json: {write_err}");
-            }
-            eprintln!("sandbox error: {e}");
+            super::progress::report_startup_error(&log_dir, &e);
             // `run` has already dropped its telemetry task/runtime. Keep preparation
             // readers blocked until the structured cause (or stderr fallback) is written.
             failure_channel.release();
@@ -743,7 +737,22 @@ fn run(
     let startup_writer = startup_writer
         .map(|writer| failure_channel.retain(writer))
         .transpose()?;
-    setup_log_capture(&config.log_dir, config.forward_output)?;
+
+    let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
+    stderr::capture(
+        &config.log_dir,
+        #[cfg(unix)]
+        true,
+        #[cfg(windows)]
+        config.rotate_runtime_log,
+        config.sandbox_id,
+        &config.sandbox_name,
+        &boot_id,
+        config
+            .retention_source
+            .as_ref()
+            .map(|source| &source.configuration),
+    )?;
 
     tracing::info!(sandbox = %config.sandbox_name, "sandbox starting");
 
@@ -795,7 +804,6 @@ fn run(
     socket_paths.prepare_canonical_directory(&config.agent_sock_path)?;
 
     // Create the relay and persist the run record with a single runtime hop.
-    let boot_id = super::control::RuntimeControlExecutor::new_boot_identity();
     let (mut relay, db, run_db_id) = tokio_rt.block_on(async {
         let relay = async {
             if config.vm.checkpoint_restore.is_some() {
@@ -819,6 +827,7 @@ fn run(
         );
         let (mut relay, db) = tokio::try_join!(relay, db)?;
         let (run_db_id, bindings, exec_limits) = insert_run(&db, config.sandbox_id, pid).await?;
+        stderr::set_run_id(run_db_id);
         if let Some(limits) = exec_limits {
             // Old SDKs may send ordinary bootstrap defaults on restart. The catalog owns
             // this sandbox's policy; require the same Ready on both cold and full boots.
@@ -1548,8 +1557,11 @@ fn run(
                 if let Some(publication) = restore_endpoint_publication
                     && let Err(error) = publication.publish(&mut relay)
                 {
-                    tracing::error!(%error, "publish restored runtime endpoints");
-                    super::progress::publish_failure(&relay_boot_log_dir, &error);
+                    super::progress::publish_failure(
+                        &relay_boot_log_dir,
+                        &error,
+                        "publish restored runtime endpoints",
+                    );
                     relay_exit_reason.store(
                         EXIT_REASON_AGENT_UNRESPONSIVE,
                         std::sync::atomic::Ordering::SeqCst,
@@ -1564,8 +1576,11 @@ fn run(
                     let error = RuntimeError::Custom(format!(
                         "activate published network endpoints: {error}"
                     ));
-                    tracing::error!(%error, "activate restored network");
-                    super::progress::publish_failure(&relay_boot_log_dir, &error);
+                    super::progress::publish_failure(
+                        &relay_boot_log_dir,
+                        &error,
+                        "activate restored network",
+                    );
                     relay_exit_reason.store(
                         EXIT_REASON_AGENT_UNRESPONSIVE,
                         std::sync::atomic::Ordering::SeqCst,
@@ -1611,8 +1626,11 @@ fn run(
                 }
             }
             Ok(Err(e)) => {
-                tracing::error!("agent relay wait_ready failed: {e}");
-                super::progress::publish_failure(&relay_boot_log_dir, &e);
+                super::progress::publish_failure(
+                    &relay_boot_log_dir,
+                    &e,
+                    "agent relay wait_ready failed",
+                );
                 // agentd never signalled readiness within the relay's boot window
                 // — the guest failed to come up. Reclaim the VM. This is the boot-
                 // failure backstop that used to live in the heartbeat monitor's
@@ -1625,10 +1643,10 @@ fn run(
                 relay_exit_handle.trigger();
             }
             Err(e) => {
-                tracing::error!("agent relay wait_ready task panicked: {e}");
                 super::progress::publish_failure(
                     &relay_boot_log_dir,
                     &RuntimeError::Custom(format!("agent readiness task failed: {e}")),
+                    "agent relay wait_ready task panicked",
                 );
                 relay_exit_reason.store(
                     EXIT_REASON_AGENT_UNRESPONSIVE,
@@ -3541,50 +3559,6 @@ fn bind_identity_map_for_mount(
     Some(Arc::clone(handle))
 }
 
-/// Set up host log capture.
-///
-/// Redirects stderr through a pipe so a background thread can write to a
-/// rotating log file (`runtime.log`). Stdout is redirected to `/dev/null`
-/// because kernel console output is routed to `kernel.log` directly via
-/// `console_output` in the VM builder.
-///
-/// If `forward` is true, stderr is also tee'd to the original fd.
-#[cfg(unix)]
-fn setup_log_capture(log_dir: &std::path::Path, forward: bool) -> RuntimeResult<()> {
-    // Redirect stdout to /dev/null — kernel console goes to kernel.log
-    // via console_output, so nothing useful writes to stdout after the
-    // startup JSON. This prevents SIGPIPE when the parent drops the pipe.
-    let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-    unsafe {
-        libc::dup2(devnull.as_raw_fd(), libc::STDOUT_FILENO);
-    }
-    drop(devnull);
-
-    // Capture stderr → runtime.log (rotating).
-    let (stderr_read, stderr_write) = create_pipe()?;
-
-    let orig_stderr: Option<std::fs::File> = if forward {
-        Some(unsafe { std::fs::File::from_raw_fd(libc::dup(libc::STDERR_FILENO)) })
-    } else {
-        None
-    };
-
-    unsafe {
-        libc::dup2(stderr_write.as_raw_fd(), libc::STDERR_FILENO);
-    }
-    drop(stderr_write);
-
-    spawn_log_thread("log-runtime", stderr_read, log_dir, "runtime", orig_stderr)?;
-
-    Ok(())
-}
-
-/// Set up host log capture.
-#[cfg(windows)]
-fn setup_log_capture(_log_dir: &std::path::Path, _forward: bool) -> RuntimeResult<()> {
-    Ok(())
-}
-
 /// Write startup info JSON to the dedicated startup fd when supplied,
 /// otherwise stdout.
 #[cfg(unix)]
@@ -3853,64 +3827,13 @@ fn read_parent_watchdog_signal(file: &mut std::fs::File) -> std::io::Result<Pare
     }
 }
 
-/// Create a pipe pair, returning `(read_end, write_end)` as `OwnedFd`.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn create_pipe() -> RuntimeResult<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(RuntimeError::Io(std::io::Error::last_os_error()));
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// Spawn a background thread that reads from a pipe and writes to a
-/// rotating log file. If `forward` is `Some`, also tees to that file
-/// (typically the original stdout/stderr saved before redirect).
-#[cfg(unix)]
-fn spawn_log_thread(
-    name: &str,
-    pipe_read: OwnedFd,
-    log_dir: &std::path::Path,
-    log_prefix: &str,
-    forward: Option<std::fs::File>,
-) -> RuntimeResult<()> {
-    use crate::logging::RotatingLog;
-    use std::io::Read;
-
-    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-
-    let log_dir = log_dir.to_path_buf();
-    let log_prefix = log_prefix.to_string();
-
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let mut log = match RotatingLog::new(&log_dir, &log_prefix, MAX_LOG_BYTES) {
-                Ok(log) => log,
-                Err(e) => {
-                    let _ = writeln!(std::io::stderr(), "failed to create {log_prefix} log: {e}");
-                    return;
-                }
-            };
-            let mut reader = unsafe { std::fs::File::from_raw_fd(pipe_read.into_raw_fd()) };
-            let mut fwd = forward;
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let _ = log.write(&buf[..n]);
-                        if let Some(ref mut f) = fwd {
-                            let _ = std::io::Write::write_all(f, &buf[..n]);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .map_err(|e| RuntimeError::Custom(format!("spawn {name} thread: {e}")))?;
-
-    Ok(())
 }
 
 /// Parsed `--mount` spec: tag, host path, plus optional policies.
@@ -4765,7 +4688,8 @@ mod tests {
             startup_command: None,
             startup_fd: None,
             parent_watchdog: None,
-            forward_output: false,
+            #[cfg(windows)]
+            rotate_runtime_log: false,
             idle_timeout_secs: None,
             max_duration_secs: None,
             metrics_sample_interval_ms: None,

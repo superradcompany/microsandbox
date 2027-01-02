@@ -7,7 +7,11 @@
 pub use microsandbox_types::SandboxLogLevel as LogLevel;
 
 #[cfg(feature = "runner")]
-pub use crate::runner::logging::RotatingLog;
+pub use crate::runner::logging::{
+    RotatingLog,
+    stderr::JsonStderr,
+    subscriber::{runtime_subscriber, tracing_filter},
+};
 
 //--------------------------------------------------------------------------------------------------
 // Tests

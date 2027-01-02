@@ -256,7 +256,7 @@ pub(crate) async fn acquire(
                 per_disk_limit_bytes,
                 target_bytes,
                 disk_count,
-                elapsed_us = started.elapsed().as_micros(),
+                elapsed_us = started.elapsed().as_micros() as u64,
                 "writeback pressure lease acquired"
             );
             Ok(WritebackPressureGuard {

@@ -172,10 +172,10 @@ impl MemoryCache {
             tracing::info!(
                 target: "microsandbox_checkpoint_timing",
                 operation = "memory_cache_objects",
-                object_io_worker_us = timings.read_us,
-                object_hash_worker_us = timings.hash_us,
-                object_write_us = timings.consume_us,
-                object_pipeline_us = timings.elapsed_us,
+                object_io_worker_us = timings.read_us as u64,
+                object_hash_worker_us = timings.hash_us as u64,
+                object_write_us = timings.consume_us as u64,
+                object_pipeline_us = timings.elapsed_us as u64,
                 object_bytes = timings.object_bytes,
                 "parallel memory cache object timing"
             );
@@ -347,7 +347,7 @@ impl MemoryCache {
         let syncing = Instant::now();
         self.report(crate::startup_progress::StartupPhase::SyncingMemoryBacking);
         staging.sync_all()?;
-        let file_sync_us = syncing.elapsed().as_micros();
+        let file_sync_us = syncing.elapsed().as_micros() as u64;
         // Windows readers deliberately deny write sharing. Close the completed writer before
         // publishing/opening its immutable view; keeping it open would cause a sharing violation.
         drop(staging);
@@ -356,15 +356,15 @@ impl MemoryCache {
             let syncing = Instant::now();
             #[cfg(unix)]
             File::open(&self.root)?.sync_all()?;
-            directory_sync_us = syncing.elapsed().as_micros();
+            directory_sync_us = syncing.elapsed().as_micros() as u64;
             Ok(())
         })?;
         tracing::info!(
             target: "microsandbox_checkpoint_timing",
             operation = "memory_cache_materialize",
-            total_us = started.elapsed().as_micros(),
-            object_pipeline_us = objects.elapsed_us,
-            object_write_us = objects.consume_us,
+            total_us = started.elapsed().as_micros() as u64,
+            object_pipeline_us = objects.elapsed_us as u64,
+            object_write_us = objects.consume_us as u64,
             object_bytes = objects.object_bytes,
             file_sync_us,
             directory_sync_us,

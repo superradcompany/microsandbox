@@ -1,9 +1,8 @@
 //! Shared CLI verbosity flags for `msb` and its hidden runtime subcommands.
 
 use clap::Args;
-use microsandbox_runtime::logging::LogLevel;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::Directive;
+use microsandbox_runtime::logging::{JsonStderr, LogLevel, runtime_subscriber, tracing_filter};
+use tracing_subscriber::prelude::*;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -34,33 +33,6 @@ pub struct LogArgs {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Install a tracing subscriber for the selected level.
-///
-/// `ansi` controls whether the formatter emits color escape sequences.
-/// Pass `true` for the user-facing CLI (colored output on a TTY) and
-/// `false` for the sandbox subprocess (whose stderr is captured into
-/// `runtime.log`, where escape codes would be junk).
-///
-/// If no level is selected, logging stays disabled.
-pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
-    if let Some(level) = log_level {
-        // Silence oci_client logs — the crate logs the auth token in debug mode
-        // See: https://github.com/oras-project/rust-oci-client/issues/254
-        let filter = EnvFilter::new(level.as_str())
-            .add_directive("oci_client=info".parse::<Directive>().unwrap());
-
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .with_ansi(ansi)
-            .init();
-    }
-}
-
-//--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
@@ -84,13 +56,117 @@ impl LogArgs {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Install terminal tracing if a verbosity level was selected.
+pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
+    if let Some(level) = log_level {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(tracing_filter(level))
+            .with_ansi(ansi)
+            .init();
+    }
+}
+
+/// Send plain diagnostics and framed JSON through the same stderr pipe.
+pub fn init_runtime_tracing(log_level: Option<LogLevel>) {
+    if let Some(level) = log_level {
+        runtime_subscriber(level, std::io::stderr, || JsonStderr).init();
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
+    use std::time::Duration;
+
     use clap::{Parser, Subcommand};
+    use tempfile::NamedTempFile;
+    use valuable::Valuable;
+
+    use super::*;
+
+    #[test]
+    fn machine_formatter_preserves_typed_fields_and_plain_text() {
+        let text = NamedTempFile::new().unwrap();
+        let json = NamedTempFile::new().unwrap();
+        let subscriber = runtime_subscriber(
+            LogLevel::Debug,
+            text.reopen().unwrap(),
+            json.reopen().unwrap(),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "runtime_test",
+                code = 7,
+                elapsed_us = Duration::from_micros(123).as_micros() as u64,
+                delta = -5_i64,
+                label = "123",
+                "guest started\nnext line"
+            );
+            tracing::debug!(target: "oci_client", "must not copy this value");
+            tracing::trace!("below the configured level");
+        });
+
+        let plain = fs::read_to_string(text.path()).unwrap();
+        let json = fs::read_to_string(json.path()).unwrap();
+        assert_eq!(plain.lines().count(), 2);
+        assert_eq!(json.lines().count(), 1);
+        assert!(
+            plain.ends_with(
+                "INFO runtime_test: guest started\nnext line code=7 elapsed_us=123 delta=-5 label=\"123\"\n"
+            ),
+            "{plain}"
+        );
+        let row: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(row["timestamp"].is_string());
+        assert_eq!(row["level"], "INFO");
+        assert_eq!(row["target"], "runtime_test");
+        assert_eq!(row["fields"]["code"], 7);
+        assert_eq!(row["fields"]["elapsed_us"], 123);
+        assert_eq!(row["fields"]["delta"], -5);
+        assert_eq!(row["fields"]["label"], "123");
+        assert_eq!(row["fields"]["message"], "guest started\nnext line");
+    }
+
+    #[test]
+    fn nested_event_fields_remain_objects() {
+        #[derive(Valuable)]
+        struct Destination {
+            host: &'static str,
+            port: u16,
+        }
+
+        let json = NamedTempFile::new().unwrap();
+        let subscriber = runtime_subscriber(LogLevel::Info, std::io::sink, json.reopen().unwrap());
+        let destination = Destination {
+            host: "example.com",
+            port: 443,
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!("request", id = 1).entered();
+            tracing::info!(destination = destination.as_value(), "connected");
+        });
+
+        let row: serde_json::Value = serde_json::from_reader(json.reopen().unwrap()).unwrap();
+        assert_eq!(
+            row["fields"]["destination"],
+            serde_json::json!({
+                "host": "example.com",
+                "port": 443,
+            })
+        );
+        assert!(row.get("span").is_none());
+        assert!(row.get("spans").is_none());
+    }
 
     #[derive(Debug, Parser)]
     struct TestCli {

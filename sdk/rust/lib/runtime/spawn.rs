@@ -66,7 +66,7 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
-use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
+use microsandbox_utils::{DB_FILENAME, DB_SUBDIR, private_file};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
 #[cfg(feature = "net")]
@@ -246,7 +246,7 @@ impl LocalContext {
                     .map_err(MicrosandboxError::Runtime)?;
             let scripts_dir = guest_dir.join("scripts");
 
-            std::fs::create_dir_all(runtime_storage.join("logs"))?;
+            private_file::create_private_dir_all(&runtime_storage.join("logs"))?;
             std::fs::create_dir_all(&scripts_dir)?;
             for (name, content) in &scripts {
                 // Prevent path traversal: only use the filename component.
@@ -336,18 +336,12 @@ impl LocalContext {
 
         // Resolve the already-layered runtime paths as one compatible pair before launch.
         let global = self.config();
-        #[cfg(feature = "embed-binaries")]
-        let resolved_runtime = crate::setup::ensure_runtime(
-            global,
-            crate::setup::InstallOptions {
-                source: crate::setup::InstallSource::EmbeddedArchive,
-                ..Default::default()
-            },
-        )
-        .await?;
-        #[cfg(not(feature = "embed-binaries"))]
-        let resolved_runtime = crate::setup::resolve_runtime(global)?;
+        let resolved_runtime = launch_contract::resolve_launch_runtime(global).await?;
         launch_contract::require_protected_guest_state(&resolved_runtime.msb_path).await?;
+        #[cfg(windows)]
+        let rotate_runtime_log = launch_contract::WindowsLogRotation::configured()?
+            .enabled(&resolved_runtime.msb_path)
+            .await?;
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
         let retention_supported = launch_contract.machine
             && launch_contract::supports_configuration_retention(&resolved_runtime.msb_path).await;
@@ -705,6 +699,10 @@ impl LocalContext {
         // A detached runtime's Windows creation flags are set by `spawn_runtime_command`.
         let mut cmd = Command::new(&msb_path);
         cmd.args(visible);
+        #[cfg(windows)]
+        if rotate_runtime_log {
+            cmd.arg("--rotate-runtime-log");
+        }
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
             // even if an installation changes after the SDK's earlier capability probe.

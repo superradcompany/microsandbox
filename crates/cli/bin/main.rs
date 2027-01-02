@@ -448,10 +448,7 @@ fn main() {
                 .or(log_level)
                 .or(Some(microsandbox_runtime::logging::LogLevel::Info));
             args.log_level = sandbox_level;
-            // The sandbox subprocess's stderr is redirected into
-            // runtime.log via setup_log_capture(), so disable ANSI —
-            // color escapes have nowhere useful to render.
-            log_args::init_tracing(sandbox_level, false);
+            log_args::init_runtime_tracing(sandbox_level);
             if args.require_storage_reader {
                 // The capability belongs to the compiled host/guest pair. Never consult a
                 // configured agent override for a VM receiving private recovery captures.
@@ -803,6 +800,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
     microsandbox_runtime::launch::LaunchCapabilities {
         storage_reader: microsandbox_filesystem::agentd::EMBEDDED_STORAGE_READER,
         protected_guest_state: true,
+        windows_runtime_log_rotation: cfg!(windows),
         header_fields: Some(cfg!(feature = "net")),
         protocols: vec![2, 1],
         required_restore_backing: true,

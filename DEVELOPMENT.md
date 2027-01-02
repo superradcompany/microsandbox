@@ -112,6 +112,12 @@ just build release && just install
 | `just uninstall` | Remove installed binaries |
 | `just clean` | Remove `build/` artifacts and clean libkrunfw |
 
+### Runtime log formatting
+
+The workspace Cargo configuration enables `--cfg tracing_unstable` for nested JSON fields in `msb`. If you set `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` yourself, include `--cfg tracing_unstable` alongside your existing flags when building or testing the CLI. Applications using the Rust SDK outside the workspace need no extra flags.
+
+For nested fields, derive `Valuable` on the type and import `valuable::Valuable` at the call site. Use `tracing::info!(destination = destination.as_value(), "connected")` to preserve the object in JSON. Cast elapsed microseconds to `u64` when logging them so the JSON formatter emits numbers. For example, use `elapsed_us = started.elapsed().as_micros() as u64`.
+
 ### Selecting Embedded Binaries
 
 `microsandbox-filesystem` enables both `download-binaries` and `embed-binaries` by default. `download-binaries` permits Cargo build scripts to fetch missing official artifacts and implies `embed-binaries`; `embed-binaries` controls whether Agentd bytes are compiled into the host binary.

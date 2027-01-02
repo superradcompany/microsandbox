@@ -216,11 +216,11 @@ impl PreparedCheckpointRestore {
         let closure_started = Instant::now();
         let closure = CheckpointClosure::open(root, Some(&expected), fs_state_limit)
             .map_err(|error| format!("validate checkpoint closure: {error}"))?;
-        let closure_open_us = closure_started.elapsed().as_micros();
+        let closure_open_us = closure_started.elapsed().as_micros() as u64;
         let pause_generation = closure.checkpoint().pause_generation;
         let agent_started = Instant::now();
         let agent = parse_restored_agent(&closure)?;
-        let agent_parse_us = agent_started.elapsed().as_micros();
+        let agent_parse_us = agent_started.elapsed().as_micros() as u64;
 
         let execution_started = Instant::now();
         let execution_bytes = closure
@@ -234,7 +234,7 @@ impl PreparedCheckpointRestore {
         if execution.pause_generation() != pause_generation {
             return Err("execution state does not belong to the checkpoint epoch".into());
         }
-        let execution_us = execution_started.elapsed().as_micros();
+        let execution_us = execution_started.elapsed().as_micros() as u64;
 
         let devices_started = Instant::now();
         let devices = decode_devices(
@@ -244,12 +244,12 @@ impl PreparedCheckpointRestore {
             |id| closure.object_len(id).map_err(|e| e.to_string()),
             |id, limit| closure.read_object(id, limit).map_err(|e| e.to_string()),
         )?;
-        let devices_us = devices_started.elapsed().as_micros();
+        let devices_us = devices_started.elapsed().as_micros() as u64;
         tracing::info!(
             target: "microsandbox_checkpoint_timing",
             operation = "restore_prepare",
             checkpoint_id = closure.checkpoint().checkpoint_id,
-            total_us = total_started.elapsed().as_micros(),
+            total_us = total_started.elapsed().as_micros() as u64,
             closure_open_us,
             agent_parse_us,
             execution_us,
@@ -328,7 +328,7 @@ impl PreparedCheckpointRestore {
                 .map_err(|e| e.to_string())?;
             tracing::info!(
                 cache_hit = cached.cache_hit,
-                prepare_us = cached.prepare_us,
+                prepare_us = cached.prepare_us as u64,
                 "prepared private memory backing"
             );
             let regions = cached
@@ -455,13 +455,13 @@ impl msb_krun::VmMemoryRestoreSource for CheckpointMemoryRestore {
         tracing::info!(
             target: "microsandbox_checkpoint_timing",
             operation = "restore_memory",
-            total_us = total_started.elapsed().as_micros(),
-            object_read_us = pipeline.read_us + pipeline.hash_us,
-            object_io_worker_us = pipeline.read_us,
-            object_hash_worker_us = pipeline.hash_us,
-            object_pipeline_us = pipeline.elapsed_us,
-            guest_write_us,
-            zero_write_us,
+            total_us = total_started.elapsed().as_micros() as u64,
+            object_read_us = (pipeline.read_us + pipeline.hash_us) as u64,
+            object_io_worker_us = pipeline.read_us as u64,
+            object_hash_worker_us = pipeline.hash_us as u64,
+            object_pipeline_us = pipeline.elapsed_us as u64,
+            guest_write_us = guest_write_us as u64,
+            zero_write_us = zero_write_us as u64,
             object_count,
             object_extent_count,
             object_bytes = pipeline.object_bytes,

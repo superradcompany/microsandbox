@@ -694,7 +694,7 @@ pub fn sparse_file_integrity_handle(file: &File) -> ImageResult<SparseFileIntegr
     root.update(&(FILE_MERKLE_LEAF_SIZE as u32).to_le_bytes());
     root.update(&tree_height.to_le_bytes());
     root.update(&accumulator.finish(tree_height));
-    tracing::info!(target: "microsandbox_checkpoint_timing", operation = "disk_hash", logical_bytes = logical_size, read_bytes, read_leaves, hash_us = started.elapsed().as_micros(), "sealed disk integrity timing");
+    tracing::info!(target: "microsandbox_checkpoint_timing", operation = "disk_hash", logical_bytes = logical_size, read_bytes, read_leaves, hash_us = started.elapsed().as_micros() as u64, "sealed disk integrity timing");
     Ok(SparseFileIntegrity {
         root: format!("blake3:{}", root.finalize().to_hex()),
         logical_size,

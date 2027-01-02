@@ -143,9 +143,48 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 | File | Contents |
 |------|----------|
 | `exec.log`, `exec.log.[1-4]` | User-program output as JSON Lines |
-| `runtime.log`, `runtime.log.[1-4]` (rotated copies on Linux and macOS) | Sandbox runtime diagnostics |
+| `runtime.log`, `runtime.log.[1-4]` | Sandbox runtime diagnostics |
+| `runtime.v2.jsonl`, `runtime.v2.jsonl.[1-4]` | Structured copy of runtime tracing events |
 | `kernel.log` | Guest kernel and agent console output |
 | `boot-error.json` | Structured startup failure details, when boot fails early |
+
+The runtime rotates text and JSONL logs independently at 10 MiB per file and keeps up to four backups of each. The newest backup ends in `.1`. Raw stderr appears only in the text log.
+
+### Windows text log rotation
+
+Updated Windows launchers and runtimes rotate `runtime.log` by default. If either component lacks rotation support, the runtime continues appending to one file.
+
+**Upgrade every CLI and SDK that reads these logs before the first rotation.** Older Windows readers only see the active file and can silently skip lines after rotation. If some readers still need an upgrade, disable rotation on the host before creating or starting a sandbox.
+
+```powershell
+$env:MSB_WINDOWS_RUNTIME_LOG_ROTATION = "0"
+msb start devbox
+```
+
+Remove the variable to restore automatic rotation on the next start. Set it to `1` to require rotation and refuse a launch with an older runtime. The launcher checks an explicit requirement before stopping a sandbox for restart. Updated readers include retained backups even when rotation is disabled.
+
+### Resume from a saved cursor
+
+The SDK saves a file identifier and a byte offset for each rotating log. If you read 100 bytes of `runtime.log` and it moves to `runtime.log.1`, the SDK resumes at byte 100 in that backup and then reads the new file. This works while the original file is still retained.
+
+**When upgrading to a Windows SDK that supports rotation for the first time**, discard old saved cursors for `exec.log` and `runtime.log`. Start once from the beginning of the retained logs and save the new cursor. This includes command output alone, even when text rotation is off. You may see lines you already processed.
+
+Older Windows cursors used the file size as part of the identifier, so appending a line could change it. The SDK returns `InvalidCursor` for those positions or if the original file has expired. If the stream reports an incomplete rotation, retry with the same cursor.
+
+### Read sandbox labels in the JSONL file
+
+On both single-tenant and multi-tenant hosts, the runtime saves the sandbox identity and active labels together. It writes a snapshot before the first event in each file, after a restart, and when the run ID or labels change. For example, a rotated file can start with these two lines.
+
+```jsonl
+{"sandbox.id":42,"sandbox.name":"checkout","sandbox.boot_id":"boot_1be00ca416fd462ab402db68d302ae3a","sandbox.run_id":17,"labels":{"team":"payments"}}
+{"label_offset":0,"timestamp":"2026-12-01T12:00:00Z","level":"INFO","target":"runtime","fields":{"message":"connected"}}
+```
+
+To find the snapshot for an event, seek to `label_offset` bytes from the start of **that same file** and read one line. Here, `0` points to the first line. You can delete older backups without losing the labels for events you keep.
+
+The numeric sandbox and run IDs belong to the host's local catalog. During startup, `sandbox.run_id` is `null` until the runtime registers the run. Use `sandbox.boot_id` to match those early events to later ones. It stays the same until the sandbox restarts. A label cannot overwrite any of these identity fields.
+
+An empty `labels` object means the sandbox had no labels. A `null` value means the labels were unavailable. If an event has no offset, it has no associated snapshot. Treat labels as log data and keep credentials out of them.
 
 ## Reference
 

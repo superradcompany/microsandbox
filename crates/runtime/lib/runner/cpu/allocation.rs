@@ -382,8 +382,8 @@ pub(crate) async fn acquire(
             clean_stale_files(stale);
             tracing::debug!(
                 attempt,
-                snapshot_us = snapshot_started.elapsed().as_micros(),
-                transaction_us = transaction_started.elapsed().as_micros(),
+                snapshot_us = snapshot_started.elapsed().as_micros() as u64,
+                transaction_us = transaction_started.elapsed().as_micros() as u64,
                 "CPU allocation committed"
             );
             Ok((

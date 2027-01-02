@@ -91,9 +91,10 @@ pub struct MachineArgs {
     #[arg(long = "disk-locks-stdin", hide = true)]
     pub disk_locks_stdin: bool,
 
-    /// Forward VM console output to stdout.
-    #[arg(long = "forward")]
-    pub forward_output: bool,
+    /// The launching SDK supports rotation and requested it for this launch.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub rotate_runtime_log: bool,
 
     /// Number of virtual CPUs.
     #[arg(long, default_value_t = 1)]
@@ -404,7 +405,8 @@ pub fn run(args: MachineArgs) -> ! {
         startup_pipe: args.startup_pipe,
         #[cfg(unix)]
         parent_watchdog,
-        forward_output: args.forward_output,
+        #[cfg(windows)]
+        rotate_runtime_log: args.rotate_runtime_log,
         idle_timeout_secs: launch.lifecycle.idle_timeout_secs,
         max_duration_secs: launch.lifecycle.max_duration_secs,
         metrics_sample_interval_ms: if launch.metrics.disabled {
@@ -827,7 +829,8 @@ mod tests {
             startup_pipe: None,
             #[cfg(windows)]
             disk_locks_stdin: false,
-            forward_output: false,
+            #[cfg(windows)]
+            rotate_runtime_log: false,
             vcpus: 1,
             memory_mib: 512,
             max_vcpus: None,
@@ -856,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hidden_agent_transport_defaults_to_auto_without_help_surface() {
+    fn machine_launch_flags_preserve_defaults_and_reject_retired_options() {
         use clap::{CommandFactory, Parser};
 
         #[derive(Debug, Parser)]
@@ -872,6 +875,28 @@ mod tests {
         let help = TestCli::command().render_long_help().to_string();
         assert!(!help.contains("--agent-transport"));
         assert!(!help.contains("dual-port-v1"));
+        assert!(!help.contains("--forward"));
+
+        let forward =
+            TestCli::try_parse_from(["msb", "--name", "box", "--sandbox-id", "1", "--forward"])
+                .unwrap_err();
+        assert_eq!(forward.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        #[cfg(windows)]
+        {
+            assert!(!parsed.sandbox.rotate_runtime_log);
+            assert!(!help.contains("--rotate-runtime-log"));
+            let rotating = TestCli::try_parse_from([
+                "msb",
+                "--name",
+                "box",
+                "--sandbox-id",
+                "1",
+                "--rotate-runtime-log",
+            ])
+            .unwrap();
+            assert!(rotating.sandbox.rotate_runtime_log);
+        }
 
         let combined = TestCli::try_parse_from([
             "msb",

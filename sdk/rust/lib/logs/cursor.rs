@@ -22,6 +22,10 @@ const POSITION_BYTES: usize = 16;
 /// reject a cursor that requires reading a rotated runtime log.
 const ROTATED_RUNTIME_PREFIX: &str = "v2:";
 
+/// Mark local Windows file IDs on disk in both active and rotated cursors.
+/// A pre-upgrade reader must reject them before seeking in the wrong file.
+const WINDOWS_FILE_ID_PREFIX: &str = "win1:";
+
 /// Index of runtime.log in streams that include system logs.
 const RUNTIME_POSITION_INDEX: usize = 1;
 
@@ -68,9 +72,27 @@ impl FilePosition {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct LogCursor {
     pub(super) positions: Vec<FilePosition>,
+    pub(super) windows_file_ids: bool,
 }
 
 impl LogCursor {
+    pub(super) fn local(positions: Vec<FilePosition>) -> Self {
+        // Parsing and re-serializing a Cloud cursor must preserve its origin.
+        let windows_file_ids = cfg!(windows) && Self::has_file_position(&positions);
+        Self {
+            positions,
+            windows_file_ids,
+        }
+    }
+
+    // exec.log and runtime.log use file IDs. The kernel position does not.
+    pub(super) fn has_file_position(positions: &[FilePosition]) -> bool {
+        positions
+            .iter()
+            .take(RUNTIME_POSITION_INDEX + 1)
+            .any(|position| *position != FilePosition::default())
+    }
+
     /// Empty cursor — used as the initial state for a stream that
     /// has not emitted anything yet, and as the cursor on entries
     /// before the stream layer stamps them.
@@ -117,6 +139,9 @@ impl std::fmt::Display for LogCursor {
         {
             f.write_str(ROTATED_RUNTIME_PREFIX)?;
         }
+        if self.windows_file_ids {
+            f.write_str(WINDOWS_FILE_ID_PREFIX)?;
+        }
         f.write_str(&BASE64.encode(buf))
     }
 }
@@ -127,6 +152,8 @@ impl std::str::FromStr for LogCursor {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let rotated_runtime = s.strip_prefix(ROTATED_RUNTIME_PREFIX);
         let encoded = rotated_runtime.unwrap_or(s);
+        let windows = encoded.strip_prefix(WINDOWS_FILE_ID_PREFIX);
+        let encoded = windows.unwrap_or(encoded);
         let bytes = BASE64
             .decode(encoded.as_bytes())
             .map_err(|_| LogCursorParseError::BadBase64)?;
@@ -152,7 +179,10 @@ impl std::str::FromStr for LogCursor {
                 .ok_or(LogCursorParseError::WrongLength(bytes.len()))?;
             position.rotated_runtime = true;
         }
-        Ok(Self { positions })
+        Ok(Self {
+            positions,
+            windows_file_ids: windows.is_some(),
+        })
     }
 }
 
@@ -183,6 +213,7 @@ mod tests {
     #[test]
     fn round_trip_three_positions() {
         let c = LogCursor {
+            windows_file_ids: false,
             positions: vec![
                 FilePosition::new(0xdead_beef_1234_5678, 42),
                 FilePosition::new(0, 100),
@@ -192,6 +223,26 @@ mod tests {
         let s = c.to_string();
         let parsed: LogCursor = s.parse().unwrap();
         assert_eq!(parsed, c);
+    }
+
+    #[test]
+    fn windows_ids_are_explicit_even_for_active_and_output_only_cursors() {
+        for count in [1, 3] {
+            let mut positions = vec![FilePosition::new(42, 100); count];
+            if count == 3 {
+                positions[1].rotated_runtime = true;
+            }
+            let cursor = LogCursor {
+                positions,
+                windows_file_ids: true,
+            };
+            let saved = cursor.to_string();
+            let payload = saved.strip_prefix(ROTATED_RUNTIME_PREFIX).unwrap_or(&saved);
+            assert!(payload.starts_with(WINDOWS_FILE_ID_PREFIX));
+            assert!(BASE64.decode(payload).is_err());
+            assert_eq!(saved.parse::<LogCursor>().unwrap(), cursor);
+        }
+        assert_eq!(LogCursor::local(Vec::new()), LogCursor::empty());
     }
 
     #[test]
@@ -205,6 +256,7 @@ mod tests {
     #[test]
     fn round_trip_single_position() {
         let c = LogCursor {
+            windows_file_ids: false,
             positions: vec![FilePosition::new(42, 100)],
         };
         let s = c.to_string();
@@ -239,6 +291,7 @@ mod tests {
         assert_eq!(c.kernel(), 0);
 
         let c = LogCursor {
+            windows_file_ids: false,
             positions: vec![FilePosition::new(5, 9)],
         };
         assert_eq!(c.exec(), (5, 9));

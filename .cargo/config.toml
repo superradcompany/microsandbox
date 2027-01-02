@@ -1,3 +1,7 @@
+# Nested tracing fields need this cfg on tracing and its dependencies.
+[target.'cfg(all())']
+rustflags = ["--cfg", "tracing_unstable"]
+
 [target.'cfg(target_os = "macos")']
 rustflags = [
     "-C",

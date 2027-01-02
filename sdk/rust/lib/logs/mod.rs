@@ -20,9 +20,10 @@
 //!   to four historical files on disk (~40 MiB ceiling).
 //! - `runtime.log` + rotated siblings (`runtime.log.1` ...
 //!   `runtime.log.4`): plain text, runtime diagnostics. Only read
-//!   when `System` is in the requested sources. On Linux and macOS
-//!   it rotates at 10 MiB per file and retains up to four
-//!   historical files; on Windows the runtime appends to one file.
+//!   when `System` is in the requested sources. Rotates at 10 MiB
+//!   per file and keeps four backups. Windows requires a launcher
+//!   and runtime that both support rotation. Readers always include
+//!   retained backups, even after rotation is turned off.
 //! - `kernel.log`: plain text, guest kernel console. Only read when
 //!   `System` is in the requested sources. Does not rotate.
 //!
@@ -122,11 +123,7 @@ const LOG_FILES: &[LogFileConfig] = &[
     LogFileConfig {
         filename: "runtime.log",
         format: LogFileFormat::Text,
-        // Only Unix runtimes rotate runtime.log. Elsewhere the runtime
-        // appends to one file, and `FileHandle::generation_of_meta`
-        // hashes the file length, so every append would look like a
-        // rotation the walker cannot place.
-        max_rotation_index: if cfg!(unix) { 4 } else { 0 },
+        max_rotation_index: 4,
         produces: &[LogSource::System],
     },
     LogFileConfig {

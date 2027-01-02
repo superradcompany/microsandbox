@@ -210,7 +210,7 @@ pub(crate) async fn acquire(
         enforcement = "pending-os-acknowledgement",
         max_vcpus = request.max_vcpus,
         replans,
-        elapsed_us = started.elapsed().as_micros(),
+        elapsed_us = started.elapsed().as_micros() as u64,
         "CPU placement acquired"
     );
 
