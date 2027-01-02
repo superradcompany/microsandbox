@@ -41,7 +41,7 @@ pub(in crate::context::local::snapshot) async fn inspect(
         Ok((
             SnapshotGroupInfo {
                 name,
-                path: directory,
+                path: Some(directory),
                 head,
                 checkpoint_count: members.len() as u64,
                 source: None,

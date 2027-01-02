@@ -3,7 +3,9 @@
 use std::io;
 use std::process::ExitStatus;
 
-use tokio::process::{Child, ChildStdout};
+use tokio::process::ChildStdout;
+
+use super::child_process::Child;
 
 //--------------------------------------------------------------------------------------------------
 // Types

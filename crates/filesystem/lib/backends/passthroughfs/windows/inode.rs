@@ -337,8 +337,21 @@ impl PassthroughFs {
             return Ok(init_entry(self.cfg.entry_timeout, self.cfg.attr_timeout));
         }
 
-        let path = self.child_path(parent, name)?;
-        self.entry_for_path(path)
+        let name = validate_guest_component(name)?;
+        let parent = self.inode(parent)?;
+
+        // These characters are unavailable in Windows filenames. A colon
+        // can also address an NTFS stream, so stop before building a host path.
+        if name.bytes().any(|byte| {
+            matches!(
+                byte,
+                1..=31 | b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'
+            )
+        }) {
+            return Err(linux_error(LINUX_ENOENT));
+        }
+
+        self.entry_for_path(parent.path().join(name))
     }
 
     pub(super) fn handle(&self, inode: u64, handle: u64) -> io::Result<Arc<HandleData>> {

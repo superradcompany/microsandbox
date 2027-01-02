@@ -23,8 +23,9 @@
 //     side MUST free it with call_msb_free_string immediately after reading.
 //
 // Raw agent calls (`msb_agent_*`) return scalars and allocated CBOR bodies.
-// Snapshot-object owned calls return allocated JSON. Go MUST copy both kinds
-// of allocated byte buffer and release them with call_msb_agent_free_bytes.
+// Snapshot-object and filesystem-list owned calls return allocated JSON. Go
+// MUST copy those allocated byte buffers and release them with
+// call_msb_agent_free_bytes.
 //
 // Sandboxes are identified across the boundary by opaque uint64 handles
 // allocated by the Rust side. Call (*Sandbox).Close to release.
@@ -36,8 +37,8 @@
 // Go pointers across calls. Error strings returned by Rust are heap-allocated
 // by Rust and freed by Go via call_msb_free_string. Output JSON is written
 // into a Go-owned buffer; Rust does not retain that pointer. Raw agent byte
-// outputs and snapshot-object owned responses are allocated by Rust, copied
-// by Go, then released through call_msb_agent_free_bytes.
+// outputs and snapshot-object or filesystem-list owned responses are allocated
+// by Rust, copied by Go, then released through call_msb_agent_free_bytes.
 //
 // # Thread safety
 //
@@ -130,6 +131,7 @@ typedef char *(*msb_sandbox_stop_gracefully_fn)(uint64_t cancel_id, uint64_t han
 typedef char *(*msb_sandbox_request_stop_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_restore_warnings_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_pause_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_sandbox_modify_mounts_supported_fn)(void);
 typedef char *(*msb_sandbox_pause_with_guest_flush_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_with_options_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, bool record_integrity, uint8_t *buf, size_t buf_len);
@@ -145,6 +147,10 @@ typedef char *(*msb_context_operation_fn)(uint64_t, uint64_t, const char *, uint
 typedef void (*msb_context_release_fn)(uint64_t);
 typedef msb_context_operation_fn msb_resource_operation_fn;
 typedef msb_context_release_fn msb_resource_release_fn;
+typedef char *(*msb_secret_store_status_fn)(uint64_t, uint64_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_verify_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
+typedef char *(*msb_secret_store_set_fn)(uint64_t, uint64_t, const char *, const uint8_t *, size_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_remove_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_list_fn msb_sandbox_resource_list_fn;
 typedef char *(*msb_sandbox_resource_operation_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_resource_operation_fn msb_sandbox_resource_wait_for_status_fn;
@@ -186,6 +192,7 @@ typedef char *(*msb_exec_id_fn)(uint64_t exec_handle, uint8_t *buf, size_t buf_l
 typedef char *(*msb_fs_read_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_write_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_list_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_list_owned_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len);
 typedef char *(*msb_fs_stat_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_from_host_fn)(uint64_t cancel_id, uint64_t handle, const char *host_path, const char *guest_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_to_host_fn)(uint64_t cancel_id, uint64_t handle, const char *guest_path, const char *host_path, uint8_t *buf, size_t buf_len);
@@ -195,6 +202,18 @@ typedef char *(*msb_fs_remove_dir_fn)(uint64_t cancel_id, uint64_t handle, const
 typedef char *(*msb_fs_copy_fn)(uint64_t cancel_id, uint64_t handle, const char *src, const char *dst, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_rename_fn)(uint64_t cancel_id, uint64_t handle, const char *src, const char *dst, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_exists_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+
+typedef char *(*msb_fs_open_file_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_open_dir_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_close_fn)(uint64_t fs_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_stat_fn)(uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_owned_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t **out, size_t *out_len);
+typedef char *(*msb_fs_handle_write_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_write_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_dir_owned_fn)(uint64_t cancel_id, uint64_t fs_handle, uint32_t limit, bool has_limit, uint8_t **out, size_t *out_len);
+typedef char *(*msb_fs_set_stat_fn)(uint64_t cancel_id, uint64_t handle, const char *path, bool follow_symlink, const char *attrs_json, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_set_stat_fn)(uint64_t cancel_id, uint64_t fs_handle, const char *attrs_json, uint8_t *buf, size_t buf_len);
 
 typedef char *(*msb_sandbox_metrics_stream_fn)(uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -232,6 +251,14 @@ typedef char *(*msb_volume_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf
 typedef char *(*msb_volume_get_fn)(uint64_t cancel_id, const char *name, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_get_default_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_volume_fs_op_fn)(uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_op_owned_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len);
+typedef char *(*msb_volume_fs_read_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_read_stream_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_read_stream_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_fn)(uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_write_fn)(uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_close_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_volume_fs_write_stream_abort_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_version_fn)(uint8_t *buf, size_t buf_len);
 typedef char *(*msb_agent_socket_path_fn)(const char *name, uint8_t *buf, size_t buf_len);
 
@@ -240,6 +267,8 @@ typedef char *(*msb_image_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_
 typedef char *(*msb_image_inspect_fn)(uint64_t cancel_id, const char *reference, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_remove_fn)(uint64_t cancel_id, const char *reference, bool force, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_prune_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_image_prune_with_options_fn)(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_image_prune_supports_cache_dir_fn)(void);
 typedef char *(*msb_snapshot_object_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef char *(*msb_snapshot_object_owned_fn)(uint64_t, uint64_t, const char *, uint8_t **, size_t *);
 typedef void (*msb_snapshot_object_close_fn)(uint64_t);
@@ -365,6 +394,10 @@ struct msb_library {
     msb_context_create_fn ptr_msb_context_create;
     msb_context_operation_fn ptr_msb_context_operation;
     msb_context_release_fn ptr_msb_context_release;
+    msb_secret_store_status_fn ptr_msb_secret_store_status;
+    msb_secret_store_verify_fn ptr_msb_secret_store_verify;
+    msb_secret_store_set_fn ptr_msb_secret_store_set;
+    msb_secret_store_remove_fn ptr_msb_secret_store_remove;
     msb_sandbox_list_fn ptr_msb_sandbox_resource_list;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_operation;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_wait_for_status;
@@ -399,6 +432,7 @@ struct msb_library {
     msb_fs_read_fn ptr_msb_fs_read;
     msb_fs_write_fn ptr_msb_fs_write;
     msb_fs_list_fn ptr_msb_fs_list;
+    msb_fs_list_owned_fn ptr_msb_fs_list_owned;
     msb_fs_stat_fn ptr_msb_fs_stat;
     msb_fs_copy_from_host_fn ptr_msb_fs_copy_from_host;
     msb_fs_copy_to_host_fn ptr_msb_fs_copy_to_host;
@@ -408,6 +442,17 @@ struct msb_library {
     msb_fs_copy_fn ptr_msb_fs_copy;
     msb_fs_rename_fn ptr_msb_fs_rename;
     msb_fs_exists_fn ptr_msb_fs_exists;
+    msb_fs_open_file_fn ptr_msb_fs_open_file;
+    msb_fs_open_dir_fn ptr_msb_fs_open_dir;
+    msb_fs_handle_close_fn ptr_msb_fs_handle_close;
+    msb_fs_handle_stat_fn ptr_msb_fs_handle_stat;
+    msb_fs_handle_read_owned_fn ptr_msb_fs_handle_read_owned;
+    msb_fs_handle_write_fn ptr_msb_fs_handle_write;
+    msb_fs_handle_read_stream_fn ptr_msb_fs_handle_read_stream;
+    msb_fs_handle_write_stream_fn ptr_msb_fs_handle_write_stream;
+    msb_fs_handle_read_dir_owned_fn ptr_msb_fs_handle_read_dir_owned;
+    msb_fs_set_stat_fn ptr_msb_fs_set_stat;
+    msb_fs_handle_set_stat_fn ptr_msb_fs_handle_set_stat;
     msb_sandbox_metrics_stream_fn ptr_msb_sandbox_metrics_stream;
     msb_metrics_recv_fn ptr_msb_metrics_recv;
     msb_metrics_close_fn ptr_msb_metrics_close;
@@ -442,6 +487,14 @@ struct msb_library {
     msb_volume_get_fn ptr_msb_volume_get;
     msb_volume_get_default_fn ptr_msb_volume_get_default;
     msb_volume_fs_op_fn ptr_msb_volume_fs_op;
+    msb_volume_fs_op_owned_fn ptr_msb_volume_fs_op_owned;
+    msb_volume_fs_read_stream_fn ptr_msb_volume_fs_read_stream;
+    msb_volume_fs_read_stream_recv_fn ptr_msb_volume_fs_read_stream_recv;
+    msb_volume_fs_read_stream_close_fn ptr_msb_volume_fs_read_stream_close;
+    msb_volume_fs_write_stream_fn ptr_msb_volume_fs_write_stream;
+    msb_volume_fs_write_stream_write_fn ptr_msb_volume_fs_write_stream_write;
+    msb_volume_fs_write_stream_close_fn ptr_msb_volume_fs_write_stream_close;
+    msb_volume_fs_write_stream_abort_fn ptr_msb_volume_fs_write_stream_abort;
     msb_fs_read_stream_fn ptr_msb_fs_read_stream;
     msb_fs_read_stream_recv_fn ptr_msb_fs_read_stream_recv;
     msb_fs_read_stream_close_fn ptr_msb_fs_read_stream_close;
@@ -465,6 +518,8 @@ struct msb_library {
     msb_image_inspect_fn ptr_msb_image_inspect;
     msb_image_remove_fn ptr_msb_image_remove;
     msb_image_prune_fn ptr_msb_image_prune;
+    msb_image_prune_with_options_fn ptr_msb_image_prune_with_options;
+    msb_image_prune_supports_cache_dir_fn ptr_msb_image_prune_supports_cache_dir;
     msb_service_create_fn ptr_msb_service_create;
     msb_service_get_fn ptr_msb_service_get;
     msb_service_list_fn ptr_msb_service_list;
@@ -509,6 +564,10 @@ bool provider_has_secret_policy_modification(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_secret_policy_modification") != NULL;
 }
 bool has_secret_policy_modification(void) { return provider_has_secret_policy_modification(&default_library); }
+
+bool provider_has_sandbox_secret_passthrough(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_secret_passthrough") != NULL;
+}
 
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
@@ -571,6 +630,12 @@ void provider_call_msb_snapshot_object_close(msb_library *library, uint64_t hand
     if (library->ptr_msb_snapshot_object_close) library->ptr_msb_snapshot_object_close(handle);
 }
 void call_msb_snapshot_object_close(uint64_t handle) { provider_call_msb_snapshot_object_close(&default_library, handle); }
+
+bool provider_has_modify_mounts(msb_library *library) {
+    if (!library->handle) return false;
+    msb_sandbox_modify_mounts_supported_fn supported = (msb_sandbox_modify_mounts_supported_fn)dlsym(library->handle, "msb_sandbox_modify_mounts_supported");
+    return supported != NULL && supported();
+}
 
 // Loader errors are owned by the selected table until copied by its caller.
 
@@ -657,6 +722,10 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_context_create);
 	RESOLVE_OPTIONAL(msb_context_operation);
 	RESOLVE_OPTIONAL(msb_context_release);
+	RESOLVE_OPTIONAL(msb_secret_store_status);
+	RESOLVE_OPTIONAL(msb_secret_store_verify);
+	RESOLVE_OPTIONAL(msb_secret_store_set);
+	RESOLVE_OPTIONAL(msb_secret_store_remove);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_list);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_operation);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_wait_for_status);
@@ -692,6 +761,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_read);
 	RESOLVE(msb_fs_write);
 	RESOLVE(msb_fs_list);
+	RESOLVE_OPTIONAL(msb_fs_list_owned);
 	RESOLVE(msb_fs_stat);
 	RESOLVE(msb_fs_copy_from_host);
 	RESOLVE(msb_fs_copy_to_host);
@@ -701,6 +771,17 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_copy);
 	RESOLVE(msb_fs_rename);
 	RESOLVE(msb_fs_exists);
+	RESOLVE_OPTIONAL(msb_fs_open_file);
+	RESOLVE_OPTIONAL(msb_fs_open_dir);
+	RESOLVE_OPTIONAL(msb_fs_handle_close);
+	RESOLVE_OPTIONAL(msb_fs_handle_stat);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_owned);
+	RESOLVE_OPTIONAL(msb_fs_handle_write);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_stream);
+	RESOLVE_OPTIONAL(msb_fs_handle_write_stream);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_dir_owned);
+	RESOLVE_OPTIONAL(msb_fs_set_stat);
+	RESOLVE_OPTIONAL(msb_fs_handle_set_stat);
 	RESOLVE(msb_sandbox_metrics_stream);
 	RESOLVE(msb_metrics_recv);
 	RESOLVE(msb_metrics_close);
@@ -738,6 +819,14 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_volume_get);
 	RESOLVE(msb_volume_get_default);
 	RESOLVE(msb_volume_fs_op);
+	RESOLVE_OPTIONAL(msb_volume_fs_op_owned);
+	RESOLVE_OPTIONAL(msb_volume_fs_read_stream);
+	RESOLVE_OPTIONAL(msb_volume_fs_read_stream_recv);
+	RESOLVE_OPTIONAL(msb_volume_fs_read_stream_close);
+	RESOLVE_OPTIONAL(msb_volume_fs_write_stream);
+	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_write);
+	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_close);
+	RESOLVE_OPTIONAL(msb_volume_fs_write_stream_abort);
 	RESOLVE(msb_fs_read_stream);
 	RESOLVE(msb_fs_read_stream_recv);
 	RESOLVE(msb_fs_read_stream_close);
@@ -761,6 +850,8 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_image_inspect);
 	RESOLVE(msb_image_remove);
 	RESOLVE(msb_image_prune);
+	RESOLVE_OPTIONAL(msb_image_prune_with_options);
+	RESOLVE_OPTIONAL(msb_image_prune_supports_cache_dir);
 	RESOLVE_OPTIONAL(msb_storage_usage);
 	RESOLVE_OPTIONAL(msb_snapshot_object);
 	RESOLVE_OPTIONAL(msb_snapshot_object_owned);
@@ -1012,6 +1103,26 @@ char * provider_call_msb_context_operation(msb_library *library, uint64_t cancel
 char * call_msb_context_operation(uint64_t cancel, uint64_t handle, const char *request, uint8_t *buf, size_t len) { return provider_call_msb_context_operation(&default_library, cancel, handle, request, buf, len); }
 void provider_call_msb_context_release(msb_library *library, uint64_t handle) { if (library->ptr_msb_context_release) library->ptr_msb_context_release(handle); }
 void call_msb_context_release(uint64_t handle) { provider_call_msb_context_release(&default_library, handle); }
+bool provider_has_host_secret_store(msb_library *library) {
+	return library->handle
+		&& dlsym(library->handle, "msb_supports_host_secret_store") != NULL
+		&& library->ptr_msb_secret_store_status != NULL
+		&& library->ptr_msb_secret_store_verify != NULL
+		&& library->ptr_msb_secret_store_set != NULL
+		&& library->ptr_msb_secret_store_remove != NULL;
+}
+char * provider_call_msb_secret_store_status(msb_library *library, uint64_t cancel_id, uint64_t context_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_status ? library->ptr_msb_secret_store_status(cancel_id, context_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_verify(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_verify ? library->ptr_msb_secret_store_verify(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_set(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, const uint8_t *value, size_t value_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_set ? library->ptr_msb_secret_store_set(cancel_id, context_handle, reference, value, value_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_remove(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_remove ? library->ptr_msb_secret_store_remove(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
 int provider_has_sandbox_resource_wait(msb_library *library) {
     return library->ptr_msb_sandbox_resource_wait_for_status != NULL;
 }
@@ -1166,6 +1277,12 @@ char * provider_call_msb_fs_list(msb_library *library, uint64_t cancel_id, uint6
 	return library->ptr_msb_fs_list ? library->ptr_msb_fs_list(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_list(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_list(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_msb_fs_list_owned(msb_library *library) { return library->ptr_msb_fs_list_owned != NULL; }
+bool has_msb_fs_list_owned(void) { return provider_has_msb_fs_list_owned(&default_library); }
+char * provider_call_msb_fs_list_owned(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) {
+	return library->ptr_msb_fs_list_owned(cancel_id, handle, path, out, len);
+}
+char * call_msb_fs_list_owned(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) { return provider_call_msb_fs_list_owned(&default_library, cancel_id, handle, path, out, len); }
 char * provider_call_msb_fs_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_stat ? library->ptr_msb_fs_stat(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -1202,6 +1319,54 @@ char * provider_call_msb_fs_exists(msb_library *library, uint64_t cancel_id, uin
 	return library->ptr_msb_fs_exists ? library->ptr_msb_fs_exists(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_exists(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_exists(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_fs_handles(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handles") != NULL;
+}
+bool provider_has_fs_handle_io(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_io") != NULL;
+}
+bool provider_has_fs_handle_streams(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_streams") != NULL;
+}
+bool provider_has_fs_handle_dir_reads(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_dir_reads") != NULL;
+}
+char * provider_call_msb_fs_open_file(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_open_file ? library->ptr_msb_fs_open_file(cancel_id, handle, path, opts_json, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_open_dir(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_open_dir ? library->ptr_msb_fs_open_dir(cancel_id, handle, path, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_close(msb_library *library, uint64_t fs_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_close ? library->ptr_msb_fs_handle_close(fs_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_stat(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_stat ? library->ptr_msb_fs_handle_stat(cancel_id, fs_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_owned(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t **out, size_t *out_len) {
+	return library->ptr_msb_fs_handle_read_owned ? library->ptr_msb_fs_handle_read_owned(cancel_id, fs_handle, offset, len, has_len, out, out_len) : NULL;
+}
+char * provider_call_msb_fs_handle_write(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_write ? library->ptr_msb_fs_handle_write(cancel_id, fs_handle, offset, data_b64, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_read_stream ? library->ptr_msb_fs_handle_read_stream(cancel_id, fs_handle, offset, len, has_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_write_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_write_stream ? library->ptr_msb_fs_handle_write_stream(cancel_id, fs_handle, offset, len, has_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_dir_owned(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint32_t limit, bool has_limit, uint8_t **out, size_t *out_len) {
+	return library->ptr_msb_fs_handle_read_dir_owned ? library->ptr_msb_fs_handle_read_dir_owned(cancel_id, fs_handle, limit, has_limit, out, out_len) : NULL;
+}
+bool provider_has_fs_set_stat(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_set_stat") != NULL;
+}
+char * provider_call_msb_fs_set_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, bool follow_symlink, const char *attrs_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_set_stat ? library->ptr_msb_fs_set_stat(cancel_id, handle, path, follow_symlink, attrs_json, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_set_stat(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, const char *attrs_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_set_stat ? library->ptr_msb_fs_handle_set_stat(cancel_id, fs_handle, attrs_json, buf, buf_len) : NULL;
+}
 char * provider_call_msb_sandbox_metrics_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_metrics_stream ? library->ptr_msb_sandbox_metrics_stream(cancel_id, handle, interval_ms, buf, buf_len) : NULL;
 }
@@ -1247,6 +1412,21 @@ char * provider_call_msb_sandbox_modify(msb_library *library, uint64_t cancel_id
 }
 char * call_msb_sandbox_modify(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_modify(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
 bool provider_has_execution_result(msb_library *library) { return library->ptr_msb_execution_result != NULL; }
+bool provider_has_exec_stdin_bytes(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_stdin_bytes") != NULL;
+}
+bool provider_has_metrics_sample_options(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_metrics_sample_options") != NULL;
+}
+bool provider_has_attach_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_attach_rlimits") != NULL;
+}
+bool provider_has_exec_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_rlimits") != NULL;
+}
+bool provider_has_sandbox_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -1334,6 +1514,43 @@ char * provider_call_msb_volume_fs_op(msb_library *library, uint64_t cancel_id, 
 	return library->ptr_msb_volume_fs_op ? library->ptr_msb_volume_fs_op(cancel_id, name, op, args_json, buf, buf_len) : NULL;
 }
 char * call_msb_volume_fs_op(uint64_t cancel_id, const char *name, const char *op, const char *args_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_volume_fs_op(&default_library, cancel_id, name, op, args_json, buf, buf_len); }
+bool provider_has_msb_volume_fs_op_owned(msb_library *library) { return library->ptr_msb_volume_fs_op_owned != NULL; }
+char * provider_call_msb_volume_fs_op_owned(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *op, const char *args_json, uint8_t **out, size_t *len) {
+	return library->ptr_msb_volume_fs_op_owned ? library->ptr_msb_volume_fs_op_owned(cancel_id, resource_handle, name, op, args_json, out, len) : NULL;
+}
+bool provider_has_volume_fs_streams(msb_library *library) {
+	return library->handle && dlsym(library->handle, "msb_supports_volume_fs_streams") != NULL;
+}
+bool provider_has_volume_fs_stream_symbols(msb_library *library) {
+	return library->ptr_msb_volume_fs_read_stream
+		&& library->ptr_msb_volume_fs_read_stream_recv
+		&& library->ptr_msb_volume_fs_read_stream_close
+		&& library->ptr_msb_volume_fs_write_stream
+		&& library->ptr_msb_volume_fs_write_stream_write
+		&& library->ptr_msb_volume_fs_write_stream_close
+		&& library->ptr_msb_volume_fs_write_stream_abort;
+}
+char * provider_call_msb_volume_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_read_stream ? library->ptr_msb_volume_fs_read_stream(cancel_id, resource_handle, name, path, clean_path, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_read_stream_recv(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_read_stream_recv ? library->ptr_msb_volume_fs_read_stream_recv(cancel_id, stream_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_read_stream_close(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_read_stream_close ? library->ptr_msb_volume_fs_read_stream_close(stream_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_write_stream(msb_library *library, uint64_t cancel_id, uint64_t resource_handle, const char *name, const char *path, const char *clean_path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream ? library->ptr_msb_volume_fs_write_stream(cancel_id, resource_handle, name, path, clean_path, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_write_stream_write(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, const char *data_b64, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream_write ? library->ptr_msb_volume_fs_write_stream_write(cancel_id, stream_handle, data_b64, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_write_stream_close(msb_library *library, uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream_close ? library->ptr_msb_volume_fs_write_stream_close(cancel_id, stream_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_volume_fs_write_stream_abort(msb_library *library, uint64_t stream_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_volume_fs_write_stream_abort ? library->ptr_msb_volume_fs_write_stream_abort(stream_handle, buf, buf_len) : NULL;
+}
 char * provider_call_msb_fs_read_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_read_stream ? library->ptr_msb_fs_read_stream(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -1478,6 +1695,14 @@ char * provider_call_msb_storage_prune(msb_library *library, uint64_t cancel_id,
 	return library->ptr_msb_storage_prune ? library->ptr_msb_storage_prune(cancel_id, options_json, buf, buf_len) : NULL;
 }
 char * call_msb_storage_prune(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_storage_prune(&default_library, cancel_id, options_json, buf, buf_len); }
+bool provider_has_msb_image_prune_with_options(msb_library *library) { return library->ptr_msb_image_prune_with_options != NULL; }
+bool has_msb_image_prune_with_options(void) { return provider_has_msb_image_prune_with_options(&default_library); }
+bool provider_has_msb_image_prune_supports_cache_dir(msb_library *library) { return library->ptr_msb_image_prune_supports_cache_dir != NULL && library->ptr_msb_image_prune_supports_cache_dir(); }
+bool has_msb_image_prune_supports_cache_dir(void) { return provider_has_msb_image_prune_supports_cache_dir(&default_library); }
+char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_image_prune_with_options ? library->ptr_msb_image_prune_with_options(cancel_id, options_json, buf, buf_len) : NULL;
+}
+char * call_msb_image_prune_with_options(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_image_prune_with_options(&default_library, cancel_id, options_json, buf, buf_len); }
 char * provider_call_msb_image_load(msb_library *library, uint64_t cancel_id, const char *input_path, const char *tags_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_image_load ? library->ptr_msb_image_load(cancel_id, input_path, tags_json, buf, buf_len) : NULL;
 }
@@ -1607,6 +1832,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1625,6 +1851,9 @@ const KindLibraryNotLoaded = "library_not_loaded"
 var (
 	loadOnce sync.Once
 	loadErr  error
+	// loadedPath records the path a successful load opened. Reads after Load
+	// returns are safe because sync.Once publishes them with happens-before.
+	loadedPath string
 )
 
 // Load opens the shared library at path and resolves every msb_* symbol.
@@ -1639,6 +1868,8 @@ func Load(path string) error {
 		defer C.free(unsafe.Pointer(cPath))
 		if errMsg := C.load_microsandbox(cPath); errMsg != nil {
 			loadErr = fmt.Errorf("%s", C.GoString(errMsg))
+		} else {
+			loadedPath = path
 		}
 	})
 	return loadErr
@@ -1734,6 +1965,10 @@ type Error struct {
 	ResizeStatus json.RawMessage                `json:"resize_status,omitempty"`
 	// Local volume errors retain host errno/Win32 identity. Older libraries omit it.
 	OSError *int32 `json:"os_error,omitempty"`
+	// Local volume errors identify the failing side path. Older libraries omit it.
+	VolumePath string `json:"volume_path,omitempty"`
+	// Local volume stream writes report bytes already written before failure.
+	BytesWritten *int64 `json:"bytes_written,omitempty"`
 }
 
 // SnapshotImportDetails keeps publication certainty across the native boundary.
@@ -2144,42 +2379,45 @@ type SandboxPage struct {
 // Zero-valued scalar fields are omitted; pointer fields preserve explicit zero.
 // The Rust side applies defaults when optional fields are absent.
 type CreateOptions struct {
-	ContextHandle        uint64               `json:"context_handle,omitempty"`
-	CreationProgress     uint64               `json:"creation_progress,omitempty"`
-	Image                string               `json:"image,omitempty"`
-	ImageFstype          string               `json:"image_fstype,omitempty"`
-	ImageBind            string               `json:"image_bind,omitempty"`
-	RootDisk             *RootDiskSpec        `json:"root_disk,omitempty"`
-	MemoryMiB            uint32               `json:"memory_mib,omitempty"`
-	CPUs                 uint8                `json:"cpus,omitempty"`
-	MaxMemoryMiB         uint32               `json:"max_memory_mib,omitempty"`
-	MaxCPUs              uint8                `json:"max_cpus,omitempty"`
-	CPUPlacement         string               `json:"cpu_placement,omitempty"`
-	PlacementProfile     string               `json:"placement_profile,omitempty"`
-	NestedVirt           *bool                `json:"nested_virt,omitempty"`
-	THP                  string               `json:"thp,omitempty"`
-	Workdir              string               `json:"workdir,omitempty"`
-	Shell                string               `json:"shell,omitempty"`
-	SecurityProfile      string               `json:"security_profile,omitempty"`
-	DeploymentProfile    string               `json:"deployment_profile,omitempty"`
-	Hostname             string               `json:"hostname,omitempty"`
-	User                 string               `json:"user,omitempty"`
-	Replace              bool                 `json:"replace,omitempty"`
-	ReplaceWithTimeoutMs *uint64              `json:"replace_with_timeout_ms,omitempty"`
-	Env                  map[string]string    `json:"env,omitempty"`
-	Labels               map[string]string    `json:"labels,omitempty"`
-	Detached             bool                 `json:"detached,omitempty"`
-	Ephemeral            bool                 `json:"ephemeral,omitempty"`
-	Entrypoint           *[]string            `json:"entrypoint,omitempty"`
-	Cmd                  *[]string            `json:"cmd,omitempty"`
-	Init                 *InitOptions         `json:"init,omitempty"`
-	LogLevel             string               `json:"log_level,omitempty"`
-	QuietLogs            bool                 `json:"quiet_logs,omitempty"`
-	Scripts              map[string]string    `json:"scripts,omitempty"`
-	PullPolicy           string               `json:"pull_policy,omitempty"`
-	MaxDurationSecs      uint64               `json:"max_duration_secs,omitempty"`
-	IdleTimeoutSecs      uint64               `json:"idle_timeout_secs,omitempty"`
-	RegistryAuth         *RegistryAuthOptions `json:"registry_auth,omitempty"`
+	ContextHandle           uint64               `json:"context_handle,omitempty"`
+	CreationProgress        uint64               `json:"creation_progress,omitempty"`
+	Image                   string               `json:"image,omitempty"`
+	ImageFstype             string               `json:"image_fstype,omitempty"`
+	ImageBind               string               `json:"image_bind,omitempty"`
+	RootDisk                *RootDiskSpec        `json:"root_disk,omitempty"`
+	MemoryMiB               uint32               `json:"memory_mib,omitempty"`
+	CPUs                    uint8                `json:"cpus,omitempty"`
+	MaxMemoryMiB            uint32               `json:"max_memory_mib,omitempty"`
+	MaxCPUs                 uint8                `json:"max_cpus,omitempty"`
+	CPUPlacement            string               `json:"cpu_placement,omitempty"`
+	PlacementProfile        string               `json:"placement_profile,omitempty"`
+	NestedVirt              *bool                `json:"nested_virt,omitempty"`
+	THP                     string               `json:"thp,omitempty"`
+	Workdir                 string               `json:"workdir,omitempty"`
+	Shell                   string               `json:"shell,omitempty"`
+	SecurityProfile         string               `json:"security_profile,omitempty"`
+	DeploymentProfile       string               `json:"deployment_profile,omitempty"`
+	Hostname                string               `json:"hostname,omitempty"`
+	User                    string               `json:"user,omitempty"`
+	Replace                 bool                 `json:"replace,omitempty"`
+	ReplaceWithTimeoutMs    *uint64              `json:"replace_with_timeout_ms,omitempty"`
+	Env                     map[string]string    `json:"env,omitempty"`
+	Labels                  map[string]string    `json:"labels,omitempty"`
+	Detached                bool                 `json:"detached,omitempty"`
+	Ephemeral               bool                 `json:"ephemeral,omitempty"`
+	Entrypoint              *[]string            `json:"entrypoint,omitempty"`
+	Cmd                     *[]string            `json:"cmd,omitempty"`
+	Init                    *InitOptions         `json:"init,omitempty"`
+	LogLevel                string               `json:"log_level,omitempty"`
+	QuietLogs               bool                 `json:"quiet_logs,omitempty"`
+	Scripts                 map[string]string    `json:"scripts,omitempty"`
+	PullPolicy              string               `json:"pull_policy,omitempty"`
+	MaxDurationSecs         uint64               `json:"max_duration_secs,omitempty"`
+	IdleTimeoutSecs         uint64               `json:"idle_timeout_secs,omitempty"`
+	MetricsSampleIntervalMs *uint64              `json:"metrics_sample_interval_ms,omitempty"`
+	DisableMetricsSample    bool                 `json:"disable_metrics_sample,omitempty"`
+	Rlimits                 []Rlimit             `json:"rlimits,omitempty"`
+	RegistryAuth            *RegistryAuthOptions `json:"registry_auth,omitempty"`
 	// RegistryAnonymous pulls without credentials. Mutually exclusive with
 	// RegistryAuth; libraries that predate it reject the request.
 	RegistryAnonymous     bool   `json:"registry_anonymous,omitempty"`
@@ -2199,6 +2437,8 @@ type CreateOptions struct {
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
+
+	AllowSecretPlaceholdersFor []string `json:"allow_secret_placeholders_for,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -2314,8 +2554,9 @@ type OutboundProxyOptions struct {
 
 // SecretSourceOptions is the JSON representation of a host-side secret source.
 type SecretSourceOptions struct {
-	Kind string `json:"kind"`
-	Var  string `json:"var,omitempty"`
+	Kind      string `json:"kind"`
+	Var       string `json:"var,omitempty"`
+	Reference string `json:"reference,omitempty"`
 }
 
 // PortBindingOptions publishes a host port on a specific host bind address.
@@ -3177,6 +3418,8 @@ type ExecOptions struct {
 	TTY         bool              `json:"tty,omitempty"`
 	User        string            `json:"user,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
+	StdinB64    *string           `json:"stdin_b64,omitempty"`
+	Rlimits     []Rlimit          `json:"rlimits,omitempty"`
 }
 
 // ExecResult is the collected output of a completed command.
@@ -3210,9 +3453,59 @@ func (s *Sandbox) ShellPath(ctx context.Context) (string, error) {
 }
 
 // Exec runs cmd in the sandbox and collects its output.
+func (library *Library) requireExecStdinBytes() error {
+	if !bool(C.provider_has_exec_stdin_bytes(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "fixed stdin bytes require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecStdinBytes refuses fixed stdin bytes on a native library that
+// predates the capability marker. Callers use it before other native work,
+// such as configured-shell lookup.
+func (s *Sandbox) RequireExecStdinBytes() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecStdinBytes()
+}
+
+func (library *Library) requireExecRlimits() error {
+	if !bool(C.provider_has_exec_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "per-exec resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecRlimits refuses per-exec limits on a native library that predates
+// the capability marker. Callers use it before other native work, such as
+// configured-shell lookup.
+func (s *Sandbox) RequireExecRlimits() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecRlimits()
+}
+
 func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "exec", cmd, opts)
@@ -3240,6 +3533,16 @@ func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*Exec
 func (s *Sandbox) ExecDefault(ctx context.Context, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "default", "", opts)
@@ -3796,6 +4099,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
+	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
 		return nil, fmt.Errorf("marshal exec opts: %w", err)
@@ -3824,6 +4137,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 func (s *Sandbox) ExecDefaultStream(ctx context.Context, opts ExecOptions) (*ExecStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
@@ -3986,6 +4309,7 @@ type Metrics struct {
 	UpperFreeBytes          *uint64       `json:"upper_free_bytes"`
 	UpperHostAllocatedBytes *uint64       `json:"upper_host_allocated_bytes"`
 	UptimeSecs              uint64        `json:"uptime_secs"`
+	TimestampUnixMs         *int64        `json:"timestamp_unix_ms"`
 	Uptime                  time.Duration `json:"-"`
 }
 
@@ -4043,7 +4367,12 @@ func (s *Sandbox) MetricsStream(ctx context.Context, intervalMs uint64) (*Metric
 }
 
 // Recv blocks until the next metrics snapshot is available or the context is cancelled.
-// Returns nil when the stream has ended (the sandbox exited).
+//
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Calling Recv after Close reports an invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return nil, err
@@ -4070,6 +4399,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse metrics_recv: %w", err)
@@ -4092,6 +4422,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}
 	return m, nil
@@ -4190,8 +4521,7 @@ func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
 	return &entry, nil
 }
 
-// Close drops the stream handle. The background Rust task stops when the
-// channel is closed.
+// Close drops the stream handle, waking a pending read and stopping the driver.
 func (h *LogStreamHandle) Close() error {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return err
@@ -4302,12 +4632,30 @@ func (h *ExecStreamHandle) Kill(ctx context.Context) error {
 // Attach
 
 // AttachOptions configures a single Attach call.
+// Rlimit is one resource limit in the internal attach wire shape.
+type Rlimit struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
 type AttachOptions struct {
 	Args       []string          `json:"args,omitempty"`
 	Cwd        string            `json:"cwd,omitempty"`
 	User       string            `json:"user,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	DetachKeys string            `json:"detach_keys,omitempty"`
+	Rlimits    []Rlimit          `json:"rlimits,omitempty"`
+}
+
+func (library *Library) requireAttachRlimits() error {
+	if !bool(C.provider_has_attach_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "attach resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
 }
 
 // Attach starts an interactive PTY session running cmd with the given options.
@@ -4315,6 +4663,11 @@ type AttachOptions struct {
 func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4343,6 +4696,11 @@ func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (i
 func (s *Sandbox) AttachDefault(ctx context.Context, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4392,10 +4750,14 @@ func (s *Sandbox) AttachShell(ctx context.Context) (int, error) {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"` // "file" | "dir" | "symlink" | "other"
-	Size int64  `json:"size"`
-	Mode uint32 `json:"mode"`
+	Path         string `json:"path"`
+	Kind         string `json:"kind"` // "file" | "directory" | "symlink" | "other"
+	Size         int64  `json:"size"`
+	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
+	AccessedUnix *int64 `json:"accessed_unix"`
+	ModifiedUnix *int64 `json:"modified_unix"`
 }
 
 // FsStat is file or directory metadata.
@@ -4403,19 +4765,36 @@ type FsStat struct {
 	Kind         string `json:"kind"`
 	Size         int64  `json:"size"`
 	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
 	Readonly     bool   `json:"readonly"`
+	AccessedUnix *int64 `json:"accessed_unix"`
 	ModifiedUnix *int64 `json:"modified_unix"`
+	CreatedUnix  *int64 `json:"created_unix"`
 }
 
-// IsDir reports whether the entry is a directory.
-func (s *FsStat) IsDir() bool { return s.Kind == "directory" }
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (e *FsEntry) AccessTime() time.Time { return unixOrZero(e.AccessedUnix) }
 
 // ModTime returns the modified timestamp, or the zero value if absent.
-func (s *FsStat) ModTime() time.Time {
-	if s.ModifiedUnix == nil {
+func (e *FsEntry) ModTime() time.Time { return unixOrZero(e.ModifiedUnix) }
+
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (s *FsStat) AccessTime() time.Time { return unixOrZero(s.AccessedUnix) }
+
+// ModTime returns the modified timestamp, or the zero value if absent.
+func (s *FsStat) ModTime() time.Time { return unixOrZero(s.ModifiedUnix) }
+
+// CreatedTime returns the creation timestamp, or the zero value if absent.
+func (s *FsStat) CreatedTime() time.Time { return unixOrZero(s.CreatedUnix) }
+
+// unixOrZero converts optional Unix seconds to a time, returning the zero
+// value when the guest did not report the timestamp.
+func unixOrZero(seconds *int64) time.Time {
+	if seconds == nil {
 		return time.Time{}
 	}
-	return time.Unix(*s.ModifiedUnix, 0)
+	return time.Unix(*seconds, 0)
 }
 
 // FsRead reads a file from the sandbox. Files larger than ~750 KiB may
@@ -4463,20 +4842,70 @@ func (s *Sandbox) FsList(ctx context.Context, path string) ([]FsEntry, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
-	if err != nil {
-		return nil, err
+	var payload []byte
+	if s.lib().hasFsListOwned() {
+		owned, err := s.lib().fsListOwned(ctx, uint64(s.h()), cPath)
+		if err != nil {
+			return nil, err
+		}
+		payload = owned
+	} else {
+		out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+			return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+		})
+		if err != nil {
+			return nil, err
+		}
+		payload = []byte(out)
 	}
+
 	var entries []FsEntry
-	if err := json.Unmarshal([]byte(out), &entries); err != nil {
+	if err := json.Unmarshal(payload, &entries); err != nil {
 		return nil, fmt.Errorf("parse fs_list: %w", err)
 	}
 	return entries, nil
+}
+
+// hasFsListOwned reports whether the selected provider exports the optional
+// exact-size filesystem list entry point.
+func (library *Library) hasFsListOwned() bool {
+	return bool(C.provider_has_msb_fs_list_owned(library.table))
+}
+
+// fsListOwned retrieves an exact-size response. callRaw waits for the native
+// call to finish on cancellation before the input and output slots are freed.
+func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
+	return library.callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, length *C.size_t) *C.char {
+		return C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
+	})
+}
+
+// callOwned runs one owned-response native call: Rust allocates an
+// exact-size buffer, and Go copies it and releases the allocation. callRaw
+// waits for the native call to finish on cancellation before the output
+// slots are freed. The invoke closure receives the cancel id and the two
+// output slots owned by this call.
+func (library *Library) callOwned(ctx context.Context, invoke func(cancelID C.uint64_t, out **C.uint8_t, length *C.size_t) *C.char) ([]byte, error) {
+	out, length, cleanup := library.allocRustBytesOut()
+	defer cleanup()
+	defer library.freeRustBytes(out, length)
+
+	if err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+		return invoke(cancelID, out, length)
+	}); err != nil {
+		return nil, err
+	}
+
+	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
+	ptr, size := *out, *length
+	*out, *length = nil, 0
+	return library.takeRustBytes(ptr, size), nil
 }
 
 // FsStat returns metadata for a file or directory.
@@ -4712,19 +5141,17 @@ func (s *Sandbox) FsReadStream(ctx context.Context, path string) (*FsReadStreamH
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_read_stream(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
+	}, abandonFsReadStreamOpen(s.lib(), "fs_read_stream"))
 	if err != nil {
 		return nil, err
 	}
-	var resp struct {
-		StreamHandle uint64 `json:"stream_handle"`
+	handle, err := decodeFsStreamHandle(out, "fs_read_stream")
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("parse fs_read_stream: %w", err)
-	}
-	return &FsReadStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+	return &FsReadStreamHandle{library: s.lib(), handle: handle}, nil
 }
 
 // FsWriteStreamHandle is an open write stream to a guest file.
@@ -4766,19 +5193,541 @@ func (s *Sandbox) FsWriteStream(ctx context.Context, path string) (*FsWriteStrea
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_write_stream(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
+	}, abandonFsWriteStreamOpen(s.lib(), "fs_write_stream"))
 	if err != nil {
 		return nil, err
 	}
+	handle, err := decodeFsStreamHandle(out, "fs_write_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &FsWriteStreamHandle{library: s.lib(), handle: handle}, nil
+}
+
+// =============================================================================
+// Filesystem handles — FsHandleHandle
+// =============================================================================
+
+// FsOpenOptions is the JSON payload accepted by msb_fs_open_file. The
+// snake_case keys match the protocol's FsOpenOptions; the public SDK maps its
+// PascalCase fields onto this shape before crossing the FFI boundary.
+type FsOpenOptions struct {
+	Read      bool    `json:"read"`
+	Write     bool    `json:"write"`
+	Append    bool    `json:"append"`
+	Create    bool    `json:"create"`
+	Truncate  bool    `json:"truncate"`
+	CreateNew bool    `json:"create_new"`
+	Mode      *uint32 `json:"mode,omitempty"`
+	User      *string `json:"user,omitempty"`
+}
+
+// FsSetAttrs is the JSON payload accepted by the set-stat entry points. The
+// snake_case keys match the protocol's FsSetAttrs; nil fields are omitted so
+// the guest leaves them unchanged. Times are whole Unix seconds.
+type FsSetAttrs struct {
+	Mode  *uint32 `json:"mode,omitempty"`
+	UID   *uint32 `json:"uid,omitempty"`
+	GID   *uint32 `json:"gid,omitempty"`
+	Size  *uint64 `json:"size,omitempty"`
+	Atime *int64  `json:"atime,omitempty"`
+	Mtime *int64  `json:"mtime,omitempty"`
+}
+
+// FsHandleHandle is an opaque handle to a Rust-side open guest file or
+// directory. The Rust handle retains the run that opened it, so the handle
+// stays usable after Sandbox.Close. Release it with Close.
+type FsHandleHandle struct {
+	library *Library
+
+	handle C.uint64_t
+}
+
+// requireFsHandles refuses owned filesystem handles on a native library that
+// predates the capability marker, before any registry or guest access.
+func (library *Library) requireFsHandles() error {
+	if !bool(C.provider_has_fs_handles(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "owned filesystem handles require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// requireFsHandleIO refuses positional reads and writes on a native library
+// that predates the handle-IO marker, before any registry or guest access.
+func (library *Library) requireFsHandleIO() error {
+	if !bool(C.provider_has_fs_handle_io(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "positional filesystem reads and writes require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// requireFsHandleStreams refuses handle streams on a native library that
+// predates the handle-stream marker, before any registry or guest access.
+func (library *Library) requireFsHandleStreams() error {
+	if !bool(C.provider_has_fs_handle_streams(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "filesystem handle streams require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// requireFsHandleDirReads refuses directory handle reads on a native library
+// that predates the directory-read marker, before any registry or guest
+// access.
+func (library *Library) requireFsHandleDirReads() error {
+	if !bool(C.provider_has_fs_handle_dir_reads(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "filesystem directory handle reads require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// requireFsSetStat refuses metadata mutation on a native library that
+// predates the set-stat marker, before any registry or guest access.
+func (library *Library) requireFsSetStat() error {
+	if !bool(C.provider_has_fs_set_stat(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "filesystem metadata mutation requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// lengthArgs maps the Go optional length onto the FFI (has_len, len) pair. A
+// nil length means unbounded; a supplied zero is a real bound.
+func lengthArgs(length *uint64) (C.bool, C.uint64_t) {
+	if length == nil {
+		return C.bool(false), C.uint64_t(0)
+	}
+	return C.bool(true), C.uint64_t(*length)
+}
+
+// dirLimitArgs maps the Go optional directory limit onto the FFI
+// (has_limit, limit) pair. A nil limit asks for the guest default; a supplied
+// zero is passed through instead of being rewritten.
+func dirLimitArgs(limit *uint32) (C.bool, C.uint32_t) {
+	if limit == nil {
+		return C.bool(false), C.uint32_t(0)
+	}
+	return C.bool(true), C.uint32_t(*limit)
+}
+
+// decodeFsStreamHandle decodes an open response {"stream_handle":u64}. The Rust
+// registries allocate stream ids from 1, so a zero handle is rejected.
+func decodeFsStreamHandle(out, op string) (C.uint64_t, error) {
 	var resp struct {
 		StreamHandle uint64 `json:"stream_handle"`
 	}
 	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("parse fs_write_stream: %w", err)
+		return 0, fmt.Errorf("parse %s: %w", op, err)
 	}
-	return &FsWriteStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+	if resp.StreamHandle == 0 {
+		return 0, fmt.Errorf("%s returned an invalid stream handle", op)
+	}
+	return C.uint64_t(resp.StreamHandle), nil
+}
+
+// decodeFsHandle decodes an open response {"handle":u64}. The Rust registry
+// allocates ids from 1, so a zero handle is rejected as invalid.
+func decodeFsHandle(out, op string) (C.uint64_t, error) {
+	var resp struct {
+		Handle uint64 `json:"handle"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return 0, fmt.Errorf("parse %s: %w", op, err)
+	}
+	if resp.Handle == 0 {
+		return 0, fmt.Errorf("%s returned an invalid handle", op)
+	}
+	return C.uint64_t(resp.Handle), nil
+}
+
+// closeAbandonedFsHandle releases a handle published by an open whose result
+// could not reach the caller after cancellation. Malformed output publishes
+// nothing, so it is ignored.
+func closeAbandonedFsHandle(out, op string, release func(uint64)) {
+	handle, err := decodeFsHandle(out, op)
+	if err != nil {
+		return
+	}
+	release(uint64(handle))
+}
+
+// cStringPath converts a guest path to a C string. C.CString stops at the first
+// NUL byte, so an embedded NUL would silently truncate the path and the native
+// side would act on a prefix instead of the requested entry.
+func cStringPath(op, path string) (*C.char, error) {
+	if strings.ContainsRune(path, 0) {
+		return nil, &Error{
+			Kind:    KindInvalidArgument,
+			Message: fmt.Sprintf("%s rejected a path containing a NUL byte", op),
+		}
+	}
+	return C.CString(path), nil
+}
+
+// closeAbandonedFsStream releases a stream published by a stream open whose
+// result could not reach the caller after cancellation. The stream registry
+// keeps its guest file and sandbox run alive until the id is released.
+// Malformed output publishes nothing, so it is ignored.
+func closeAbandonedFsStream(out, op string, release func(uint64)) {
+	stream, err := decodeFsStreamHandle(out, op)
+	if err != nil {
+		return
+	}
+	release(uint64(stream))
+}
+
+// abandonedStreamCloseTimeout bounds finalising a write stream whose open
+// result was abandoned after cancellation. The native close removes the
+// registry entry before waiting, so this only bounds the guest confirmation.
+const abandonedStreamCloseTimeout = 10 * time.Second
+
+// abandonFsReadStreamOpen returns the cleanup callback for a cancelled read
+// stream open. Releasing the id closes the guest file and drops its retained
+// sandbox run.
+func abandonFsReadStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			_ = (&FsReadStreamHandle{library: library, handle: C.uint64_t(stream)}).Close()
+		})
+	}
+}
+
+// abandonFsWriteStreamOpen finalises a write stream published by an open whose
+// result could not reach the caller. The caller's context is already cancelled,
+// so a bounded fresh context finalises or releases the stream instead.
+func abandonFsWriteStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			ctx, cancel := context.WithTimeout(context.Background(), abandonedStreamCloseTimeout)
+			defer cancel()
+			_ = (&FsWriteStreamHandle{library: library, handle: C.uint64_t(stream)}).Close(ctx)
+		})
+	}
+}
+
+// abandonVolumeFsReadStreamOpen releases a volume read stream published by an
+// open whose result could not reach the caller.
+func abandonVolumeFsReadStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			_ = (&VolumeFsReadStreamHandle{library: library, handle: C.uint64_t(stream)}).Close()
+		})
+	}
+}
+
+// abandonVolumeFsWriteStreamOpen aborts a volume write stream published by an
+// open whose result could not reach the caller without finalizing a 0-byte upload.
+func abandonVolumeFsWriteStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			_ = (&VolumeFsWriteStreamHandle{library: library, handle: C.uint64_t(stream)}).Abort()
+		})
+	}
+}
+
+// abandonFsOpen returns the cleanup callback for a cancelled open. The Rust
+// registry keeps the guest file open until the id is released, so a successful
+// open that loses the cancellation race must be closed here.
+func (s *Sandbox) abandonFsOpen(op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsHandle(out, op, func(handle uint64) {
+			_ = (&FsHandleHandle{library: s.lib(), handle: C.uint64_t(handle)}).Close()
+		})
+	}
+}
+
+// FsOpenFile opens a guest file and registers an owned Rust-side handle.
+// Local, SDK-owned sandboxes only: the core rejects other backends with an
+// unsupported-operation error.
+func (s *Sandbox) FsOpenFile(ctx context.Context, path string, opts FsOpenOptions) (*FsHandleHandle, error) {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := s.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	optsJSON, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal fs open options: %w", err)
+	}
+	cPath, err := cStringPath("fs_open_file", path)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	cOpts := C.CString(string(optsJSON))
+	defer C.free(unsafe.Pointer(cOpts))
+
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_open_file(s.lib().table, cancelID, s.h(), cPath, cOpts, buf, bufLen)
+	}, s.abandonFsOpen("fs_open_file"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsHandle(out, "fs_open_file")
+	if err != nil {
+		return nil, err
+	}
+	return &FsHandleHandle{library: s.lib(), handle: handle}, nil
+}
+
+// FsOpenDir opens a guest directory and registers an owned Rust-side handle.
+// Local, SDK-owned sandboxes only: the core rejects other backends with an
+// unsupported-operation error.
+func (s *Sandbox) FsOpenDir(ctx context.Context, path string) (*FsHandleHandle, error) {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := s.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	cPath, err := cStringPath("fs_open_dir", path)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_open_dir(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+	}, s.abandonFsOpen("fs_open_dir"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsHandle(out, "fs_open_dir")
+	if err != nil {
+		return nil, err
+	}
+	return &FsHandleHandle{library: s.lib(), handle: handle}, nil
+}
+
+// FsSetStat updates metadata for a guest path. Nil attributes are omitted and
+// left unchanged. Path support and rejected values are the backend's decision;
+// a guest error is surfaced unchanged.
+func (s *Sandbox) FsSetStat(ctx context.Context, path string, followSymlink bool, attrs FsSetAttrs) error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	if err := s.lib().requireFsSetStat(); err != nil {
+		return err
+	}
+	attrsJSON, err := json.Marshal(attrs)
+	if err != nil {
+		return fmt.Errorf("marshal fs set attrs: %w", err)
+	}
+	cPath, err := cStringPath("fs_set_stat", path)
+	if err != nil {
+		return err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	cAttrs := C.CString(string(attrsJSON))
+	defer C.free(unsafe.Pointer(cAttrs))
+
+	_, err = s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_set_stat(s.lib().table, cancelID, s.h(), cPath, C.bool(followSymlink), cAttrs, buf, bufLen)
+	})
+	return err
+}
+
+// Close releases the Rust-side handle. Synchronous and not cancellable: the
+// registry entry is removed even when the guest close fails, so the id is
+// invalid afterwards either way.
+func (h *FsHandleHandle) Close() error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	buf := make([]byte, defaultBufSize)
+	return h.lib().errorFromPtr(C.provider_call_msb_fs_handle_close(
+		h.lib().table, h.handle, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf))))
+}
+
+// Stat returns metadata for the open entry, in the same shape as FsStat.
+// The handle stays registered.
+func (h *FsHandleHandle) Stat(ctx context.Context) (*FsStat, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_stat(h.lib().table, cancelID, h.handle, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var stat FsStat
+	if err := json.Unmarshal([]byte(out), &stat); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_stat: %w", err)
+	}
+	return &stat, nil
+}
+
+// SetStat updates metadata for the open handle. Nil attributes are omitted and
+// left unchanged. The handle stays registered; guest rejections are surfaced
+// unchanged.
+func (h *FsHandleHandle) SetStat(ctx context.Context, attrs FsSetAttrs) error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	if err := h.lib().requireFsSetStat(); err != nil {
+		return err
+	}
+	attrsJSON, err := json.Marshal(attrs)
+	if err != nil {
+		return fmt.Errorf("marshal fs set attrs: %w", err)
+	}
+	cAttrs := C.CString(string(attrsJSON))
+	defer C.free(unsafe.Pointer(cAttrs))
+
+	_, err = h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_set_stat(h.lib().table, cancelID, h.handle, cAttrs, buf, bufLen)
+	})
+	return err
+}
+
+// ReadAt reads bytes at an explicit offset. A nil length reads to EOF; a
+// non-nil length, including zero, bounds the read. The result uses an owned
+// exact-size response, so ranges larger than the legacy 1 MiB buffer work.
+func (h *FsHandleHandle) ReadAt(ctx context.Context, offset uint64, length *uint64) ([]byte, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleIO(); err != nil {
+		return nil, err
+	}
+	hasLen, lenValue := lengthArgs(length)
+	payload, err := h.lib().callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, outLen *C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_owned(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, out, outLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Data string `json:"data_b64"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_read: %w", err)
+	}
+	if response.Data == "" {
+		return []byte{}, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(response.Data)
+	if err != nil {
+		return nil, fmt.Errorf("decode fs_handle_read: %w", err)
+	}
+	return data, nil
+}
+
+// WriteAt writes data at an explicit offset without moving a shared file
+// position. The payload is base64-encoded for transport.
+func (h *FsHandleHandle) WriteAt(ctx context.Context, offset uint64, data []byte) error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	if err := h.lib().requireFsHandleIO(); err != nil {
+		return err
+	}
+	cData := C.CString(base64.StdEncoding.EncodeToString(data))
+	defer C.free(unsafe.Pointer(cData))
+	_, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_write(h.lib().table, cancelID, h.handle, C.uint64_t(offset), cData, buf, bufLen)
+	})
+	return err
+}
+
+// ReadDir returns the next directory entries from an open directory handle. A
+// nil limit asks for the guest default batch size; a supplied limit, including
+// zero, is passed through to the guest. An empty result means there are no
+// more entries.
+func (h *FsHandleHandle) ReadDir(ctx context.Context, limit *uint32) ([]FsEntry, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleDirReads(); err != nil {
+		return nil, err
+	}
+	hasLimit, limitValue := dirLimitArgs(limit)
+	payload, err := h.lib().callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, outLen *C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_dir_owned(h.lib().table, cancelID, h.handle, limitValue, hasLimit, out, outLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var entries []FsEntry
+	if err := json.Unmarshal(payload, &entries); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_read_dir: %w", err)
+	}
+	return entries, nil
+}
+
+// ReadStreamAt opens a chunked read from the handle at an explicit offset,
+// returning the existing FsReadStreamHandle. A nil length reads to EOF; a
+// supplied length, including zero, bounds the stream.
+func (h *FsHandleHandle) ReadStreamAt(ctx context.Context, offset uint64, length *uint64) (*FsReadStreamHandle, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleStreams(); err != nil {
+		return nil, err
+	}
+	hasLen, lenValue := lengthArgs(length)
+	out, err := h.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
+	}, abandonFsReadStreamOpen(h.lib(), "fs_handle_read_stream"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "fs_handle_read_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &FsReadStreamHandle{library: h.lib(), handle: handle}, nil
+}
+
+// WriteStreamAt opens a chunked write from the handle at an explicit offset,
+// returning the existing FsWriteStreamHandle. A nil length is unbounded; a
+// supplied length, including zero, is a bound. Close the stream to finalize.
+func (h *FsHandleHandle) WriteStreamAt(ctx context.Context, offset uint64, length *uint64) (*FsWriteStreamHandle, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleStreams(); err != nil {
+		return nil, err
+	}
+	hasLen, lenValue := lengthArgs(length)
+	out, err := h.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_write_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
+	}, abandonFsWriteStreamOpen(h.lib(), "fs_handle_write_stream"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "fs_handle_write_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &FsWriteStreamHandle{library: h.lib(), handle: handle}, nil
+}
+
+func (receiver *FsHandleHandle) lib() *Library {
+	if receiver.library != nil {
+		return receiver.library
+	}
+	return defaultLibrary()
 }
 
 // =============================================================================
@@ -4887,6 +5836,139 @@ func VolumeFsOp(ctx context.Context, name, op string, args any, result any) erro
 	return defaultLibrary().VolumeFsOp(ctx, name, op, args, result)
 }
 
+// VolumeFsOpOwned dispatches a volume filesystem operation that returns an
+// exact-size response. A retained resource targets its captured volume; a nil
+// resource uses the default library with handle 0 (bare target).
+func VolumeFsOpOwned(ctx context.Context, resource *PersistentResource, name, op string, args any, result any) error {
+	if resource == nil {
+		return defaultLibrary().volumeFsOpOwned(ctx, 0, name, op, args, result)
+	}
+	err := resource.lib().volumeFsOpOwned(ctx, resource.handle, name, op, args, result)
+	runtime.KeepAlive(resource)
+	return err
+}
+
+// =============================================================================
+// Volume filesystem streaming — VolumeFsReadStreamHandle / VolumeFsWriteStreamHandle
+// =============================================================================
+
+// VolumeFsReadStreamHandle is an open read stream from a volume file.
+type VolumeFsReadStreamHandle struct {
+	library *Library
+
+	handle C.uint64_t
+}
+
+// Recv returns the next chunk, or nil when EOF.
+func (h *VolumeFsReadStreamHandle) Recv(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	out, err := h.lib().callBuf(ctx, fsStreamBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_read_stream_recv(h.lib().table, cancelID, h.handle, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Done     bool   `json:"done"`
+		ChunkB64 string `json:"chunk_b64"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return nil, fmt.Errorf("parse volume_fs_read_stream_recv: %w", err)
+	}
+	if resp.Done {
+		return nil, nil
+	}
+	chunk, err := base64.StdEncoding.DecodeString(resp.ChunkB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode volume fs chunk: %w", err)
+	}
+	return chunk, nil
+}
+
+// Close releases the read stream handle.
+func (h *VolumeFsReadStreamHandle) Close() error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	buf := make([]byte, defaultBufSize)
+	errPtr := C.provider_call_msb_volume_fs_read_stream_close(h.lib().table, h.handle, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	return h.lib().errorFromPtr(errPtr)
+}
+
+// VolumeFsWriteStreamHandle is an open write stream to a volume file.
+type VolumeFsWriteStreamHandle struct {
+	library *Library
+
+	handle C.uint64_t
+}
+
+// Write sends a chunk of data to the volume file.
+func (h *VolumeFsWriteStreamHandle) Write(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	b64 := base64.StdEncoding.EncodeToString(data)
+	cData := C.CString(b64)
+	defer C.free(unsafe.Pointer(cData))
+	_, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_write_stream_write(h.lib().table, cancelID, h.handle, cData, buf, bufLen)
+	})
+	return err
+}
+
+// Close finalises the write and waits for confirmation.
+func (h *VolumeFsWriteStreamHandle) Close(ctx context.Context) error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	_, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_write_stream_close(h.lib().table, cancelID, h.handle, buf, bufLen)
+	})
+	return err
+}
+
+// Abort drops an unfinalised write stream handle without completing an upload.
+func (h *VolumeFsWriteStreamHandle) Abort() error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	buf := make([]byte, defaultBufSize)
+	errPtr := C.provider_call_msb_volume_fs_write_stream_abort(h.lib().table, h.handle, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	return h.lib().errorFromPtr(errPtr)
+}
+
+// OpenVolumeFsReadStream opens a streaming read from a volume file. A retained
+// resource targets its captured volume; a nil resource uses the default
+// library with handle 0 (bare target).
+func OpenVolumeFsReadStream(ctx context.Context, resource *PersistentResource, name, path, cleanPath string) (*VolumeFsReadStreamHandle, error) {
+	if resource == nil {
+		return defaultLibrary().volumeFsReadStream(ctx, 0, name, path, cleanPath)
+	}
+	handle, err := resource.lib().volumeFsReadStream(ctx, resource.handle, name, path, cleanPath)
+	runtime.KeepAlive(resource)
+	return handle, err
+}
+
+// OpenVolumeFsWriteStream opens a streaming write to a volume file. A retained
+// resource targets its captured volume; a nil resource uses the default
+// library with handle 0 (bare target).
+func OpenVolumeFsWriteStream(ctx context.Context, resource *PersistentResource, name, path, cleanPath string) (*VolumeFsWriteStreamHandle, error) {
+	if resource == nil {
+		return defaultLibrary().volumeFsWriteStream(ctx, 0, name, path, cleanPath)
+	}
+	handle, err := resource.lib().volumeFsWriteStream(ctx, resource.handle, name, path, cleanPath)
+	runtime.KeepAlive(resource)
+	return handle, err
+}
+
 // =============================================================================
 // Image cache
 // =============================================================================
@@ -4940,6 +6022,8 @@ type ImagePruneReportInfo struct {
 	LayersRemoved    uint32  `json:"layers_removed"`
 	FsmetaRemoved    uint32  `json:"fsmeta_removed"`
 	VMDKRemoved      uint32  `json:"vmdk_removed"`
+	FlatRefsRemoved  uint32  `json:"flat_refs_removed"`
+	FlatBlobsRemoved uint32  `json:"flat_blobs_removed"`
 	BytesReclaimed   *uint64 `json:"bytes_reclaimed"`
 }
 
@@ -5571,9 +6655,75 @@ func (library *Library) CloseCreationProgress(id uint64) error {
 	return err
 }
 
+func (library *Library) requireMetricsSampleOptions() error {
+	if !bool(C.provider_has_metrics_sample_options(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "metrics sampling options require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+func (library *Library) requireSandboxRlimits() error {
+	if !bool(C.provider_has_sandbox_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireSandboxRlimits refuses sandbox-wide limits on a native library that
+// predates the capability marker. Creation-progress helpers probe it before
+// opening a progress handle.
+func (library *Library) RequireSandboxRlimits() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	return library.requireSandboxRlimits()
+}
+
+// CheckSandboxSecretPassthrough checks support before opening a creation progress handle or dispatching.
+func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_sandbox_secret_passthrough(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide secret placeholder passthrough requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
+		return nil, err
+	}
+	if connectOrCreate && len(opts.Rlimits) > 0 {
+		return nil, &Error{
+			Kind:    KindInvalidConfig,
+			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := library.requireSandboxRlimits(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.MetricsSampleIntervalMs != nil || opts.DisableMetricsSample {
+		if err := library.requireMetricsSampleOptions(); err != nil {
+			return nil, err
+		}
 	}
 
 	optsJSON, err := json.Marshal(opts)
@@ -5715,6 +6865,20 @@ func (receiver *FsReadStreamHandle) lib() *Library {
 }
 
 func (receiver *FsWriteStreamHandle) lib() *Library {
+	if receiver.library != nil {
+		return receiver.library
+	}
+	return defaultLibrary()
+}
+
+func (receiver *VolumeFsReadStreamHandle) lib() *Library {
+	if receiver.library != nil {
+		return receiver.library
+	}
+	return defaultLibrary()
+}
+
+func (receiver *VolumeFsWriteStreamHandle) lib() *Library {
 	if receiver.library != nil {
 		return receiver.library
 	}
@@ -6411,6 +7575,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse sandbox_handle_metrics: %w", err)
@@ -6430,6 +7595,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}, nil
 }
@@ -6677,6 +7843,136 @@ func (library *Library) VolumeFsOp(ctx context.Context, name, op string, args an
 		return nil
 	}
 	if err := json.Unmarshal([]byte(out), result); err != nil {
+		return fmt.Errorf("parse volume fs response: %w", err)
+	}
+	return nil
+}
+
+// hasVolumeFsOpOwned reports whether the selected provider exports the optional
+// exact-size volume filesystem entry point.
+func (library *Library) hasVolumeFsOpOwned() bool {
+	return bool(C.provider_has_msb_volume_fs_op_owned(library.table))
+}
+
+// hasVolumeFsStreamSymbols reports whether the selected provider resolved all
+// volume filesystem stream entry points.
+func (library *Library) hasVolumeFsStreamSymbols() bool {
+	return bool(C.provider_has_volume_fs_stream_symbols(library.table))
+}
+
+// requireVolumeFsStreams refuses volume filesystem streams on a native library
+// that predates the capability marker or lacks any resolved stream entry point,
+// before any registry or volume access.
+func (library *Library) requireVolumeFsStreams() error {
+	if !bool(C.provider_has_volume_fs_streams(library.table)) || !library.hasVolumeFsStreamSymbols() {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "volume filesystem streams require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// volumeFsReadStream opens a volume read stream against either a retained
+// resource handle or a bare target name.
+func (library *Library) volumeFsReadStream(ctx context.Context, resourceHandle uint64, name, path, cleanPath string) (*VolumeFsReadStreamHandle, error) {
+	if err := library.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := library.requireVolumeFsStreams(); err != nil {
+		return nil, err
+	}
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	cPath, err := cStringPath("volume_fs_read_stream", path)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	cCleanPath, err := cStringPath("volume_fs_read_stream", cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cCleanPath))
+	out, err := library.callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_read_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, cCleanPath, buf, bufLen)
+	}, abandonVolumeFsReadStreamOpen(library, "volume_fs_read_stream"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "volume_fs_read_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &VolumeFsReadStreamHandle{library: library, handle: handle}, nil
+}
+
+// volumeFsWriteStream opens a volume write stream against either a retained
+// resource handle or a bare target name.
+func (library *Library) volumeFsWriteStream(ctx context.Context, resourceHandle uint64, name, path, cleanPath string) (*VolumeFsWriteStreamHandle, error) {
+	if err := library.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := library.requireVolumeFsStreams(); err != nil {
+		return nil, err
+	}
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	cPath, err := cStringPath("volume_fs_write_stream", path)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	cCleanPath, err := cStringPath("volume_fs_write_stream", cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cCleanPath))
+	out, err := library.callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_write_stream(library.table, cancelID, C.uint64_t(resourceHandle), cName, cPath, cCleanPath, buf, bufLen)
+	}, abandonVolumeFsWriteStreamOpen(library, "volume_fs_write_stream"))
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsStreamHandle(out, "volume_fs_write_stream")
+	if err != nil {
+		return nil, err
+	}
+	return &VolumeFsWriteStreamHandle{library: library, handle: handle}, nil
+}
+
+// volumeFsOpOwned retrieves an exact-size volume filesystem response. Metadata
+// operations do not fall back to the fixed-buffer entry point.
+func (library *Library) volumeFsOpOwned(ctx context.Context, resourceHandle uint64, name, op string, args any, result any) error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !library.hasVolumeFsOpOwned() {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "volume filesystem metadata operations require an updated microsandbox native library",
+		}
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Errorf("marshal volume fs args: %w", err)
+	}
+	cName := C.CString(name)
+	cOp := C.CString(op)
+	cArgs := C.CString(string(encoded))
+	defer C.free(unsafe.Pointer(cName))
+	defer C.free(unsafe.Pointer(cOp))
+	defer C.free(unsafe.Pointer(cArgs))
+	out, err := library.callOwned(ctx, func(cancelID C.uint64_t, outPtr **C.uint8_t, length *C.size_t) *C.char {
+		return C.provider_call_msb_volume_fs_op_owned(library.table, cancelID, C.uint64_t(resourceHandle), cName, cOp, cArgs, outPtr, length)
+	})
+	if err != nil {
+		return err
+	}
+	if result == nil {
+		return nil
+	}
+	if err := json.Unmarshal(out, result); err != nil {
 		return fmt.Errorf("parse volume fs response: %w", err)
 	}
 	return nil
@@ -7543,4 +8839,12 @@ func (library *Library) RequireSecretPolicyModification() error {
 		return fmt.Errorf("secret policy modification requires an updated native library")
 	}
 	return nil
+}
+
+// ModifyMountsSupported reports whether the native library applies mount changes.
+func (library *Library) ModifyMountsSupported() (bool, error) {
+	if err := library.ensureLoaded(); err != nil {
+		return false, err
+	}
+	return bool(C.provider_has_modify_mounts(library.table)), nil
 }

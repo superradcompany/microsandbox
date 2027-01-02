@@ -410,9 +410,12 @@ impl HostRun {
             .await;
 
         // Preserve old catalogs while releasing current runtime-owned fields.
+        let superseded_managed_refs =
+            crate::maintenance::load_superseded_active_managed_refs(&self.db, self.sandbox_id)
+                .await;
         match crate::maintenance::terminal_sandbox_update(&self.db).await {
             Ok(update) => {
-                let _ = update
+                if let Ok(result) = update
                     .col_expr(
                         sandbox_entity::Column::Status,
                         Expr::value(sandbox_entity::SandboxStatus::Stopped),
@@ -420,7 +423,15 @@ impl HostRun {
                     .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
                     .filter(sandbox_entity::Column::Id.eq(self.sandbox_id))
                     .exec(&self.db)
+                    .await
+                    && result.rows_affected > 0
+                {
+                    crate::maintenance::cleanup_managed_secrets(
+                        &self.config.run_dir,
+                        superseded_managed_refs,
+                    )
                     .await;
+                }
             }
             Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
         }
@@ -552,7 +563,7 @@ async fn insert_run(
         started_at: Set(Some(now)),
         ..Default::default()
     };
-    db.transaction(|txn| {
+    db.transaction_immediate(|txn| {
         let record = record.clone();
         async move {
             let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;

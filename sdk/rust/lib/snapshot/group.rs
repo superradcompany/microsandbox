@@ -142,7 +142,7 @@ impl Snapshot {
 
     /// Reopen a named history through the active backend, including a headless history.
     pub async fn get(name: impl AsRef<str>) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .get_group(backend.clone(), name.as_ref())
@@ -151,7 +151,7 @@ impl Snapshot {
 
     /// List installed groups. Standalone artifacts are not invented into groups.
     pub async fn list() -> MicrosandboxResult<Vec<Self>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.snapshot_ops().list_groups(backend.clone()).await
     }
 
@@ -169,7 +169,7 @@ impl Snapshot {
         files: &[PathBuf],
         configure: impl FnOnce(SnapshotImportOptions) -> SnapshotImportOptions,
     ) -> MicrosandboxResult<SnapshotImportResult> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend
             .snapshot_ops()
             .load_group(
@@ -189,7 +189,7 @@ impl Snapshot {
         identity: &Path,
         configure: impl FnOnce(SnapshotImportOptions) -> SnapshotImportOptions,
     ) -> MicrosandboxResult<SnapshotImportResult> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         let local = backend.as_local().ok_or_else(|| {
             MicrosandboxError::InvalidConfig("encrypted archives require the local backend".into())
         })?;
@@ -293,7 +293,7 @@ impl Snapshot {
         let checkpoint = self
             .backend
             .snapshot_ops()
-            .checkpoint(self.backend.clone(), config)
+            .checkpoint_group(self.backend.clone(), &self.reference, config)
             .await?;
         let head_update = captured_head(&checkpoint)?;
         Ok(CheckpointCaptureResult {
@@ -352,7 +352,8 @@ impl Snapshot {
     /// Retained read/select wrapper for the released `group[:member]` syntax.
     #[deprecated(note = "use Snapshot::get(group), then head() or set_head(member)")]
     pub async fn group_head(selector: &str) -> MicrosandboxResult<HeadUpdate> {
-        crate::configured_context()
+        crate::context::configured_context_async()
+            .await
             .snapshot_ops()
             .group_head_selector(selector)
             .await
@@ -383,7 +384,10 @@ impl Snapshot {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            _ => SnapshotReference::Auto(name.into()),
+            _ => match checkpoint.group_id.clone() {
+                Some(group_id) if !group_id.is_empty() => SnapshotReference::Id(group_id),
+                _ => SnapshotReference::Auto(name.into()),
+            },
         };
         let snapshot = Self {
             backend,

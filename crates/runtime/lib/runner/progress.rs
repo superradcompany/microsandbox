@@ -151,6 +151,11 @@ mod tests {
         BootError::from_runtime_error(&error)
             .write_atomic(log_dir.path())
             .unwrap();
+        // A final writer can close after teardown, so wait for EOF with a deadline.
+        reader.set_nonblocking(false).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         channel.release();
         // `tokio::fs::File` executes writes on Tokio's blocking pool, whose threads are detached
         // on `Runtime::drop`. Poll briefly for EOF once any in-flight write releases its cloned

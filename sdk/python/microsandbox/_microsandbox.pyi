@@ -43,12 +43,14 @@ from microsandbox.types import (
     RegistryAuth,
     ResizeOperation,
     ResourceResizeStatus,
+    RestoreNetwork,
     Rlimit,
     RootDiskConfig,
     SandboxInfo,
     SandboxModificationPlan,
     SandboxModificationResult,
     SandboxStatus,
+    SecretDefaults,
     SecretEntry,
     SecretModifySpec,
     SecurityProfile,
@@ -180,6 +182,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -226,6 +229,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -297,6 +301,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
@@ -345,6 +350,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
@@ -415,6 +421,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
@@ -559,6 +566,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -579,6 +588,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -1160,7 +1171,11 @@ class Image:
     @staticmethod
     async def remove(reference: str, *, force: bool = False) -> None: ...
     @staticmethod
-    async def prune() -> ImagePruneReport: ...
+    async def prune(
+        *,
+        dangling_only: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+    ) -> ImagePruneReport: ...
     @staticmethod
     async def load(input_path: str, *, tag: str | None = None) -> builtins.list[ImageHandle]: ...
     @staticmethod
@@ -1244,6 +1259,10 @@ class ImagePruneReport:
     def fsmeta_removed(self) -> int: ...
     @property
     def vmdk_removed(self) -> int: ...
+    @property
+    def flat_refs_removed(self) -> int: ...
+    @property
+    def flat_blobs_removed(self) -> int: ...
     @property
     def bytes_reclaimed(self) -> int | None: ...
 
@@ -1706,6 +1725,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
@@ -1756,6 +1776,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,
@@ -1804,6 +1825,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         mode: Literal["supervised", "direct"] = "direct",
         supervisor_start_policy: Literal["autostart", "require_running"] | None = None,

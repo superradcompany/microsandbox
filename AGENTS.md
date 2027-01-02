@@ -38,6 +38,7 @@ High-level repository layout (not exhaustive). Confirm paths against the checked
 |-- COMPATIBILITY.md
 |-- DEVELOPMENT.md
 |-- Dockerfile.agentd
+|-- GUIDELINES.md
 |-- justfile
 |-- msb-entitlements.plist
 |-- assets/
@@ -129,6 +130,16 @@ Keep legacy migration gates off new and already-ready storage paths. Never infer
 - Preserve existing persisted relative paths and their legacy startup/resource-inheritance behavior. They have no reliable original base unless it was saved: do not reject, migrate, prompt about, or rewrite them during restart. Capture absolute host inputs only for new sandboxes, including new restore/branch children, without modifying their source sandbox.
 - Path changes need regression coverage with different creation and consumption directories, plus missing targets and symlinks where applicable. Change process cwd only inside an isolated test subprocess. Review sandbox mounts, rootfs paths, TLS files, backend storage roots, snapshots, transfers, and generated commands when adding a new path input.
 
+## Protocol Shape Freeze (Hard Rule)
+
+The wire protocols — **guest `agentd`**, **host `control`**, and **local `supervisor`** — are high-risk cross-version boundaries. Treat any edit to their framing, message types, flags, or payload struct shapes as a red-alert change:
+
+- **Stop before editing protocol shapes.** Do not add, remove, rename, retype, or repurpose fields on existing wire structs (`crates/protocol/`, `packages/*-client/`, `crates/agentd/`, `crates/runtime/lib/runner/control/`, or supervisor IPC/protocol types) without explicit human approval first.
+- **Evolution must be additive and generation-bumped.** Add new capabilities as new message types (or explicitly generation-gated additive contracts) with a bumped protocol generation and send-side capability check. Do not piggyback sandbox-wide or workaround flags onto per-operation messages (such as `ExecRequest`, `Ready`, or `GuestBootstrap`) just because `#[serde(default)]` makes them parseable.
+- **Release candidates (`v*-rc.*`) are shipped contracts.** Never assume a protocol field is "unreleased" based only on stable tags on `main`. Check `git tag --contains <commit>` across all tags, including `v*-rc.*` tags on release branches. Never delete or reshape a field that has appeared in any `v*` or `v*-rc.*` tag without explicit human sign-off.
+- **Review agents must flag protocol mutations early.** Any PR that removes, renames, or retypes a protocol field, mutates a core payload shape without a generation bump, or deletes a field present in any `v*` or `v*-rc.*` tag is a blocking `[P1]` finding — never rubber-stamp it as safe.
+- **Keep payload snapshots in sync.** `crates/protocol/tests/schema_snapshot.rs` freezes message types and generations, and `crates/protocol/tests/payload_schema_snapshot.rs` freezes core payload field shapes; never silently re-bless either snapshot without calling out the exact wire change for human review.
+
 ## Backward Compatibility Review
 
 Backward-compatibility detection is a required part of working on this project. Surface potential compatibility breaks before making or continuing the affected change.
@@ -215,6 +226,8 @@ For changes affecting persisted data or cross-version communication, read [COMPA
 For path-related changes, test creation in directory A followed by use from directory B, plus relevant symlink, `..`, missing-path, and platform-specific cases. Assert the exact file or directory accessed—not just whether the operation succeeded.
 
 ## Rust Layout And Style
+
+Follow [GUIDELINES.md](GUIDELINES.md) for the full repository coding guidelines (type-owned APIs over loose free functions, early returns, standard traits, naming, comments, structured logging, and cross-language conventions). The layout summary below highlights the structural conventions enforced across Rust crates:
 
 - Most Rust crates use `lib/lib.rs` for library code and `bin/main.rs` for binaries. Keep using those paths for new crate entries unless the surrounding crate already does something different.
 - When adding a new library or binary target, declare the path explicitly in `Cargo.toml`:

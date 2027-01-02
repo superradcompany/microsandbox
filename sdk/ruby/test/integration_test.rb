@@ -98,6 +98,36 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     sandbox&.stop
   end
 
+  def test_sandbox_wide_secret_passthrough_is_persisted
+    sandbox = create_sandbox(
+      "secret-passthrough",
+      allow_secret_placeholders_for: ["api.anthropic.com"],
+      secrets: [{ env: "API_KEY", value: "test-value", allowed_host: "api.example.com" }]
+    )
+
+    policy = sandbox.config.fetch("spec").fetch("network").fetch("secrets")
+    assert_equal [{ "exact" => "api.anthropic.com" }], policy.fetch("passthrough_hosts")
+    entry = policy.fetch("secrets").first
+    assert_equal [{ "exact" => "api.example.com" }], entry.fetch("allowed_hosts")
+  end
+
+  def test_grouped_secret_defaults_are_persisted
+    sandbox = create_sandbox(
+      "secret-defaults",
+      allow_secret_placeholders_for: ["legacy.example"],
+      secret_defaults: {
+        allow_placeholders_for: ["api.anthropic.com"],
+        violation_action: :block_and_terminate
+      },
+      secrets: [{ env: "API_KEY", value: "test-value", allowed_host: "api.example.com" }]
+    )
+
+    policy = sandbox.config.fetch("spec").fetch("network").fetch("secrets")
+    assert_equal [{ "exact" => "legacy.example" }, { "exact" => "api.anthropic.com" }], policy.fetch("passthrough_hosts")
+    assert_equal "block-and-terminate", policy.fetch("violation_action")
+    assert_equal [{ "exact" => "api.example.com" }], policy.fetch("secrets").first.fetch("allowed_hosts")
+  end
+
   def test_gc_stops_owned_sandbox_and_detach_keeps_it_running
     owned_name = unique_name("gc-owned")
     @names << owned_name

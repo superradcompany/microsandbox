@@ -3,7 +3,10 @@ package microsandbox
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -84,5 +87,62 @@ func TestDefaultVolumeCannotBeRemoved(t *testing.T) {
 	err := handle.Destroy(context.Background())
 	if !IsKind(err, ErrUnsupportedOperation) {
 		t.Fatalf("Remove() = %v, want ErrUnsupportedOperation", err)
+	}
+}
+
+func TestVolumeFsStreamErrorWrapping(t *testing.T) {
+	enospc := int32(syscall.ENOSPC)
+	localErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found", OSError: &enospc}, true, "write", "logs/app.log")
+	var pathErr *os.PathError
+	if !errors.As(localErr, &pathErr) {
+		t.Fatalf("local stream error = %T %v, want *os.PathError", localErr, localErr)
+	}
+	if pathErr.Op != "write" || pathErr.Path != "logs/app.log" {
+		t.Fatalf("local stream path error = %+v, want write logs/app.log", pathErr)
+	}
+	if !errors.Is(localErr, syscall.ENOSPC) {
+		t.Fatalf("local stream error = %v, want ENOSPC", localErr)
+	}
+
+	missingErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found"}, true, "read", "missing.txt")
+	if !errors.Is(missingErr, os.ErrNotExist) {
+		t.Fatalf("local missing stream error = %v, want not exist", missingErr)
+	}
+	if !errors.As(missingErr, &pathErr) || pathErr.Path != "missing.txt" {
+		t.Fatalf("local missing stream error = %+v, want path missing.txt", pathErr)
+	}
+
+	cloudErr := wrapVolumeStreamError(&ffi.Error{Kind: "volume_path_not_found", OSError: &enospc}, false, "write", "logs/app.log")
+	var cloudPathErr *os.PathError
+	if errors.As(cloudErr, &cloudPathErr) {
+		t.Fatalf("cloud stream error = %T, must stay wrapped FFI error", cloudErr)
+	}
+}
+
+func TestUnknownVolumeFsOperation(t *testing.T) {
+	unknownArgument := &ffi.Error{Kind: ffi.KindInvalidArgument, Message: "unknown volume fs operation"}
+	unknownLocalConfig := &ffi.Error{Kind: ffi.KindInvalidConfig, Message: "invalid config: unknown local volume fs operation"}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"cloud unknown argument", unknownArgument, true},
+		{"local pre-confined unknown argument", unknownArgument, true},
+		{"local current unknown config", unknownLocalConfig, true},
+		{"wrapped unknown argument", fmt.Errorf("dispatch: %w", unknownArgument), true},
+		{"wrapped unknown config", fmt.Errorf("dispatch: %w", unknownLocalConfig), true},
+		{"cloud wrapped sdk error", &Error{Kind: ErrInvalidArgument, Message: "unknown volume fs operation"}, true},
+		{"local wrapped sdk error", &Error{Kind: ErrInvalidConfig, Message: "invalid config: unknown local volume fs operation"}, true},
+		{"unrelated invalid argument", &ffi.Error{Kind: ffi.KindInvalidArgument, Message: "missing volume fs destination"}, false},
+		{"unrelated invalid config", &ffi.Error{Kind: ffi.KindInvalidConfig, Message: "invalid config: ambiguous symlink/.. volume path"}, false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unknownVolumeFsOperation(tc.err); got != tc.want {
+				t.Fatalf("unknownVolumeFsOperation(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

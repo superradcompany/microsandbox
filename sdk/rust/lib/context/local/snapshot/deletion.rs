@@ -289,6 +289,9 @@ pub(crate) async fn release_store_objects(
     if validate_sandbox_name(source).is_err() {
         return Ok(StoreCleanup::Finished);
     }
+    if !checkpoint_store_may_exist(&local.sandboxes_dir(), source) {
+        return Ok(StoreCleanup::Finished);
+    }
     let db = local.db().await?;
     // Imported descriptors carry advisory source names. Do not create persistent lock
     // entries for absent sources, and bind cleanup to this catalog incarnation below.
@@ -364,6 +367,26 @@ async fn has_live_store_owner(
     Ok(active_runs
         .iter()
         .any(|run| run.pid.is_none_or(LocalContext::pid_is_alive)))
+}
+
+/// Probe whether a sandbox has a checkpoint store before taking lifecycle or
+/// transition locks. Never follows symlinks or Windows reparse points: any
+/// non-`NotFound` error falls through to `release_stopped_store` so corrupt
+/// stores still report an error.
+fn checkpoint_store_may_exist(sandboxes: &Path, source: &str) -> bool {
+    let mut parent = match Dir::open_ambient_dir(sandboxes, cap_std::ambient_authority()) {
+        Ok(dir) => dir.into_std_file(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for name in [source, "checkpoint-store"] {
+        match open_dir_nofollow(&parent, Path::new(name)) {
+            Ok(next) => parent = next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    true
 }
 
 /// Every child is opened relative to an admitted directory, without following symlinks or
@@ -609,6 +632,39 @@ mod tests {
         assert!(
             !microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, "absent-source").exists()
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_skips_lifecycle_lock_when_store_is_absent() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        sandbox::ActiveModel {
+            name: Set("no-store".into()),
+            config: Set("{}".into()),
+            status: Set(crate::sandbox::SandboxStatus::Stopped),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+        std::fs::create_dir_all(local.sandboxes_dir().join("no-store")).unwrap();
+        let run_dir = local.config().run_dir();
+        assert_eq!(
+            release_store_objects(&local, "no-store").await.unwrap(),
+            StoreCleanup::Finished
+        );
+        assert!(
+            !microsandbox_runtime::ipc::sandbox_transition_lock_path(&run_dir, "no-store").exists()
+        );
+        assert!(
+            !microsandbox_runtime::ipc::snapshot_lineage_lock_path(&run_dir, "no-store").exists()
+        );
+        assert!(!microsandbox_runtime::ipc::lifecycle_lock_path(&run_dir, "no-store").exists());
     }
 
     #[tokio::test]

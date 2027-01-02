@@ -1477,10 +1477,20 @@ fn run_engine(
                     return;
                 }
                 #[cfg(feature = "net")]
-                if let Some(network_activation) = network_activation_handle {
-                    // Published-port listeners and all packet processing start only after the
-                    // restored workload and local control surfaces are ready.
-                    network_activation.activate();
+                if let Some(network_activation) = network_activation_handle
+                    && let Err(error) = network_activation.activate()
+                {
+                    let error = RuntimeError::Custom(format!(
+                        "activate published network endpoints: {error}"
+                    ));
+                    tracing::error!(%error, "activate restored network");
+                    super::progress::publish_failure(&relay_boot_log_dir, &error);
+                    relay_exit_reason.store(
+                        EXIT_REASON_AGENT_UNRESPONSIVE,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    relay_exit_handle.trigger();
+                    return;
                 }
                 #[cfg(not(feature = "net"))]
                 let _ = network_activation_handle;
@@ -3075,26 +3085,18 @@ fn build_vm(
 }
 
 /// The bootstrap sent to agentd, before the network adds its secret placeholders.
-///
-/// It always names the placeholders, as an empty list until any are added, so
-/// agentd can tell this runtime from an older one that added them unnamed.
 fn guest_bootstrap(launch: &GuestBootstrap) -> GuestBootstrap {
     let mut bootstrap = launch.clone();
     bootstrap.init_failure_ack = true;
-    bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
     bootstrap
 }
 
-/// Add secret placeholders to the guest's default environment, naming each one.
+/// Add secret placeholders to the guest's default environment.
 #[cfg(feature = "net")]
 fn add_secret_env(
     bootstrap: &mut GuestBootstrap,
     secret_env: Vec<microsandbox_protocol::bootstrap::BootstrapEnvVar>,
 ) {
-    bootstrap
-        .secret_env_keys
-        .get_or_insert_with(Vec::new)
-        .extend(secret_env.iter().map(|variable| variable.key.clone()));
     bootstrap.default_env.extend(secret_env);
 }
 
@@ -5059,16 +5061,15 @@ mod tests {
     }
 
     #[test]
-    fn test_guest_bootstrap_always_names_secret_placeholders() {
+    fn test_guest_bootstrap_enables_init_failure_ack() {
         let bootstrap = guest_bootstrap(&GuestBootstrap::default());
 
         assert!(bootstrap.init_failure_ack);
-        assert_eq!(bootstrap.secret_env_keys, Some(Vec::new()));
     }
 
     #[cfg(feature = "net")]
     #[test]
-    fn test_secret_placeholders_are_named_as_they_are_added() {
+    fn test_secret_placeholders_are_appended_to_default_env() {
         use microsandbox_protocol::bootstrap::BootstrapEnvVar;
 
         let mut bootstrap = guest_bootstrap(&GuestBootstrap {
@@ -5086,7 +5087,6 @@ mod tests {
             }],
         );
 
-        assert_eq!(bootstrap.secret_env_keys, Some(vec!["API_KEY".to_string()]));
         let keys: Vec<_> = bootstrap.default_env.iter().map(|var| &var.key).collect();
         assert_eq!(keys, ["MODE", "API_KEY"]);
     }

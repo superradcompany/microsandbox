@@ -39,7 +39,7 @@ use tokio::time::timeout;
 use super::super::common::transport::Transport;
 use super::super::forwarder::{DnsForwarder, DnsForwarderHandle};
 use super::framing::{frame, take_message};
-use crate::engine::tls::state::TlsState;
+use crate::engine::tls::{sni, state::TlsState};
 use crate::netstack::shared::SharedState;
 
 //--------------------------------------------------------------------------------------------------
@@ -407,8 +407,8 @@ async fn extract_sni(
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "channel closed"))?;
         initial_buf.extend_from_slice(&data);
-        if let Some(name) = crate::engine::tls::sni::extract_sni(&initial_buf) {
-            return Ok((name, initial_buf));
+        if let Some(name) = sni::extract_sni(&initial_buf) {
+            return Ok((sni::canonical_hostname(&name)?, initial_buf));
         }
         if is_complete_client_hello(&initial_buf) {
             // ClientHello is complete but has no SNI — typical for

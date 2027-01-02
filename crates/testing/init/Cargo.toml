@@ -11,6 +11,7 @@ publish = false
 [[bin]]
 name = "test-init"
 path = "bin/main.rs"
+test = false
 
 [dependencies]
 libc = { workspace = true }

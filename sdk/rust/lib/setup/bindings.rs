@@ -79,12 +79,8 @@ pub async fn binding_diagnose_storage(
     config_json: &str,
     selection_json: &str,
 ) -> MicrosandboxResult<String> {
-    binding_diagnose_storage_in(
-        crate::context::configured_context().as_ref(),
-        config_json,
-        selection_json,
-    )
-    .await
+    let backend = crate::context::configured_context_async().await;
+    binding_diagnose_storage_in(backend.as_ref(), config_json, selection_json).await
 }
 
 #[cfg(feature = "local")]

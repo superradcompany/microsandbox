@@ -50,9 +50,10 @@
     "build": "npm run build:native && npm run build:ts",
     "build:ci": "npm run build:native:ci && npm run build:ts",
     "test": "vitest run",
-    "test:unit": "vitest run tests/unit",
+    "test:unit": "vitest run tests/unit tests/jobs.test.ts tests/lifecycle-concurrency.test.ts",
     "test:smoke": "vitest run tests/smoke.test.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit --strict --target ES2023 --module NodeNext --skipLibCheck tests/fixtures/public-types.ts && npm run typecheck:native",
+    "test:live": "vitest run tests/smoke.test.ts tests/revamp-live.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit --strict --target ES2023 --module NodeNext --skipLibCheck tests/fixtures/public-types.ts tests/types/service-update.ts && npm run typecheck:native",
     "typecheck:native": "tsc --noEmit --skipLibCheck false --target ES2022 --moduleResolution NodeNext --module NodeNext native/index.d.ts"
   },
   "devDependencies": {

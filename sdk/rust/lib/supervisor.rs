@@ -360,11 +360,9 @@ pub async fn with_transient_env_secrets<F: std::future::Future>(
     TRANSIENT_ENV_SECRETS.scope(secrets, future).await
 }
 
-pub(crate) fn lookup_transient_env_secret(var: &str) -> Option<zeroize::Zeroizing<String>> {
-    TRANSIENT_ENV_SECRETS
-        .try_with(|secrets| secrets.get(var).cloned())
-        .ok()
-        .flatten()
+pub(crate) fn snapshot_transient_env_secrets()
+-> Option<BTreeMap<String, zeroize::Zeroizing<String>>> {
+    TRANSIENT_ENV_SECRETS.try_with(Clone::clone).ok()
 }
 
 /// Return the lineage owned by the active supervisor effect, when there is one.

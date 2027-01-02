@@ -35,8 +35,11 @@ export interface NativeBindings {
   readonly configuredProviderKind: () => "local" | "remote";
   readonly providerInfo: () => string;
   readonly Context: new (optionsJson: string) => NapiContext;
+  readonly supportsCacheDirImagePrune?: () => boolean;
+  readonly supportsDanglingOnlyImagePrune?: () => boolean;
   readonly supportsPortModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
+  readonly supportsModifyMounts?: () => boolean;
   readonly setPackagedMsbPath: (path: string) => void;
   readonly setRuntimeMsbPath?: (path: string) => void;
   readonly setRuntimeLibkrunfwPath?: (path: string) => void;
@@ -44,6 +47,7 @@ export interface NativeBindings {
   readonly Sandbox: NapiSandboxStatic;
   readonly SandboxBuilder: NapiSandboxBuilderCtor;
   readonly RestoreBuilder: new (snapshot: string, referenceKind?: "auto" | "id" | "path") => NapiRestoreBuilder;
+  readonly RestoreNetworkBuilder?: NapiBuilderCtor<NapiRestoreNetworkBuilder>;
   readonly Volume: NapiVolumeStatic;
   readonly VolumeBuilder: NapiVolumeBuilderCtor;
   readonly Service: NapiServiceStatic;
@@ -79,7 +83,7 @@ export interface NativeBindings {
   readonly imageList: () => Promise<NapiImageInfo[]>;
   readonly imageInspect: (reference: string) => Promise<NapiImageDetail>;
   readonly imageRemove: (reference: string, force?: boolean) => Promise<void>;
-  readonly imagePrune: () => Promise<NapiImagePruneReport>;
+  readonly imagePrune: (danglingOnly?: boolean, cacheDir?: string) => Promise<NapiImagePruneReport>;
   readonly storageUsage?: () => Promise<NapiStorageUsage>;
   readonly storagePrune?: (dryRun?: boolean, olderThanSeconds?: number) => Promise<NapiMemoryCacheReport>;
   readonly imageLoad: (
@@ -232,6 +236,7 @@ export interface NapiSandboxBuilderSetters {
   vsock(hostPath: string, port: number): this;
   vsockDgram(hostPath: string, port: number): this;
   secret(configure: (b: NapiSecretBuilder) => NapiSecretBuilder): this;
+  secrets(configure: (b: NapiSecretsBuilder) => NapiSecretsBuilder): this;
   secretEnv(envVar: string, value: string, allowedHost: string): this;
   env(key: string, value: string): this;
   envs(vars: Record<string, string>): this;
@@ -297,6 +302,8 @@ export interface NapiRestoreBuilderSetters {
   maxTcpConnections(count: number): this;
   /** Zero selects unlimited; omission retains destination defaults. */
   maxUdpConnections(count: number): this;
+  /** Destination network overrides in one scope; the flat setters set the same values. */
+  network(configure: (n: NapiRestoreNetworkBuilderSetters) => NapiRestoreNetworkBuilderSetters): this;
   /** Full execution restore rejects removing a captured NIC. */
   disableNetwork(): this;
   /** Requires disk scope or diskOnly(); full execution rejects even explicit default. */
@@ -324,6 +331,23 @@ export interface NapiRestoreBuilderSetters {
   maxInboundTcpConnections(value: number): this;
   vsock(path: string, port: number): this;
   vsockDgram(path: string, port: number): this;
+}
+
+/** The destination network settings a restore can change. */
+export interface NapiRestoreNetworkBuilderSetters {
+  /** Host policy only: does not configure DNS, TLS, or guest bootstrap. */
+  policy(policy: NetworkPolicy | NapiNetworkPolicyBuilder): this;
+  /** Zero selects unlimited; omission retains destination defaults. */
+  maxTcpConnections(count: number): this;
+  /** Zero selects unlimited; omission retains destination defaults. */
+  maxUdpConnections(count: number): this;
+  /** Full restores use the destination default (enabled) when omitted. */
+  dnsRebindProtection(enabled: boolean): this;
+}
+
+export interface NapiRestoreNetworkBuilder extends NapiRestoreNetworkBuilderSetters {
+  policyJson(json: string): this;
+  policyFromBuilder(builder: NapiNetworkPolicyBuilder): this;
 }
 
 export interface NapiRestoreBuilder extends NapiRestoreBuilderSetters {
@@ -449,6 +473,8 @@ export interface NapiSandboxModifyOptions {
   workdir?: string;
   secrets?: Record<string, NapiSecretModifySpec>;
   secretsRemove?: string[];
+  mounts?: NapiVolumeMount[];
+  mountsRemove?: string[];
   policy?: string;
   dryRun?: boolean;
 }
@@ -881,6 +907,8 @@ export interface NapiImagePruneReport {
   readonly layersRemoved: number;
   readonly fsmetaRemoved: number;
   readonly vmdkRemoved: number;
+  readonly flatRefsRemoved?: number;
+  readonly flatBlobsRemoved?: number;
   readonly bytesReclaimed: number | null | undefined;
 }
 
@@ -1105,6 +1133,11 @@ export interface NapiSecretBuilder {
   substituteInBody(enabled: boolean): this;
   violationAction(action: string): this;
   build(): NapiSecretEntry;
+}
+
+export interface NapiSecretsBuilder {
+  allowPlaceholdersFor(host: string): this;
+  violationAction(action: string): this;
 }
 
 export interface NapiSecretEntry {

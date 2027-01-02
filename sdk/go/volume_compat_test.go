@@ -29,12 +29,18 @@ func TestVolumeFsRefusesOlderNative(t *testing.T) {
 	fs := &VolumeFs{root: root}
 	ctx := context.Background()
 	for name, operation := range map[string]func() error{
-		"read":       func() error { _, err := fs.Read(ctx, "marker"); return err },
-		"write":      func() error { return fs.Write(ctx, "marker", []byte("changed")) },
-		"mkdir":      func() error { return fs.Mkdir(ctx, "new") },
-		"exists":     func() error { _, err := fs.Exists(ctx, "marker"); return err },
-		"remove":     func() error { return fs.Remove(ctx, "marker") },
-		"remove all": func() error { return fs.RemoveAll(ctx, "marker") },
+		"read":         func() error { _, err := fs.Read(ctx, "marker"); return err },
+		"write":        func() error { return fs.Write(ctx, "marker", []byte("changed")) },
+		"mkdir":        func() error { return fs.Mkdir(ctx, "new") },
+		"exists":       func() error { _, err := fs.Exists(ctx, "marker"); return err },
+		"remove":       func() error { return fs.Remove(ctx, "marker") },
+		"remove all":   func() error { return fs.RemoveAll(ctx, "marker") },
+		"list":         func() error { _, err := fs.List(ctx, "."); return err },
+		"stat":         func() error { _, err := fs.Stat(ctx, "marker"); return err },
+		"copy":         func() error { return fs.Copy(ctx, "marker", "copy") },
+		"rename":       func() error { return fs.Rename(ctx, "marker", "renamed") },
+		"read stream":  func() error { _, err := fs.ReadStream(ctx, "marker"); return err },
+		"write stream": func() error { _, err := fs.WriteStream(ctx, "marker"); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := operation(); !IsKind(err, ErrUnsupportedOperation) {

@@ -21,7 +21,7 @@ use microsandbox_types::{
 };
 use msb_krun::backends::net::NetBackend;
 
-use crate::config::{ConnectionLimit, MultiTenantConfig, PortProtocol, ResolvedNetworkConfig};
+use crate::config::{ConnectionLimit, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
@@ -159,8 +159,15 @@ pub struct NetworkActivationHandle {
 }
 
 struct NetworkActivationGate {
-    active: Mutex<bool>,
+    state: Mutex<NetworkActivationState>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct NetworkActivationState {
+    active: bool,
+    reserved: Option<(BoundPublishedPorts, tokio::runtime::Handle)>,
+    failure: Option<Arc<PublishedPortBindError>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -297,28 +304,24 @@ impl SmoltcpNetwork {
         let gateway_mac = derive_gateway_mac(slot);
         let mtu = config.interface.mtu.unwrap_or(1500);
 
-        // Preserve existing family selection, including IPv6-only TCP targets. If
-        // startup would leave the guest without any IP, supply the private addresses
-        // needed for published ports: TCP can bridge families and uses IPv4, while
-        // UDP needs the host bind's family. Neither requires an external host route.
-        let no_guest_address = !host_routes.ipv4
-            && !host_routes.ipv6
-            && config.interface.ipv4_address.is_none()
-            && config.interface.ipv6_address.is_none();
-        let published_ipv4 = no_guest_address
-            && config
+        let guest_families = IpFamilies {
+            ipv4: host_routes.ipv4,
+            ipv6: host_routes.ipv6,
+        }
+        .for_guest(
+            IpFamilies {
+                ipv4: config.interface.ipv4_address.is_some(),
+                ipv6: config.interface.ipv6_address.is_some(),
+            },
+            config
                 .ports
                 .iter()
-                .any(|port| port.protocol == PortProtocol::Tcp || port.host_bind.is_ipv4());
-        let published_ipv6 = no_guest_address
-            && config
-                .ports
-                .iter()
-                .any(|port| port.protocol == PortProtocol::Udp && port.host_bind.is_ipv6());
+                .map(|port| (port.host_bind, port.protocol)),
+        );
 
         let guest_ipv4 = match config.interface.ipv4_address {
             Some(address) => Some(address),
-            None if host_routes.ipv4 || published_ipv4 => Some(derive_guest_ipv4(
+            None if guest_families.ipv4 => Some(derive_guest_ipv4(
                 config
                     .interface
                     .ipv4_pool
@@ -330,7 +333,7 @@ impl SmoltcpNetwork {
         let gateway_ipv4 = guest_ipv4.map(gateway_from_guest_ipv4);
         let guest_ipv6 = match config.interface.ipv6_address {
             Some(address) => Some(address),
-            None if host_routes.ipv6 || published_ipv6 => Some(derive_guest_ipv6(
+            None if guest_families.ipv6 => Some(derive_guest_ipv6(
                 config
                     .interface
                     .ipv6_pool
@@ -341,9 +344,18 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
+        let tcp_nagle = config.tcp_nagle.unwrap_or(false);
+        if tcp_nagle {
+            tracing::info!("Nagle enabled for guest-facing TCP relays");
+        }
+
         // Packet queue capacity is independent of the optional connection cap:
         // a large cap must not allocate a correspondingly large packet queue.
-        let shared = Arc::new(SharedState::new(DEFAULT_QUEUE_CAPACITY));
+        let shared = Arc::new(
+            SharedState::builder(DEFAULT_QUEUE_CAPACITY)
+                .tcp_nagle(tcp_nagle)
+                .build(),
+        );
         shared.set_host_networks(
             host_routes.host_ipv4.clone(),
             host_routes.host_ipv4_networks.clone(),
@@ -424,18 +436,17 @@ impl SmoltcpNetwork {
         })
     }
 
-    /// Hold network processing and published-port creation behind an explicit one-shot gate.
+    /// Defer packet processing and port forwarding until explicitly activated.
     ///
-    /// This must be selected before [`start`](Self::start). It is used by checkpoint restore so
-    /// ingress cannot reach the child until guest activation has completed. The gate is consumed
-    /// once at poll-thread startup and adds no checks to steady-state packet processing.
+    /// Select this before [`start`](Self::start). Startup still claims host ports immediately.
+    /// Activation replaces those sockets to discard traffic queued during restore.
     pub fn defer_activation(&mut self) -> NetworkActivationHandle {
         assert!(
             self.poll_handle.is_none(),
             "network activation can only be deferred before start"
         );
         let gate = Arc::new(NetworkActivationGate {
-            active: Mutex::new(false),
+            state: Mutex::new(NetworkActivationState::default()),
             changed: Condvar::new(),
         });
         self.activation_gate = Some(Arc::clone(&gate));
@@ -487,15 +498,28 @@ impl SmoltcpNetwork {
         let tls_state = self.tls_state.clone();
         let prepared_resources = self.prepared_resources.clone();
         let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
-        let published_ports = BoundPublishedPorts::bind(
-            &config.ports,
-            tcp_accept_queue_size,
-            self.guest_ipv4,
-            self.guest_ipv6,
-            self.gateway_ipv4,
-            self.gateway_ipv6,
-            &tokio_handle,
-        )?;
+        let published_ports = {
+            // Install reservations under the same lock used to activate them.
+            let mut activation = self
+                .activation_gate
+                .as_ref()
+                .map(|gate| gate.state.lock().unwrap());
+            let ports = BoundPublishedPorts::bind(
+                &config.ports,
+                tcp_accept_queue_size,
+                self.guest_ipv4,
+                self.guest_ipv6,
+                self.gateway_ipv4,
+                self.gateway_ipv6,
+                &tokio_handle,
+            )?;
+            if let Some(state) = activation.as_mut() {
+                state.reserved = Some((ports, tokio_handle.clone()));
+                None
+            } else {
+                Some(ports)
+            }
+        };
         let strict = config.strict;
         let max_tcp_connections = config.max_tcp_connections.and_then(ConnectionLimit::cap);
         let max_udp_connections = config.max_udp_connections;
@@ -508,9 +532,14 @@ impl SmoltcpNetwork {
             std::thread::Builder::new()
                 .name("smoltcp-poll".into())
                 .spawn(move || {
-                    if let Some(gate) = activation_gate {
-                        gate.wait();
-                    }
+                    let published_ports = if let Some(gate) = activation_gate {
+                        let Some(ports) = gate.wait() else {
+                            return;
+                        };
+                        ports
+                    } else {
+                        published_ports.expect("cold network owns its published ports")
+                    };
                     poll::smoltcp_poll_loop(
                         shared,
                         poll_config,
@@ -680,22 +709,44 @@ impl SmoltcpNetwork {
 }
 
 impl NetworkActivationHandle {
-    /// Release a deferred network exactly once. Repeated calls are harmless.
-    pub fn activate(&self) {
-        let mut active = self.gate.active.lock().unwrap();
-        if !*active {
-            *active = true;
-            self.gate.changed.notify_all();
+    /// Replace startup sockets and release a deferred network exactly once.
+    ///
+    /// # Errors
+    ///
+    /// If replacement fails, all reservations are released and later calls return
+    /// the same error. Traffic remains disabled.
+    pub fn activate(&self) -> Result<(), Arc<PublishedPortBindError>> {
+        let mut state = self.gate.state.lock().unwrap();
+        if let Some(error) = &state.failure {
+            return Err(Arc::clone(error));
         }
+        if state.active {
+            return Ok(());
+        }
+
+        if let Some((mut ports, runtime)) = state.reserved.take() {
+            if let Err(error) = ports.replace(&runtime) {
+                let error = Arc::new(error);
+                state.failure = Some(Arc::clone(&error));
+                self.gate.changed.notify_all();
+                return Err(error);
+            }
+            state.reserved = Some((ports, runtime));
+        }
+
+        state.active = true;
+        self.gate.changed.notify_all();
+        Ok(())
     }
 }
 
 impl NetworkActivationGate {
-    fn wait(&self) {
-        let mut active = self.active.lock().unwrap();
-        while !*active {
-            active = self.changed.wait(active).unwrap();
+    fn wait(&self) -> Option<BoundPublishedPorts> {
+        let mut state = self.state.lock().unwrap();
+        while !state.active && state.failure.is_none() {
+            state = self.changed.wait(state).unwrap();
         }
+        state.reserved.take().map(|(ports, _)| ports)
     }
 }
 
@@ -987,7 +1038,7 @@ mod tests {
         let gate = Arc::clone(network.activation_gate.as_ref().unwrap());
         let (released_tx, released_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            gate.wait();
+            let _ = gate.wait();
             released_tx.send(()).unwrap();
         });
 
@@ -997,7 +1048,7 @@ mod tests {
                 .is_err(),
             "deferred network became active before explicit release"
         );
-        handle.activate();
+        handle.activate().unwrap();
         released_rx
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();

@@ -11,7 +11,15 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::{LocalContext, creation};
 use crate::context::local::creation::CreationStorage;
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Prefix used for stopped sandbox rows temporarily parked while a replacement starts.
+pub(crate) const RETAINED_SANDBOX_PREFIX: &str = ".msb-retained-";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -64,13 +72,13 @@ impl LocalContext {
         &self,
         name: &str,
     ) -> MicrosandboxResult<()> {
-        if name.starts_with(".msb-retained-") {
+        if name.starts_with(RETAINED_SANDBOX_PREFIX) {
             return Err(MicrosandboxError::Runtime(
                 "sandbox is retained for replacement recovery".into(),
             ));
         }
         let pools = self.db().await?;
-        if storage_token(pools.write(), name).await?.is_some() {
+        if Self::has_pending_replacement(pools.read(), name).await? {
             let file = super::open_transition_lock(&self.config().run_dir(), name).await?;
             if !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
                 return Err(MicrosandboxError::Runtime(format!(
@@ -80,6 +88,38 @@ impl LocalContext {
             self.recover_replacement(name, None).await?;
         }
         Ok(())
+    }
+
+    /// Whether a replacement still owns the name, including before it parks the original row.
+    pub(crate) async fn has_pending_replacement(
+        db: &impl ConnectionTrait,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        Ok(storage_token(db, name).await?.is_some())
+    }
+
+    /// Whether a specific catalog row is owned by an in-progress replacement (by parked name,
+    /// public name, or `sandbox_replacement` row identity).
+    pub(crate) async fn has_pending_replacement_for_row(
+        db: &impl ConnectionTrait,
+        row_id: i32,
+        name: &str,
+    ) -> MicrosandboxResult<bool> {
+        if name.starts_with(RETAINED_SANDBOX_PREFIX)
+            || Self::has_pending_replacement(db, name).await?
+        {
+            return Ok(true);
+        }
+        if !microsandbox_db::catalog::has_table(db, "sandbox_replacement").await? {
+            return Ok(false);
+        }
+        Ok(db
+            .query_one_raw(sql(
+                "SELECT 1 FROM sandbox_replacement WHERE original = ? OR candidate = ? LIMIT 1",
+                [row_id.into(), row_id.into()],
+            ))
+            .await?
+            .is_some())
     }
 
     /// Caller owns the name transition. An attempt token prevents a returning
@@ -199,13 +239,37 @@ impl LocalContext {
             }
             sync_dir(&root)?;
         }
-        if record.published {
+        let replaced_managed_refs = if record.published {
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
                 &self.config().home(),
                 original,
             )
             .map_err(MicrosandboxError::Runtime)?;
-        }
+            db.query_one_raw(sql(
+                "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ?",
+                [original.into()],
+            ))
+            .await?
+            .map(|row| {
+                let config = row.try_get::<String>("", "config").ok();
+                let active_config = row
+                    .try_get::<Option<String>>("", "active_config")
+                    .ok()
+                    .flatten();
+                let caller_config_overrides = row
+                    .try_get::<Option<String>>("", "caller_config_overrides")
+                    .ok()
+                    .flatten();
+                ManagedSecretRefs::from_row(
+                    config.as_deref(),
+                    active_config.as_deref(),
+                    caller_config_overrides.as_deref(),
+                )
+            })
+            .unwrap_or_default()
+        } else {
+            ManagedSecretRefs::default()
+        };
         db.transaction(|txn| {
             let token = &token;
             async move {
@@ -234,6 +298,7 @@ impl LocalContext {
             }
         })
         .await?;
+        self.managed_secrets().cleanup(replaced_managed_refs).await;
         clear_storage(db, &root, name, &token).await?;
         Ok(!record.published)
     }
@@ -268,7 +333,10 @@ async fn lookup(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option
     .transpose()
 }
 
-async fn storage_token(db: &DbWriteConnection, name: &str) -> MicrosandboxResult<Option<String>> {
+async fn storage_token(
+    db: &impl ConnectionTrait,
+    name: &str,
+) -> MicrosandboxResult<Option<String>> {
     if !microsandbox_db::catalog::has_table(db, "sandbox_replacement_storage").await? {
         return Ok(None);
     }
@@ -447,7 +515,7 @@ pub(super) async fn park(
     db.transaction(|txn| {
         let token = token.clone();
         async move {
-            let alias = format!(".msb-retained-{original}");
+            let alias = format!("{RETAINED_SANDBOX_PREFIX}{original}");
             let updated = txn.execute_raw(sql(
                 "UPDATE sandbox SET name = ?, status = 'Stopped', ephemeral = 0 WHERE id = ? AND name = ? AND creation_state IS NULL",
                 [alias.into(), original.into(), name.into()],

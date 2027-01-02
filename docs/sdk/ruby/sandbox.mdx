@@ -138,6 +138,14 @@ Create and start a sandbox. An existing name is an error unless replacement is r
     <div className="msb-param-desc">Secret injection entries; see the Networking reference.</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>secret_defaults</code><span className="msb-type">Hash</span></div>
+    <div className="msb-param-desc">Sandbox-wide placeholder passthrough hosts and blocking action.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allow_secret_placeholders_for</code><span className="msb-type">Array&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Hosts that may receive unchanged secret placeholders by default.</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>quiet_logs</code><span className="msb-type">Boolean</span></div>
     <div className="msb-param-desc">Suppress sandbox log output.</div>
   </div>
@@ -1506,11 +1514,13 @@ Create or reuse the configured sandbox, with the same behavior as `Microsandbox:
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">http()</span>
 
+<Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
 ```ruby
 builder.http { |h| h.deny_response(true).deny_response_format("json").network_deny_message(message) } # => SandboxBuilder
 ```
 
-Local denial responses default to JSON `403` errors. Call `h.deny_response(false)` to disable them. `network_deny_message` and `secret_deny_message` customize the respective messages. Requires a supporting local runtime; cloud behavior is unchanged. See [HTTP denial responses](/networking/overview#http-denial-responses).
+Denial responses default to JSON `403` errors. Call `h.deny_response(false)` to disable them. `network_deny_message` and `secret_deny_message` customize the respective messages. Requires a supporting local runtime. See [HTTP denial responses](/networking/overview#http-denial-responses).
 
 <Accordion title="Example">
 ```ruby
@@ -1864,7 +1874,7 @@ Microsandbox::Sandbox.local  # => Sandboxes
 Microsandbox::Sandbox.remote # => Sandboxes
 ```
 
-Select before creation/lookup/listing; the collection retains its destination. Remote selection captures environment credentials and raises on invalid configuration. Neither selector changes an existing resource or global default. See [selector examples](/cloud/connect#resource-selectors).
+Select before creation/lookup/listing; the collection retains its destination. Remote selection captures environment credentials and raises on invalid configuration. Neither selector changes an existing resource or global default. See [selector examples](/cloud/overview#resource-selectors).
 
 
 ## Storage recovery

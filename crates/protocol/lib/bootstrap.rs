@@ -75,11 +75,6 @@ pub struct GuestBootstrap {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_env: Vec<BootstrapEnvVar>,
 
-    /// Keys of the `default_env` entries that carry secret placeholders. `None`
-    /// (an older runtime) turns off replacing the default environment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_env_keys: Option<Vec<String>>,
-
     /// In-guest security policy.
     #[serde(default)]
     pub security_profile: BootstrapSecurityProfile,
@@ -323,6 +318,28 @@ pub struct BootstrapHandoffInit {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Validate a required bootstrap string without resolving its guest-side meaning.
+pub fn validate_nonempty_bootstrap_string(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(format!(
+            "{label} must be non-empty and must not contain NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a repeated resource name while preserving the caller's validation order.
+pub fn validate_unique_rlimit_resource(resource: &str, seen: &[String]) -> Result<(), String> {
+    if seen.iter().any(|name| name == resource) {
+        return Err(format!("duplicate resource: {resource}"));
+    }
+    Ok(())
+}
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
@@ -333,6 +350,39 @@ mod tests {
         codec,
         message::{Message, MessageType, PROTOCOL_VERSION},
     };
+
+    #[test]
+    fn unique_rlimit_resource_rejects_a_seen_resource() {
+        let seen = vec!["nofile".to_string(), "nproc".to_string()];
+
+        assert_eq!(
+            validate_unique_rlimit_resource("nproc", &seen),
+            Err("duplicate resource: nproc".to_string())
+        );
+    }
+
+    #[test]
+    fn unique_rlimit_resource_accepts_a_new_resource() {
+        let seen = vec!["nofile".to_string()];
+
+        assert!(validate_unique_rlimit_resource("nproc", &seen).is_ok());
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_rejects_empty_and_nul_values() {
+        for value in ["", "root\0user"] {
+            assert_eq!(
+                validate_nonempty_bootstrap_string("bootstrap user", value),
+                Err("bootstrap user must be non-empty and must not contain NUL".to_string()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_bootstrap_string_accepts_a_user_value() {
+        assert!(validate_nonempty_bootstrap_string("bootstrap user", "1000:1000").is_ok());
+    }
 
     #[test]
     fn guest_bootstrap_round_trips_transport_sensitive_values() {
@@ -419,7 +469,6 @@ mod tests {
                     value: "$MSB_API_KEY".to_string(),
                 },
             ],
-            secret_env_keys: Some(vec!["API_KEY".to_string()]),
             security_profile: BootstrapSecurityProfile::Restricted,
             handoff_init: Some(BootstrapHandoffInit {
                 cmd: "/sbin/init".to_string(),
@@ -438,42 +487,5 @@ mod tests {
         codec::encode_to_buf(&message, &mut frame).unwrap();
         let decoded = codec::decode_message_frame(&frame).unwrap();
         assert_eq!(decoded.payload::<GuestBootstrap>().unwrap(), bootstrap);
-    }
-
-    #[test]
-    fn bootstrap_without_secret_env_keys_is_unchanged_on_the_wire() {
-        let bootstrap = GuestBootstrap {
-            default_env: vec![BootstrapEnvVar {
-                key: "MODE".to_string(),
-                value: "dev".to_string(),
-            }],
-            ..GuestBootstrap::default()
-        };
-
-        let value = serde_json::to_value(&bootstrap).unwrap();
-        assert!(value.get("secret_env_keys").is_none(), "{value}");
-        let older: GuestBootstrap = serde_json::from_value(
-            serde_json::json!({"default_env": [{"key": "MODE", "value": "dev"}]}),
-        )
-        .unwrap();
-        assert_eq!(older, bootstrap);
-        assert_eq!(older.secret_env_keys, None);
-    }
-
-    #[test]
-    fn empty_secret_env_keys_stay_distinct_from_absent() {
-        let bootstrap = GuestBootstrap {
-            secret_env_keys: Some(Vec::new()),
-            ..GuestBootstrap::default()
-        };
-
-        let message = Message::with_payload(MessageType::Bootstrap, 0, &bootstrap).unwrap();
-        let mut frame = Vec::new();
-        codec::encode_to_buf(&message, &mut frame).unwrap();
-        let decoded = codec::decode_message_frame(&frame).unwrap();
-        assert_eq!(
-            decoded.payload::<GuestBootstrap>().unwrap().secret_env_keys,
-            Some(Vec::new())
-        );
     }
 }

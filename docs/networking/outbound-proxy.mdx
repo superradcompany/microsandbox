@@ -151,7 +151,7 @@ The user ID must contain 1–255 bytes and cannot contain a null byte. Omit it t
 
 ## SOCKS5 credentials
 
-SOCKS5 supports optional username/password authentication. Passwords are loaded from a host environment variable rather than placed directly in configuration.
+SOCKS5 supports optional username/password authentication. Load the password from a host environment variable or a reference in the OS credential store rather than placing it directly in configuration.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -202,9 +202,65 @@ msb run alpine \
 ```
 </CodeGroup>
 
-- **Password source:** Set the password in a host environment variable, the only supported source. Configuration stores only the variable name, such as `SOCKS5_PASSWORD`, never the password.
-- **When changes apply:** The password is read when the sandbox starts. Restart the sandbox after changing it.
-- **Requirements:** The username and password must each contain 1–255 bytes. Startup fails if the password variable is missing, empty, or invalid.
+- **Password source:** Use a host environment variable or an OS credential-store reference. Configuration stores the reference, never the resolved password.
+- **When changes apply:** The password is read when the sandbox starts. Restart the sandbox after changing the environment variable or stored value.
+- **Requirements:** The username and password must each contain 1–255 bytes. Startup fails if the password source is unavailable, empty, or invalid.
+
+<Accordion title="Use the OS credential store">
+
+Store the password once with `msb secret set proxy/production`, then reference it instead of an environment variable. See [Secret commands](/cli/secret-commands) for provisioning and platform support.
+
+<CodeGroup>
+```typescript TypeScript
+.proxy((proxy) =>
+  proxy.socks5("127.0.0.1:1080").credentials(
+    "sandbox",
+    SecretSource.store("proxy/production"),
+  ),
+)
+```
+
+```rust Rust
+.proxy(|proxy| {
+    proxy.socks5("127.0.0.1:1080").credentials(
+        "sandbox",
+        SecretSource::store("proxy/production"),
+    )
+})
+```
+
+```python Python
+proxy = OutboundProxy.socks5("127.0.0.1:1080").credentials(
+    "sandbox",
+    SecretSource.store("proxy/production"),
+)
+```
+
+```go Go
+proxy := m.SOCKS5Proxy("127.0.0.1:1080").Credentials(
+    "sandbox",
+    m.SecretSourceStore("proxy/production"),
+)
+m.WithProxy(proxy)
+```
+
+```ruby Ruby
+proxy = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080").credentials(
+  "sandbox",
+  Microsandbox::SecretSource.store("proxy/production")
+)
+```
+
+```bash CLI
+msb secret set proxy/production
+msb run alpine \
+  --proxy socks5://127.0.0.1:1080 \
+  --socks5-username sandbox \
+  --socks5-password-store proxy/production
+```
+</CodeGroup>
+
+</Accordion>
 
 <Warning>
   SOCKS5 authentication does not encrypt credentials in transit. Use a trusted local or private proxy, or encrypt the connection separately.
@@ -212,7 +268,7 @@ msb run alpine \
 
 ## HTTP CONNECT credentials
 
-HTTP CONNECT supports optional HTTP Basic authentication. Passwords are loaded from a host environment variable rather than placed directly in configuration.
+HTTP CONNECT supports optional HTTP Basic authentication. Passwords are loaded from a host environment variable or a reference in the OS credential store rather than placed directly in configuration.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -263,12 +319,68 @@ msb run alpine \
 ```
 </CodeGroup>
 
-- **Password source:** Set the password in a host environment variable, the only supported source. Configuration stores only the variable name, such as `HTTP_CONNECT_PASSWORD`, never the password.
-- **When changes apply:** The password is read when the sandbox starts. Restart the sandbox after changing it.
+- **Password source:** Use a host environment variable or OS credential-store reference. Configuration stores the reference, never the resolved password.
+- **When changes apply:** The password is read when the sandbox starts. Restart the sandbox after changing the environment variable or stored value.
 - **Username:** RFC 7617 permits an empty username for token-only authentication. A non-empty username must not contain `:` or control characters.
 - **Password:** The resolved password must not be empty.
 - **407 responses:** A proxy that requires authentication is refused instead of retried without credentials. The error distinguishes missing credentials from rejected credentials.
 - **Runtime support:** The selected `msb` runtime must advertise the HTTP CONNECT authentication capability. An older runtime fails the launch with an upgrade-required error instead of silently connecting unauthenticated.
+
+<Accordion title="Use the OS credential store">
+
+Store the password once with `msb secret set proxy/http`, then reference it instead of an environment variable. See [Secret commands](/cli/secret-commands) for provisioning and platform support.
+
+<CodeGroup>
+```typescript TypeScript
+.proxy((proxy) =>
+  proxy.httpConnect("127.0.0.1:3128").credentials(
+    "sandbox",
+    SecretSource.store("proxy/http"),
+  ),
+)
+```
+
+```rust Rust
+.proxy(|proxy| {
+    proxy.http_connect("127.0.0.1:3128").credentials(
+        "sandbox",
+        SecretSource::store("proxy/http"),
+    )
+})
+```
+
+```python Python
+proxy = OutboundProxy.http_connect("127.0.0.1:3128").credentials(
+    "sandbox",
+    SecretSource.store("proxy/http"),
+)
+```
+
+```go Go
+proxy := m.HTTPConnectProxy("127.0.0.1:3128").Credentials(
+    "sandbox",
+    m.SecretSourceStore("proxy/http"),
+)
+m.WithProxy(proxy)
+```
+
+```ruby Ruby
+proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128").credentials(
+  "sandbox",
+  Microsandbox::SecretSource.store("proxy/http")
+)
+```
+
+```bash CLI
+msb secret set proxy/http
+msb run alpine \
+  --proxy http://127.0.0.1:3128 \
+  --http-connect-username sandbox \
+  --http-connect-password-store proxy/http
+```
+</CodeGroup>
+
+</Accordion>
 
 <Warning>
   HTTP Basic authentication does not encrypt credentials in transit. Use a trusted local or private proxy, or encrypt the connection separately.

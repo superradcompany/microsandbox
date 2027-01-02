@@ -11,6 +11,7 @@ use crate::error::{Operation, UnsupportedReason};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 use super::ControlSession;
+use super::session::LIVE_DISK_COMPACT_REQUEST_TIMEOUT;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -136,13 +137,18 @@ impl ControlSession {
                 "this running sandbox does not support disk compaction; restart with the updated runtime".into(),
             ));
         }
-        self.request(&CompactDisks(microsandbox_protocol::control::DiskCompact {
+        let request = CompactDisks(microsandbox_protocol::control::DiskCompact {
             target,
             layers: layers.map(|value| value as u64),
             dry_run,
-        }))
-        .await
-        .map_err(crate::MicrosandboxError::ControlClient)
+        });
+        let result = if dry_run {
+            self.request(&request).await
+        } else {
+            self.request_with_timeout(&request, LIVE_DISK_COMPACT_REQUEST_TIMEOUT)
+                .await
+        };
+        result.map_err(crate::MicrosandboxError::ControlClient)
     }
 
     /// Capture one full checkpoint through the running sandbox's existing control endpoint.

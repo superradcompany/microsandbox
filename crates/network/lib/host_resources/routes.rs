@@ -1,9 +1,12 @@
 //! Host route discovery used by direct launches and captured by the supervisor for prepared ones.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use if_addrs::{IfAddr, get_if_addrs};
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+
+use crate::config::IpFamilies;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -27,9 +30,10 @@ pub struct HostRoutes {
 
 impl HostRoutes {
     pub(crate) fn detect() -> Self {
+        let IpFamilies { ipv4, ipv6 } = IpFamilies::host_routes();
         let mut routes = Self {
-            ipv4: host_has_ipv4_route(),
-            ipv6: host_has_ipv6_route(),
+            ipv4,
+            ipv6,
             ..Self::default()
         };
         let interfaces = match get_if_addrs() {
@@ -88,28 +92,4 @@ impl HostRoutes {
 
         routes
     }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Returns true if the host kernel can select an IPv4 route.
-///
-/// `UdpSocket::connect` performs a local routing-table lookup against the
-/// TEST-NET-1 (`192.0.2.1`) address; it does not send packets or wait on
-/// the network.
-fn host_has_ipv4_route() -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv4Addr::new(192, 0, 2, 1), 443)))
-        .is_ok()
-}
-
-/// Returns true if the host kernel can select an IPv6 route. Probes a
-/// `2001:db8::/32` documentation address via `UdpSocket::connect` (no packet
-/// is sent).
-fn host_has_ipv6_route() -> bool {
-    UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)))
-        .is_ok()
 }

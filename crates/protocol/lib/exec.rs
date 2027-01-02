@@ -58,18 +58,37 @@ pub struct ExecRequest {
     /// POSIX resource limits to apply to the spawned process via `setrlimit()`.
     #[serde(default)]
     pub rlimits: Vec<ExecRlimit>,
-
-    /// Whether `env` lists every sandbox default environment variable the
-    /// command should see; agentd then removes boot defaults whose keys `env`
-    /// omits.
-    ///
-    /// Secret placeholders, the variables agentd sets itself (TLS bundle paths,
-    /// `HOME`) and `PATH` with its scripts directory are kept. Only agents that
-    /// advertise [`Ready::replace_default_env_version`](crate::core::Ready::replace_default_env_version)
-    /// honour it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub replace_default_env: bool,
 }
+
+/// Request payload for `core.exec.defaults.update` in generation 13.
+///
+/// Updates the guest agent's default environment variables and working
+/// directory for subsequent [`ExecRequest`] invocations without affecting
+/// already-running processes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecDefaultsUpdateRequest {
+    /// Environment variables to set or overwrite (`KEY=VALUE` entries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_set: Vec<String>,
+
+    /// Environment variable keys to remove from subsequent execs' inherited defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
+
+    /// Optional new default working directory used when an [`ExecRequest`] omits `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Clear the sandbox's working directory default, using the agent's inherited directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_cwd: bool,
+    /// Check the delta and guest readiness without making it live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_only: bool,
+}
+
+/// Confirmation payload for `core.exec.defaults.updated` in generation 13.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecDefaultsUpdated {}
 
 /// A POSIX resource limit to apply to a spawned process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +295,22 @@ fn default_cols() -> u16 {
     80
 }
 
+impl Default for ExecRequest {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            user: None,
+            tty: false,
+            rows: default_rows(),
+            cols: default_cols(),
+            rlimits: Vec::new(),
+        }
+    }
+}
+
 impl FromStr for ExecRlimit {
     type Err = String;
 
@@ -321,80 +356,56 @@ pub use microsandbox_types::RlimitResource;
 
 #[cfg(test)]
 mod tests {
-    use serde::{Deserialize, Serialize};
+    use super::{
+        ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecRequest, ExecRlimit, default_cols,
+        default_rows,
+    };
 
-    use super::{ExecRequest, ExecRlimit};
+    #[test]
+    fn exec_request_default_matches_deserialized_defaults() {
+        let constructed = ExecRequest::default();
+        let decoded: ExecRequest = serde_json::from_str(r#"{"cmd":""}"#).unwrap();
 
-    /// `ExecRequest` as agents before `replace_default_env` decode it.
-    #[derive(Debug, Serialize, Deserialize)]
-    struct LegacyExecRequest {
-        cmd: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: Vec<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        user: Option<String>,
-        #[serde(default)]
-        tty: bool,
-        rows: u16,
-        cols: u16,
-        #[serde(default)]
-        rlimits: Vec<ExecRlimit>,
+        assert_eq!(constructed.cmd, decoded.cmd);
+        assert_eq!(constructed.args, decoded.args);
+        assert_eq!(constructed.env, decoded.env);
+        assert_eq!(constructed.cwd, decoded.cwd);
+        assert_eq!(constructed.user, decoded.user);
+        assert_eq!(constructed.tty, decoded.tty);
+        assert_eq!(constructed.rows, default_rows());
+        assert_eq!(constructed.cols, default_cols());
+        assert_eq!(constructed.rows, decoded.rows);
+        assert_eq!(constructed.cols, decoded.cols);
+        assert_eq!(constructed.rlimits, decoded.rlimits);
     }
 
-    fn request(replace_default_env: bool) -> ExecRequest {
-        ExecRequest {
-            cmd: "/bin/sh".into(),
-            args: vec!["-c".into(), "env".into()],
-            env: vec!["MODE=prod".into()],
+    #[test]
+    fn exec_defaults_update_round_trips_and_omits_empty_fields() {
+        let request = ExecDefaultsUpdateRequest {
+            env_set: vec!["MODE=prod".into()],
+            env_remove: vec!["LEGACY".into()],
             cwd: Some("/app".into()),
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: Vec::new(),
-            replace_default_env,
-        }
-    }
-
-    fn cbor(value: &impl Serialize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        ciborium::into_writer(value, &mut bytes).unwrap();
-        bytes
-    }
-
-    #[test]
-    fn exec_request_without_replace_default_env_is_byte_compatible() {
-        let current = request(false);
-        let legacy = LegacyExecRequest {
-            cmd: current.cmd.clone(),
-            args: current.args.clone(),
-            env: current.env.clone(),
-            cwd: current.cwd.clone(),
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: Vec::new(),
+            ..Default::default()
         };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&request, &mut bytes).unwrap();
+        let decoded: ExecDefaultsUpdateRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, request);
 
-        assert_eq!(cbor(&current), cbor(&legacy));
-        let decoded: ExecRequest = ciborium::from_reader(cbor(&legacy).as_slice()).unwrap();
-        assert!(!decoded.replace_default_env);
-    }
+        let empty = ExecDefaultsUpdateRequest::default();
+        let json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(json, serde_json::json!({}));
 
-    #[test]
-    fn older_agents_decode_and_ignore_replace_default_env() {
-        let bytes = cbor(&request(true));
+        let mut empty_bytes = Vec::new();
+        ciborium::into_writer(&empty, &mut empty_bytes).unwrap();
+        let decoded_empty: ExecDefaultsUpdateRequest =
+            ciborium::from_reader(empty_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_empty, empty);
 
-        let legacy: LegacyExecRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(legacy.env, vec!["MODE=prod"]);
-        assert_eq!(legacy.cwd.as_deref(), Some("/app"));
-        let decoded: ExecRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert!(decoded.replace_default_env);
+        let mut ack_bytes = Vec::new();
+        ciborium::into_writer(&ExecDefaultsUpdated {}, &mut ack_bytes).unwrap();
+        let decoded_ack: ExecDefaultsUpdated = ciborium::from_reader(ack_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_ack, ExecDefaultsUpdated {});
     }
 
     #[test]

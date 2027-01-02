@@ -94,8 +94,15 @@ class SandboxInfo(TypedDict):
 
 
 class ComputeType(StrEnum):
-    STANDARD = "standard"
     SHARED = "shared"
+    PERFORMANCE = "performance"
+    STANDARD = "performance"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ComputeType | None:
+        if value == "standard":
+            return cls.PERFORMANCE
+        return None
 
 
 class ServiceStatus(StrEnum):
@@ -1331,12 +1338,41 @@ class SecretSubstitution:
         return d
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SecretDefaults:
+    """Sandbox-wide defaults for placeholder passthrough and blocking."""
+
+    allow_placeholders_for: Sequence[str] = ()
+    violation_action: ViolationAction | None = None
+
+    def _to_dict(self) -> dict:
+        hosts = _placeholder_hosts(
+            self.allow_placeholders_for, "SecretDefaults.allow_placeholders_for"
+        )
+        options: dict = {}
+        if hosts:
+            options["allow_placeholders_for"] = hosts
+        if self.violation_action is not None:
+            options["violation_action"] = _enum_value(
+                self.violation_action, ViolationAction, "SecretDefaults.violation_action"
+            )
+        return options
+
+
+def _placeholder_hosts(hosts: Sequence[str], field_name: str) -> list[str]:
+    if isinstance(hosts, str) or not isinstance(hosts, Sequence) or any(
+        not isinstance(host, str) for host in hosts
+    ):
+        raise TypeError(f"{field_name} must be a sequence of strings")
+    return list(hosts)
+
+
 @dataclass(frozen=True, slots=True)
 class SecretEntry:
     """A secret entry for the secrets array."""
 
     env_var: str
-    value: str
+    value: str = field(repr=False)
     allow: tuple[str, ...] = ()
     passthrough: tuple[str, ...] = ()
     placeholder: str | None = None
@@ -1760,22 +1796,34 @@ class PortBinding:
 class SecretSource:
     """Host-side source for secret material."""
 
-    kind: Literal["env"]
-    var: str
+    kind: Literal["env", "store"]
+    var: str | None = None
+    reference: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind != "env":
-            raise ValueError("only environment-backed secret sources are supported")
-        if not self.var:
-            raise ValueError("secret source environment variable must not be empty")
+        if self.kind == "env":
+            if not self.var or self.reference is not None:
+                raise ValueError("environment secret source requires only var")
+        elif self.kind == "store":
+            if not self.reference or self.var is not None:
+                raise ValueError("store secret source requires only reference")
+        else:
+            raise ValueError(f"unsupported secret source kind: {self.kind!r}")
 
     @classmethod
     def env(cls, variable: str) -> SecretSource:
         """Resolve the secret from this host environment variable."""
         return cls(kind="env", var=variable)
 
+    @classmethod
+    def store(cls, reference: str) -> SecretSource:
+        """Resolve the secret from this host secret-store reference."""
+        return cls(kind="store", reference=reference)
+
     def _to_dict(self) -> dict:
-        return {"kind": self.kind, "var": self.var}
+        if self.kind == "env":
+            return {"kind": self.kind, "var": self.var}
+        return {"kind": self.kind, "reference": self.reference}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1999,6 +2047,8 @@ class Network:
     rate_limiter: NetworkRateLimiter | None = None
     """Local egress and ingress rate limits. ``None`` means unlimited."""
     secret_violation_action: ViolationAction = ViolationAction.BLOCK_AND_LOG
+    allow_secret_placeholders_for: Sequence[str] = field(default=(), kw_only=True)
+    """Hosts that may receive unchanged secret placeholders by default."""
     http: HttpConfig | None = None
     """HTTP denial response settings."""
 
@@ -2082,6 +2132,11 @@ class Network:
         )
         if violation != str(ViolationAction.BLOCK_AND_LOG):
             d["secret_violation_action"] = violation
+        hosts = _placeholder_hosts(
+            self.allow_secret_placeholders_for, "Network.allow_secret_placeholders_for"
+        )
+        if hosts:
+            d["allow_secret_placeholders_for"] = hosts
         if self.http is not None:
             if not isinstance(self.http, HttpConfig):
                 raise TypeError("Network.http must be HttpConfig or None")
@@ -2108,17 +2163,49 @@ class Network:
         return d
 
 
+@dataclass(frozen=True, slots=True)
+class RestoreNetwork:
+    """Destination network settings that a restore can change.
+
+    ``None`` leaves a setting unset."""
+
+    policy: NetworkPolicy | None = None
+    """Host-side policy. Restore accepts only rules and default actions."""
+    max_tcp_connections: int | None = None
+    """TCP connection limit; zero means unlimited."""
+    max_udp_connections: int | None = None
+    """UDP session limit; zero means unlimited."""
+    dns_rebind_protection: bool | None = None
+    """DNS rebind protection on the destination resolver. Full restores default
+    to enabled. With protection disabled, the network policy controls access
+    to private addresses."""
+
+    def _to_dict(self) -> dict:
+        d: dict = {}
+        if self.policy is not None:
+            if not isinstance(self.policy, NetworkPolicy):
+                raise TypeError("RestoreNetwork.policy must be a NetworkPolicy")
+            d["custom_policy"] = self.policy._to_dict()
+        if self.max_tcp_connections is not None:
+            d["max_tcp_connections"] = self.max_tcp_connections
+        if self.max_udp_connections is not None:
+            d["max_udp_connections"] = self.max_udp_connections
+        if self.dns_rebind_protection is not None:
+            d["dns_rebind_protection"] = self.dns_rebind_protection
+        return d
+
+
 # --------------------------------------------------------------------------------------------------
 # Types: Registry Auth
 # --------------------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class RegistryAuth:
     """Registry credentials for pulling private images."""
 
     username: str
-    password: str
+    password: str = field(repr=False)
 
     @classmethod
     def basic(cls, username: str, password: str) -> RegistryAuth:
@@ -2126,6 +2213,9 @@ class RegistryAuth:
 
     def _to_dict(self) -> dict:
         return {"username": self.username, "password": self.password}
+
+    def __repr__(self) -> str:
+        return f"RegistryAuth(username={self.username!r}, password='<redacted>')"
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2138,8 +2228,8 @@ SnapshotSourceStatus: TypeAlias = Literal["available", "missing_sandbox", "diffe
 class SnapshotSourceBinding(TypedDict):
     """The recorded sandbox instance and its availability at inspection time."""
 
-    database_uuid: str
-    sandbox_id: int
+    database_uuid: str | None
+    sandbox_id: str | None
     recorded_name: str
     current_name: str | None
     status: SnapshotSourceStatus
@@ -2149,7 +2239,7 @@ class SnapshotGroupInfo(TypedDict):
     """One protected metadata read; source=None identifies an unbound history."""
 
     name: str
-    path: str
+    path: str | None
     head: str | None
     checkpoint_count: int
     source: SnapshotSourceBinding | None

@@ -13,6 +13,10 @@ use crate::bulk::BulkOffer;
 /// This stays safely under the 4 MiB frame limit after CBOR envelope overhead.
 pub const FS_CHUNK_SIZE: usize = 3 * 1024 * 1024;
 
+/// Maximum byte payload accepted by single-RPC inline filesystem operations
+/// (`core.fs.read_file` and `core.fs.write_file`).
+pub const FS_INLINE_MAX_BYTES: usize = 256 * 1024;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -187,6 +191,32 @@ pub enum FsOp {
     },
 }
 
+/// Request payload for `core.fs.read_file` in generation 12.
+///
+/// Reads an entire small file in one round trip. Replies with
+/// [`FsResponseData::Data`] or [`FsResponseData::TooLarge`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsReadFileRequest {
+    /// Guest file path to read.
+    pub path: String,
+
+    /// Maximum number of bytes to return inline.
+    pub max_bytes: u64,
+}
+
+/// Request payload for `core.fs.write_file` in generation 12.
+///
+/// Creates or truncates and writes an entire small file in one round trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsWriteFileRequest {
+    /// Guest file path to write.
+    pub path: String,
+
+    /// Complete file contents to write.
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
 /// Attributes accepted by setstat-style filesystem operations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FsSetAttrs {
@@ -294,6 +324,16 @@ pub enum FsResponseData {
 
     /// Resolved path or symlink target.
     Path(String),
+
+    /// Complete file contents returned by `core.fs.read_file`.
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+
+    /// File exceeded `max_bytes` or is not suitable for inline read; caller falls back to streaming.
+    TooLarge {
+        /// Observed file size in bytes when known from metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
 }
 
 /// Terminal response for a filesystem operation.
@@ -323,4 +363,128 @@ pub struct FsData {
     /// The raw file data.
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        codec,
+        message::{Message, MessageType},
+    };
+
+    #[test]
+    fn inline_fs_payloads_roundtrip_cbor() {
+        let read_req = FsReadFileRequest {
+            path: "/tmp/small.txt".into(),
+            max_bytes: FS_INLINE_MAX_BYTES as u64,
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&read_req, &mut bytes).unwrap();
+        let decoded: FsReadFileRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.path, "/tmp/small.txt");
+        assert_eq!(decoded.max_bytes, FS_INLINE_MAX_BYTES as u64);
+
+        let write_req = FsWriteFileRequest {
+            path: "/tmp/out.bin".into(),
+            data: vec![0, 1, 2, 255],
+        };
+        bytes.clear();
+        ciborium::into_writer(&write_req, &mut bytes).unwrap();
+        let decoded: FsWriteFileRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.path, "/tmp/out.bin");
+        assert_eq!(decoded.data, [0, 1, 2, 255]);
+
+        let data_resp = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Data(b"hello".to_vec())),
+        };
+        bytes.clear();
+        ciborium::into_writer(&data_resp, &mut bytes).unwrap();
+        let decoded: FsResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(decoded.data, Some(FsResponseData::Data(d)) if d == b"hello"));
+
+        let too_large = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::TooLarge {
+                size: Some(512 * 1024),
+            }),
+        };
+        bytes.clear();
+        ciborium::into_writer(&too_large, &mut bytes).unwrap();
+        let decoded: FsResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded.data,
+            Some(FsResponseData::TooLarge {
+                size: Some(524_288)
+            })
+        ));
+    }
+
+    #[test]
+    fn max_inline_payloads_encode_as_compact_cbor_bytes_within_frame_limit() {
+        let payload = vec![0xA5; FS_INLINE_MAX_BYTES];
+
+        let write_req = FsWriteFileRequest {
+            path: "/tmp/max.bin".into(),
+            data: payload.clone(),
+        };
+        let write_msg = Message::with_payload(MessageType::FsWriteFile, 1, &write_req).unwrap();
+        let mut write_frame = Vec::new();
+        codec::encode_to_buf(&write_msg, &mut write_frame).unwrap();
+        assert!(write_frame.len() < FS_INLINE_MAX_BYTES + 1024);
+        assert!(write_frame.len() <= codec::MAX_FRAME_SIZE as usize);
+
+        let read_resp = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Data(payload)),
+        };
+        let read_msg = Message::with_payload(MessageType::FsResponse, 1, &read_resp).unwrap();
+        let mut read_frame = Vec::new();
+        codec::encode_to_buf(&read_msg, &mut read_frame).unwrap();
+        assert!(read_frame.len() < FS_INLINE_MAX_BYTES + 1024);
+        assert!(read_frame.len() <= codec::MAX_FRAME_SIZE as usize);
+    }
+
+    #[test]
+    fn inline_fs_payloads_match_golden_cbor() {
+        let mut bytes = Vec::new();
+
+        let read_req = FsReadFileRequest {
+            path: "/a".into(),
+            max_bytes: 256,
+        };
+        ciborium::into_writer(&read_req, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa2\x64path\x62/a\x69max_bytes\x19\x01\x00");
+
+        bytes.clear();
+        let write_req = FsWriteFileRequest {
+            path: "/a".into(),
+            data: vec![0x00, 0x01, 0x02, 0xff],
+        };
+        ciborium::into_writer(&write_req, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa2\x64path\x62/a\x64data\x44\x00\x01\x02\xff");
+
+        bytes.clear();
+        let data_variant = FsResponseData::Data(b"hi".to_vec());
+        ciborium::into_writer(&data_variant, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x64Data\x42hi");
+
+        bytes.clear();
+        let too_large_sized = FsResponseData::TooLarge { size: Some(512) };
+        ciborium::into_writer(&too_large_sized, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x68TooLarge\xa1\x64size\x19\x02\x00");
+
+        bytes.clear();
+        let too_large_unsized = FsResponseData::TooLarge { size: None };
+        ciborium::into_writer(&too_large_unsized, &mut bytes).unwrap();
+        assert_eq!(bytes, b"\xa1\x68TooLarge\xa0");
+    }
 }

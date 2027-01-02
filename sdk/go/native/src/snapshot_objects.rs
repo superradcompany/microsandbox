@@ -535,11 +535,12 @@ async fn dispatch(id: u64, request: Request, pending: &PendingObjects) -> Result
             "shell",
             "entrypoint",
             "cmd",
-            "env"
+            "env",
+            "dns_rebind_protection"
         ])),
         Request::InspectGroup => {
             let info = group(id)?.inspect().await?;
-            serde_json::to_value(info).map_err(|error| FfiError::internal(error.to_string()))
+            inspect_group_json(info).map_err(|error| FfiError::internal(error.to_string()))
         }
         Request::RemoveGroup => {
             let result = group(id)?.remove().await?;
@@ -580,6 +581,25 @@ async fn dispatch(id: u64, request: Request, pending: &PendingObjects) -> Result
             pending.sandbox(sandbox)
         }
     }
+}
+
+/// Preserve numeric local `source.sandbox_id` on the JSON FFI boundary so older Go SDKs
+/// decoding `SandboxID int32` continue reading local group inspections unchanged.
+fn inspect_group_json(info: microsandbox::SnapshotGroupInfo) -> serde_json::Result<Value> {
+    let mut value = serde_json::to_value(&info)?;
+    if info.path.is_some()
+        && let Some(source) = info.source.as_ref()
+        && source.database_uuid.is_some()
+        && let Some(id) = source
+            .sandbox_id
+            .as_deref()
+            .and_then(|raw| raw.parse::<i32>().ok())
+            .filter(|&id| id > 0)
+        && let Some(source_obj) = value.get_mut("source").and_then(Value::as_object_mut)
+    {
+        source_obj.insert("sandbox_id".into(), Value::from(id));
+    }
+    Ok(value)
 }
 
 /// Advertise retained receivers from the `create_artifact` and `list_dir` producers.
@@ -902,5 +922,43 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn inspect_group_json_preserves_numeric_local_sandbox_id() {
+        let local = microsandbox::SnapshotGroupInfo {
+            name: "app".into(),
+            path: Some(std::path::PathBuf::from("/store/app")),
+            head: None,
+            checkpoint_count: 1,
+            source: Some(microsandbox::SnapshotSourceBinding {
+                database_uuid: Some("12345678-1234-4234-8234-123456789012".into()),
+                sandbox_id: Some("19".into()),
+                recorded_name: "web".into(),
+                current_name: Some("web".into()),
+                status: microsandbox::SnapshotSourceStatus::Available,
+            }),
+        };
+        let local_json = inspect_group_json(local).unwrap();
+        assert_eq!(local_json["source"]["sandbox_id"], json!(19));
+
+        let remote = microsandbox::SnapshotGroupInfo {
+            name: "app".into(),
+            path: None,
+            head: None,
+            checkpoint_count: 1,
+            source: Some(microsandbox::SnapshotSourceBinding {
+                database_uuid: None,
+                sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+                recorded_name: "web".into(),
+                current_name: Some("web".into()),
+                status: microsandbox::SnapshotSourceStatus::Available,
+            }),
+        };
+        let remote_json = inspect_group_json(remote).unwrap();
+        assert_eq!(
+            remote_json["source"]["sandbox_id"],
+            json!("00000000-0000-0000-0000-000000000010")
+        );
     }
 }

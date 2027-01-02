@@ -68,6 +68,21 @@ func (imageFactory) Prune(ctx context.Context) (*ImagePruneReport, error) {
 	return imagePruneReportFromInfo(info), nil
 }
 
+// PruneWithOptions removes cached image data under the requested mode.
+func (imageFactory) PruneWithOptions(ctx context.Context, options ImagePruneOptions) (*ImagePruneReport, error) {
+	info, err := ffi.ImagePruneWithOptions(ctx, options)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return imagePruneReportFromInfo(info), nil
+}
+
+// PruneDangling removes only manifests with no image reference and no sandbox
+// or snapshot pin, and never removes an image reference.
+func (imageFactory) PruneDangling(ctx context.Context) (*ImagePruneReport, error) {
+	return imageFactory{}.PruneWithOptions(ctx, ImagePruneOptions{DanglingOnly: true})
+}
+
 // Load imports images from a local archive (a `docker save` tarball or an
 // OCI Image Layout archive) into the cache and returns a handle for every
 // image reference imported. tags apply extra references to the first image
@@ -104,6 +119,9 @@ const (
 	// ImageArchiveOCI is an OCI Image Layout archive.
 	ImageArchiveOCI ImageArchiveFormat = "oci"
 )
+
+// ImagePruneOptions selects a narrower prune mode.
+type ImagePruneOptions = ffi.ImagePruneOptions
 
 // ImageHandle is a lightweight metadata reference to a cached OCI image.
 // Obtain via Image.Get / Image.List.
@@ -213,6 +231,8 @@ type ImagePruneReport struct {
 	LayersRemoved    uint32
 	FsmetaRemoved    uint32
 	VMDKRemoved      uint32
+	FlatRefsRemoved  uint32
+	FlatBlobsRemoved uint32
 	BytesReclaimed   *uint64
 }
 
@@ -254,6 +274,8 @@ func imagePruneReportFromInfo(info *ffi.ImagePruneReportInfo) *ImagePruneReport 
 		LayersRemoved:    info.LayersRemoved,
 		FsmetaRemoved:    info.FsmetaRemoved,
 		VMDKRemoved:      info.VMDKRemoved,
+		FlatRefsRemoved:  info.FlatRefsRemoved,
+		FlatBlobsRemoved: info.FlatBlobsRemoved,
 		BytesReclaimed:   info.BytesReclaimed,
 	}
 }

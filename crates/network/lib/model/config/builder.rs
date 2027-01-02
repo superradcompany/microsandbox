@@ -102,6 +102,13 @@ pub struct SecretBuilder {
     require_tls_identity: bool,
 }
 
+/// Fluent builder for sandbox-wide secret defaults.
+#[derive(Default)]
+pub struct SecretsBuilder {
+    passthrough_hosts: Vec<HostPattern>,
+    violation_action: Option<SecretViolationAction>,
+}
+
 /// Fluent builder for both directions of a [`NetworkRateLimiterConfig`].
 ///
 /// ```ignore
@@ -387,6 +394,22 @@ impl NetworkBuilder {
     /// Add a materialized secret entry.
     pub fn secret_entry(mut self, entry: SecretEntry) -> Self {
         self.config.secrets.secrets.push(entry);
+        self
+    }
+
+    /// Configure sandbox-wide secret defaults.
+    pub fn secrets(mut self, f: impl FnOnce(SecretsBuilder) -> SecretsBuilder) -> Self {
+        let defaults = f(SecretsBuilder::default());
+        if !defaults.passthrough_hosts.is_empty() {
+            self.config
+                .secrets
+                .passthrough_hosts
+                .get_or_insert_with(Vec::new)
+                .extend(defaults.passthrough_hosts);
+        }
+        if let Some(action) = defaults.violation_action {
+            self = self.secret_violation_action(action);
+        }
         self
     }
 
@@ -751,6 +774,32 @@ impl TlsBuilder {
     /// Consume the builder and return the configuration.
     pub fn build(self) -> TlsConfig {
         self.config
+    }
+}
+
+impl SecretsBuilder {
+    /// Set the default action for placeholders that cannot be substituted or passed through.
+    pub fn violation_action(mut self, action: SecretViolationAction) -> Self {
+        self.violation_action = Some(action);
+        self
+    }
+
+    /// Allow a host to receive unchanged secret placeholders by default.
+    ///
+    /// Exact hosts, `*.example.com`, and `*` are accepted. Repeated calls are
+    /// additive. An explicit per-secret blocking action overrides this default.
+    pub fn allow_placeholders_for(self, host: impl AsRef<str>) -> Self {
+        self.passthrough_hosts([host])
+    }
+
+    /// Add several hosts to the sandbox-wide placeholder passthrough list.
+    pub fn passthrough_hosts(mut self, hosts: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.passthrough_hosts.extend(
+            hosts
+                .into_iter()
+                .map(|host| HostPattern::parse(host.as_ref())),
+        );
+        self
     }
 }
 

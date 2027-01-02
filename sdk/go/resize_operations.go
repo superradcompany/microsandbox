@@ -67,6 +67,10 @@ type resizeOperationRequest struct {
 // Ordinary Modify output is unchanged. Unsupported native libraries refuse before mutation;
 // older runtimes retain supported mutations and return nil tracking. No mutation is retried.
 func (s *Sandbox) ModifyWithResizeTracking(ctx context.Context, opts ModifyOptions) (*SandboxModificationResult, error) {
+	opts, err := s.prepareModifyMounts(opts)
+	if err != nil {
+		return nil, err
+	}
 	request, err := trackedModifyRequest(opts)
 	if err != nil {
 		return nil, err

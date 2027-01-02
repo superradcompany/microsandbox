@@ -1,5 +1,7 @@
 //! Graceful TCP shutdown after a host relay exits with queued data.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use smoltcp::socket::tcp;
@@ -10,7 +12,10 @@ use tokio::time::Instant;
 //--------------------------------------------------------------------------------------------------
 
 /// Allow slow readers to drain, but bound retention when they stop making progress.
-const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+static TEST_DRAIN_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -42,7 +47,7 @@ impl DeferredClose {
         let last_progress = self.last_progress.get_or_insert(now);
         if written > 0 {
             *last_progress = now;
-        } else if now.duration_since(*last_progress) >= DRAIN_IDLE_TIMEOUT {
+        } else if now.duration_since(*last_progress) >= drain_idle_timeout() {
             self.last_progress = None;
             socket.abort();
         }
@@ -51,6 +56,26 @@ impl DeferredClose {
     /// Time until a stalled drain must be checked, even without network wakeups.
     pub(crate) fn poll_delay(&self) -> Option<Duration> {
         self.last_progress
-            .map(|last| DRAIN_IDLE_TIMEOUT.saturating_sub(last.elapsed()))
+            .map(|last| drain_idle_timeout().saturating_sub(last.elapsed()))
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn drain_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms = TEST_DRAIN_IDLE_TIMEOUT_MS.load(Ordering::Relaxed);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    DRAIN_IDLE_TIMEOUT
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_drain_idle_timeout(timeout: Duration) {
+    TEST_DRAIN_IDLE_TIMEOUT_MS.store(timeout.as_millis() as u64, Ordering::Relaxed);
 }

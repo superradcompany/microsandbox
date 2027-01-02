@@ -57,7 +57,7 @@ func TestSnapshotGroupOpenDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	expected, _ := filepath.EvalSymlinks(external)
-	if info.Path != expected || history.Name() != "history" {
+	if info.Path == nil || *info.Path != expected || history.Name() != "history" {
 		t.Fatalf("wrong group: %+v", info)
 	}
 	if head, err := history.Head(ctx); err != nil || head != nil {

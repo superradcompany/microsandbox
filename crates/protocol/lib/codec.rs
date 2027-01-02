@@ -6,8 +6,6 @@
 //! The correlation ID and flags sit in a fixed-position binary header so that
 //! relay intermediaries can route frames without CBOR parsing.
 
-use std::io::IoSlice;
-
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -199,7 +197,7 @@ pub async fn write_raw_frame<W: AsyncWrite + Unpin>(
     header[..4].copy_from_slice(&frame_len.to_be_bytes());
     header[4..8].copy_from_slice(&frame.id.to_be_bytes());
     header[8] = frame.flags;
-    write_vectored_all(writer, &header, &frame.body).await?;
+    write_header_and_body_all(writer, &header, &frame.body).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -210,7 +208,7 @@ pub async fn write_bulk_record<W: AsyncWrite + Unpin>(
     record: &BulkRecord,
 ) -> ProtocolResult<()> {
     let header = encode_bulk_header(record)?;
-    write_vectored_all(writer, &header, &record.payload).await?;
+    write_header_and_body_all(writer, &header, &record.payload).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -519,40 +517,37 @@ fn invalid_bulk(message: impl Into<String>) -> ProtocolError {
     ProtocolError::InvalidBulkFrame(message.into())
 }
 
-async fn write_vectored_all<W: AsyncWrite + Unpin>(
+/// Write a frame header and body without `write_vectored` (`writev(2)`).
+///
+/// Rust's `std::os::unix::net::UnixStream::write` passes `MSG_NOSIGNAL` on
+/// Linux, whereas `write_vectored` delegates to plain `writev(2)` and raises
+/// `SIGPIPE` on a closed peer—terminating host processes (such as Go via cgo)
+/// that do not install process-wide `SIG_IGN`. Coalescing the header and the
+/// leading body chunk into a stack buffer preserves single-syscall writes for
+/// typical frames while keeping every write on the `MSG_NOSIGNAL` path.
+async fn write_header_and_body_all<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &[u8],
     body: &[u8],
 ) -> std::io::Result<()> {
-    let mut header_offset = 0;
-    let mut body_offset = 0;
+    const COALESCE_BUF_SIZE: usize = 4096;
 
-    while header_offset < header.len() || body_offset < body.len() {
-        let written = if header_offset < header.len() {
-            let slices = [
-                IoSlice::new(&header[header_offset..]),
-                IoSlice::new(&body[body_offset..]),
-            ];
-            let slice_count = if body_offset < body.len() { 2 } else { 1 };
-            writer.write_vectored(&slices[..slice_count]).await?
-        } else {
-            // Some AsyncWrite implementations stop at an empty first IoSlice, so never leave the
-            // exhausted header in front of a non-empty body.
-            writer.write(&body[body_offset..]).await?
-        };
-        if written == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
+    if header.len() < COALESCE_BUF_SIZE {
+        let mut buf = [0u8; COALESCE_BUF_SIZE];
+        buf[..header.len()].copy_from_slice(header);
+        let body_prefix = body.len().min(COALESCE_BUF_SIZE - header.len());
+        buf[header.len()..header.len() + body_prefix].copy_from_slice(&body[..body_prefix]);
+        writer.write_all(&buf[..header.len() + body_prefix]).await?;
+        if body_prefix < body.len() {
+            writer.write_all(&body[body_prefix..]).await?;
         }
-
-        let header_remaining = header.len() - header_offset;
-        if written < header_remaining {
-            header_offset += written;
-        } else {
-            header_offset = header.len();
-            body_offset += written - header_remaining;
-        }
+        return Ok(());
     }
 
+    writer.write_all(header).await?;
+    if !body.is_empty() {
+        writer.write_all(body).await?;
+    }
     Ok(())
 }
 
@@ -1026,16 +1021,28 @@ mod tests {
         }
 
         fn poll_write_vectored(
-            mut self: Pin<&mut Self>,
+            self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            bufs: &[IoSlice<'_>],
+            _bufs: &[std::io::IoSlice<'_>],
         ) -> Poll<std::io::Result<usize>> {
-            if let Some(byte) = bufs.iter().find_map(|buf| buf.first()) {
-                self.bytes.push(*byte);
-                Poll::Ready(Ok(1))
-            } else {
-                Poll::Ready(Ok(0))
-            }
+            panic!("frame writes must not call write_vectored (triggers SIGPIPE on Linux UDS)")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_write_raw_frame_avoids_write_vectored_for_small_and_large_bodies() {
+        for size in [0usize, 100, 8192] {
+            let frame = RawFrame {
+                id: 7,
+                flags: FLAG_SESSION_START,
+                body: vec![0x5Au8; size],
+            };
+            let mut writer = OneByteWriter::default();
+            write_raw_frame(&mut writer, &frame).await.unwrap();
+            let decoded = try_decode_raw_from_buf(&mut writer.bytes).unwrap().unwrap();
+            assert_eq!(decoded.id, frame.id);
+            assert_eq!(decoded.flags, frame.flags);
+            assert_eq!(decoded.body, frame.body);
         }
     }
 }

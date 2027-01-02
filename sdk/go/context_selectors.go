@@ -1,5 +1,7 @@
 package microsandbox
 
+import "github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
+
 // Resource selectors capture a destination before any operation. They do not
 // change the configured default or the context held by existing resources.
 
@@ -55,4 +57,18 @@ func SnapshotRemote() (*Snapshots, error) {
 		return nil, err
 	}
 	return selected.Snapshots(), nil
+}
+
+// SecretLocal captures local configuration (MSB_HOME, MSB_CONFIG_PATH,
+// MSB_SECRET_STORE, managed policy) and binds a host secret store. It ignores
+// ambient remote selection.
+func SecretLocal() (*HostSecretStore, error) {
+	if err := ffi.SelectedProvider("local").RequireHostSecretStore(); err != nil {
+		return nil, wrapFFI(err)
+	}
+	selected, err := NewLocalContext(LocalOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return selected.Secrets(), nil
 }

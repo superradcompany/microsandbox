@@ -10,14 +10,7 @@ See [Proxies](/networking/outbound-proxy) for routing behavior, security conside
 
 <Note>Outbound proxies are local-only. Cloud sandbox creation rejects this setting.</Note>
 
-## Typical flow
-
-```go
-sb, err := m.CreateSandbox(ctx, "worker",
-    m.WithImage("python"),
-    m.WithProxy(m.SOCKS5Proxy("127.0.0.1:1080")),
-)
-```
+<span id="typical-flow" />
 
 ## Functions
 
@@ -26,6 +19,17 @@ sb, err := m.CreateSandbox(ctx, "worker",
 ```go
 func WithProxy(proxy *OutboundProxy) SandboxOption
 ```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithProxy(m.SOCKS5Proxy("127.0.0.1:1080")),
+)
+```
+
+</Accordion>
 
 Set the single proxy used for outbound sandbox connections.
 
@@ -68,11 +72,11 @@ Construct a SOCKS5 proxy at `IP:port` for [`WithProxy`](#m-withproxy).
 func (p *OutboundProxy) Credentials(username string, password SecretSource) *OutboundProxy
 ```
 
-Return a copy configured with SOCKS5 or HTTP CONNECT username/password authentication. Call this on a value returned by [`SOCKS5Proxy`](#m-socks5proxy) or [`HTTPConnectProxy`](#m-httpconnectproxy) and pass `SecretSourceEnv("SOCKS5_PASSWORD")` or `SecretSourceEnv("HTTP_CONNECT_PASSWORD")` as `password`.
+Return a copy configured with SOCKS5 or HTTP CONNECT username/password authentication. Call this on a value returned by [`SOCKS5Proxy`](#m-socks5proxy) or [`HTTPConnectProxy`](#m-httpconnectproxy) and pass `SecretSourceEnv("SOCKS5_PASSWORD")`, `SecretSourceEnv("HTTP_CONNECT_PASSWORD")`, or `SecretSourceStore("proxy/production")` as `password`.
 
 HTTP CONNECT accepts an empty username for token-only authentication. A non-empty username must not contain `:` or control characters.
 
-The host environment variable is read once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
 
 ### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourceenv">SecretSourceEnv()</span>
 
@@ -82,16 +86,29 @@ func SecretSourceEnv(variable string) SecretSource
 
 Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password.
 
+### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourcestore">SecretSourceStore()</span>
+
+```go
+func SecretSourceStore(reference string) SecretSource
+```
+
+Reference a SOCKS5 or HTTP CONNECT password in the local host secret store. Store the value with [`HostSecretStore.Set()`](/sdk/go/secrets#secrets-set) or `msb secret set REFERENCE` before starting the sandbox.
+
 ## OutboundProxy
 
 Opaque outbound proxy configuration constructed with a protocol-specific function. Pass it to [`WithProxy`](#m-withproxy).
 
 ## SecretSource
 
-Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsourceenv). Durable configuration contains this source reference, not the resolved password.
+Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsourceenv) or [`SecretSourceStore`](#m-secretsourcestore). Durable configuration contains this source reference, not the resolved password.
 
 ## SOCKS4ProxyOptions
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `UserID` | `string` | `""` | Optional user ID sent during the SOCKS4 handshake |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UserID</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional user ID sent during the SOCKS4 handshake. Default <code>""</code>.</div>
+  </div>
+</div>

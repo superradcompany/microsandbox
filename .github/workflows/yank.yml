@@ -3,9 +3,11 @@ name: Yank release
 # Pull a published version back from the registries. crates.io yanks keep the
 # version resolvable for existing lockfiles but stop new resolution; npm has no
 # yank, so within the 72h window we unpublish the version (falling back to
-# deprecate if the registry refuses). PyPI yanking has no API (publishing here
-# uses OIDC trusted publishing) — yank 0.6.5 in the web UI: project → release →
-# Options → Yank. GHCR versions tagged with the target are deleted.
+# deprecate if the registry refuses). PyPI and RubyGems publishing here use
+# OIDC trusted publishing — yank PyPI releases in the web UI (project → release
+# → Options → Yank) and RubyGems releases via `gem yank microsandbox -v <ver>`
+# (per platform if precompiled gems were published) or the rubygems.org web UI.
+# GHCR versions tagged with the target are deleted.
 
 on:
   workflow_dispatch:

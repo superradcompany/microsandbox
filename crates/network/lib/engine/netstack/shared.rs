@@ -19,7 +19,7 @@ use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
 
-use crate::addr::normalize_ip_addr;
+use crate::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::http_deny::network_response;
 
 //--------------------------------------------------------------------------------------------------
@@ -102,6 +102,15 @@ pub struct SharedState {
 
     /// HTTP denial settings installed before the network starts.
     http: OnceLock<HttpConfig>,
+
+    /// Whether guest-facing TCP relay sockets enable Nagle batching.
+    pub(crate) tcp_nagle: bool,
+}
+
+/// Builder for [`SharedState`].
+pub struct SharedStateBuilder {
+    queue_capacity: usize,
+    tcp_nagle: bool,
 }
 
 /// Aggregate network counters shared with the runtime metrics sampler.
@@ -137,23 +146,14 @@ struct ResolvedHostnameKey {
 impl SharedState {
     /// Create shared state with the given queue capacity.
     pub fn new(queue_capacity: usize) -> Self {
-        Self {
-            tx_ring: ArrayQueue::new(queue_capacity),
-            rx_ring: ArrayQueue::new(queue_capacity),
-            rx_wake: WakePipe::new(),
-            tx_wake: WakePipe::new(),
-            proxy_wake: WakePipe::new(),
-            termination_hook: Mutex::new(None),
-            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
-            gateway_ipv4: OnceLock::new(),
-            gateway_ipv6: OnceLock::new(),
-            host_ipv4: OnceLock::new(),
-            host_ipv4_networks: OnceLock::new(),
-            host_ipv6: OnceLock::new(),
-            host_ipv6_networks: OnceLock::new(),
-            nat64_prefixes: OnceLock::new(),
-            metrics: NetworkMetrics::default(),
-            http: OnceLock::new(),
+        Self::builder(queue_capacity).build()
+    }
+
+    /// Create a builder for shared state with the given queue capacity.
+    pub fn builder(queue_capacity: usize) -> SharedStateBuilder {
+        SharedStateBuilder {
+            queue_capacity,
+            tcp_nagle: false,
         }
     }
 
@@ -446,6 +446,37 @@ impl SharedState {
     }
 }
 
+impl SharedStateBuilder {
+    /// Enable or disable Nagle batching on guest-facing TCP relay sockets.
+    pub fn tcp_nagle(mut self, enabled: bool) -> Self {
+        self.tcp_nagle = enabled;
+        self
+    }
+
+    /// Build the configured [`SharedState`].
+    pub fn build(self) -> SharedState {
+        SharedState {
+            tx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_wake: WakePipe::new(),
+            tx_wake: WakePipe::new(),
+            proxy_wake: WakePipe::new(),
+            termination_hook: Mutex::new(None),
+            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
+            gateway_ipv4: OnceLock::new(),
+            gateway_ipv6: OnceLock::new(),
+            host_ipv4: OnceLock::new(),
+            host_ipv4_networks: OnceLock::new(),
+            host_ipv6: OnceLock::new(),
+            host_ipv6_networks: OnceLock::new(),
+            nat64_prefixes: OnceLock::new(),
+            metrics: NetworkMetrics::default(),
+            http: OnceLock::new(),
+            tcp_nagle: self.tcp_nagle,
+        }
+    }
+}
+
 impl Default for NetworkMetrics {
     fn default() -> Self {
         Self {
@@ -458,8 +489,10 @@ impl Default for NetworkMetrics {
     }
 }
 
-pub(crate) fn normalize_hostname(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
+fn normalize_hostname(domain: &str) -> String {
+    strip_fqdn_dot(domain)
+        .unwrap_or(domain)
+        .to_ascii_lowercase()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -469,6 +502,12 @@ pub(crate) fn normalize_hostname(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostname_cache_keys_preserve_malformed_suffixes() {
+        assert_eq!(normalize_hostname("Example.COM."), "example.com");
+        assert_eq!(normalize_hostname("Example.COM.."), "example.com..");
+    }
 
     #[test]
     fn explicit_text_format_preserves_legacy_body_and_host_substitution() {

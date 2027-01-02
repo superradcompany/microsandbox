@@ -2,7 +2,10 @@ package microsandbox
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -16,19 +19,60 @@ type SandboxFSOps struct {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string
-	Kind FsEntryKind
-	Size int64
-	Mode uint32
+	Path       string
+	Kind       FsEntryKind
+	Size       int64
+	Mode       uint32
+	UID        uint32
+	GID        uint32
+	AccessTime time.Time // zero-valued if the guest did not report a timestamp
+	ModTime    time.Time // zero-valued if the guest did not report a timestamp
 }
 
 // FsStat is file metadata.
 type FsStat struct {
-	Path    string
-	Size    int64
-	Mode    uint32
-	ModTime time.Time // zero-valued if the guest did not report a timestamp
-	IsDir   bool
+	Path       string
+	Kind       FsEntryKind
+	Size       int64
+	Mode       uint32
+	UID        uint32
+	GID        uint32
+	Readonly   bool
+	AccessTime time.Time // zero-valued if the guest did not report a timestamp
+	ModTime    time.Time // zero-valued if the guest did not report a timestamp
+	CreateTime time.Time // zero-valued if the guest did not report a timestamp
+	IsDir      bool
+}
+
+// fsEntryFromFFI maps one raw listing entry into the public FsEntry type.
+func fsEntryFromFFI(raw ffi.FsEntry) FsEntry {
+	return FsEntry{
+		Path:       raw.Path,
+		Kind:       FsEntryKind(raw.Kind),
+		Size:       raw.Size,
+		Mode:       raw.Mode,
+		UID:        raw.UID,
+		GID:        raw.GID,
+		AccessTime: raw.AccessTime(),
+		ModTime:    raw.ModTime(),
+	}
+}
+
+// fsStatFromFFI maps raw stat metadata into the public FsStat type for path.
+func fsStatFromFFI(path string, raw *ffi.FsStat) *FsStat {
+	return &FsStat{
+		Path:       path,
+		Kind:       FsEntryKind(raw.Kind),
+		Size:       raw.Size,
+		Mode:       raw.Mode,
+		UID:        raw.UID,
+		GID:        raw.GID,
+		Readonly:   raw.Readonly,
+		AccessTime: raw.AccessTime(),
+		ModTime:    raw.ModTime(),
+		CreateTime: raw.CreatedTime(),
+		IsDir:      raw.Kind == string(FsEntryKindDirectory),
+	}
 }
 
 // Read reads the contents of a file from the sandbox.
@@ -91,7 +135,7 @@ func (fs *SandboxFSOps) List(ctx context.Context, path string) ([]FsEntry, error
 	}
 	entries := make([]FsEntry, len(raw))
 	for i, e := range raw {
-		entries[i] = FsEntry{Path: e.Path, Kind: FsEntryKind(e.Kind), Size: e.Size, Mode: e.Mode}
+		entries[i] = fsEntryFromFFI(e)
 	}
 	return entries, nil
 }
@@ -102,13 +146,7 @@ func (fs *SandboxFSOps) Stat(ctx context.Context, path string) (*FsStat, error) 
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return &FsStat{
-		Path:    path,
-		Size:    raw.Size,
-		Mode:    raw.Mode,
-		ModTime: raw.ModTime(),
-		IsDir:   raw.IsDir(),
-	}, nil
+	return fsStatFromFFI(path, raw), nil
 }
 
 // CopyFromHost copies a host file into the sandbox.
@@ -160,16 +198,36 @@ func (fs *SandboxFSOps) Exists(ctx context.Context, path string) (bool, error) {
 // ---------------------------------------------------------------------------
 
 // FsReadStream is an open streaming read from a guest file. Obtain via
-// SandboxFSOps.ReadStream. Must be closed with Close when done.
+// SandboxFSOps.ReadStream or FsHandle.ReadStreamAt. Must be closed with Close
+// when done.
 type FsReadStream struct {
-	inner *ffi.FsReadStreamHandle
+	inner           *ffi.FsReadStreamHandle
+	cursorUncertain atomic.Bool
 }
 
 // Recv returns the next chunk of data. Returns nil, nil at EOF.
+//
+// A cancelled receive may have already dequeued a chunk in the FFI layer before
+// the caller stopped waiting, so subsequent Recv calls return ErrFilesystem;
+// close and reopen the stream to resume without silent byte gaps.
 func (s *FsReadStream) Recv(ctx context.Context) ([]byte, error) {
+	if s.cursorUncertain.Load() {
+		return nil, &Error{
+			Kind:    ErrFilesystem,
+			Message: "read stream position is unreliable after a cancelled receive; close and reopen the stream",
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrapFFI(err)
+	}
 	chunk, err := s.inner.Recv(ctx)
 	if err != nil {
-		return nil, wrapFFI(err)
+		wrapped := wrapFFI(err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			IsKind(wrapped, ErrCancelled) {
+			s.cursorUncertain.Store(true)
+		}
+		return nil, wrapped
 	}
 	return chunk, nil
 }
@@ -226,14 +284,23 @@ func (fs *SandboxFSOps) ReadStream(ctx context.Context, path string) (*FsReadStr
 // ---------------------------------------------------------------------------
 
 // FsWriteStream is an open streaming write to a guest file. Obtain via
-// SandboxFSOps.WriteStream. Must be closed with Close to finalise the write.
+// SandboxFSOps.WriteStream or FsHandle.WriteStreamAt. Must be closed with
+// Close to finalise the write.
 type FsWriteStream struct {
 	inner *ffi.FsWriteStreamHandle
+	// remaining is the exact byte bound requested by a positional stream, or
+	// nil when the stream is unbounded. Checking it before dispatch keeps an
+	// oversized chunk from reaching the guest on the legacy stream path.
+	remaining *uint64
+	// writeUncertain records that a failed write may already have delivered
+	// part of its chunk, so the remaining bound no longer matches the file.
+	// Further writes are refused until the stream is closed and reopened.
+	writeUncertain bool
 }
 
 // Write sends a chunk of data to the guest file. Implements io.Writer.
 func (s *FsWriteStream) Write(p []byte) (int, error) {
-	if err := wrapFFI(s.inner.Write(context.Background(), p)); err != nil {
+	if err := s.writeChunk(context.Background(), p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -241,7 +308,67 @@ func (s *FsWriteStream) Write(p []byte) (int, error) {
 
 // WriteCtx sends a chunk of data with explicit context control.
 func (s *FsWriteStream) WriteCtx(ctx context.Context, data []byte) error {
-	return wrapFFI(s.inner.Write(ctx, data))
+	return s.writeChunk(ctx, data)
+}
+
+// writeChunk bounds and dispatches one chunk. It rejects a cancelled context
+// before dispatch so an already-cancelled caller cannot move the bound, and it
+// stops a bounded stream after a failed dispatch because the guest may already
+// hold part of that chunk.
+func (s *FsWriteStream) writeChunk(ctx context.Context, data []byte) error {
+	if s.writeUncertain {
+		return &Error{
+			Kind:    ErrFilesystem,
+			Message: "write stream state is uncertain after a failed write; close the stream and reopen before writing again",
+		}
+	}
+	if err := s.checkBound(len(data)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		// Nothing was dispatched, so the bound is still exact.
+		return wrapFFI(err)
+	}
+	if err := wrapFFI(s.inner.Write(ctx, data)); err != nil {
+		s.markWriteUncertain()
+		return err
+	}
+	s.consumeBound(len(data))
+	return nil
+}
+
+// markWriteUncertain stops later writes on a bounded stream whose bound can no
+// longer be trusted. An unbounded stream has no range to exceed, so it may
+// continue after a write error.
+func (s *FsWriteStream) markWriteUncertain() {
+	if s.remaining != nil {
+		s.writeUncertain = true
+	}
+}
+
+// checkBound reports whether a chunk would exceed the stream's declared length.
+func (s *FsWriteStream) checkBound(size int) error {
+	if s.remaining == nil {
+		return nil
+	}
+	if uint64(size) > *s.remaining {
+		return &Error{
+			Kind: ErrInvalidArgument,
+			Message: fmt.Sprintf(
+				"write of %d bytes exceeds the remaining stream bound of %d",
+				size,
+				*s.remaining,
+			),
+		}
+	}
+	return nil
+}
+
+// consumeBound records a successfully dispatched chunk.
+func (s *FsWriteStream) consumeBound(size int) {
+	if s.remaining != nil {
+		*s.remaining -= uint64(size)
+	}
 }
 
 // Close finalises the write (sends EOF marker) and waits for the guest to

@@ -711,6 +711,8 @@ pub enum Operation {
     SandboxFsReadDirHandle,
     /// `SandboxFsOps::stat_handle`.
     SandboxFsStatHandle,
+    /// `SandboxFsOps::set_stat`.
+    SandboxFsSetStat,
     /// `SandboxFsOps::set_stat_handle`.
     SandboxFsSetStatHandle,
     /// `SandboxSshOps::server`.
@@ -789,6 +791,8 @@ pub enum Operation {
     SnapshotOps,
     /// The free function `config` (ambient local-config accessor).
     Config,
+    /// Context-scoped host secret-store administration.
+    HostSecretStore,
 }
 
 /// Why a backend declined an [`Operation`].
@@ -880,6 +884,7 @@ impl Operation {
             Operation::SandboxFsWriteHandleStream => "SandboxFsOps::write_handle_stream",
             Operation::SandboxFsReadDirHandle => "SandboxFsOps::read_dir_handle",
             Operation::SandboxFsStatHandle => "SandboxFsOps::stat_handle",
+            Operation::SandboxFsSetStat => "SandboxFsOps::set_stat",
             Operation::SandboxFsSetStatHandle => "SandboxFsOps::set_stat_handle",
             Operation::SandboxSshServer => "SandboxSshOps::server",
             Operation::SshServerServe => "SshServer::serve",
@@ -919,6 +924,7 @@ impl Operation {
             Operation::ImageSave => "Image::save",
             Operation::SnapshotOps => "snapshot operations",
             Operation::Config => "config",
+            Operation::HostSecretStore => "host secret-store administration",
         }
     }
 }
@@ -1230,6 +1236,12 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Image::prune is not supported by this backend: use a local backend"
+        );
+
+        let err = MicrosandboxError::local_only(Operation::HostSecretStore);
+        assert_eq!(
+            err.to_string(),
+            "host secret-store administration is not supported by this backend: use a local backend"
         );
 
         let err = MicrosandboxError::unsupported(

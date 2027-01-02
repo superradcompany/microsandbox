@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from microsandbox import Network, Secret, SecretSubstitution, ViolationAction
+from microsandbox import Network, Secret, SecretDefaults, SecretSubstitution, ViolationAction
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -39,6 +39,30 @@ def test_network_secret_violation_action_serializes() -> None:
     network = Network(secret_violation_action=ViolationAction.BLOCK)
 
     assert network._to_dict()["secret_violation_action"] == "block"
+
+
+def test_network_secret_passthrough_is_opt_in() -> None:
+    network = Network(allow_secret_placeholders_for=["api.anthropic.com", "*.models.example"])
+
+    assert network._to_dict()["allow_secret_placeholders_for"] == [
+        "api.anthropic.com",
+        "*.models.example",
+    ]
+    assert "allow_secret_placeholders_for" not in Network()._to_dict()
+
+
+def test_secret_defaults_serializes_only_explicit_settings() -> None:
+    assert SecretDefaults()._to_dict() == {}
+    defaults = SecretDefaults(
+        allow_placeholders_for=["api.anthropic.com"],
+        violation_action=ViolationAction.BLOCK_AND_LOG,
+    )
+    assert defaults._to_dict() == {
+        "allow_placeholders_for": ["api.anthropic.com"],
+        "violation_action": "block-and-log",
+    }
+    with pytest.raises(TypeError, match=r"SecretDefaults\.allow_placeholders_for"):
+        SecretDefaults(allow_placeholders_for="api.anthropic.com")._to_dict()
 
 
 def test_placeholder_permission_aliases_are_additive() -> None:

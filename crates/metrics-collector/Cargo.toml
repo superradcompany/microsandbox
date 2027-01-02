@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_metrics_collector"
 path = "lib/lib.rs"
+doctest = false
 
 [[bin]]
 name = "msb-metrics"

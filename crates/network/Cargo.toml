@@ -9,11 +9,12 @@ edition.workspace = true
 
 [lib]
 path = "lib/lib.rs"
+doctest = false
 
 [features]
 default = ["engine"]
 jailed-tls-responder = ["host-resources", "dep:httparse", "dep:serde_json", "dep:time", "dep:tokio-rustls"]
-host-resources = ["intercept-identity", "dep:if-addrs", "dep:pem", "dep:resolv-conf", "dep:rustls-native-certs", "dep:rustls-pki-types", "dep:tokio", "dep:core-foundation", "dep:system-configuration", "dep:serde_bytes"]
+host-resources = ["intercept-identity", "dep:if-addrs", "dep:libc", "dep:pem", "dep:resolv-conf", "dep:rustls-native-certs", "dep:rustls-pki-types", "dep:tokio", "dep:core-foundation", "dep:system-configuration", "dep:serde_bytes"]
 intercept-identity = ["dep:rcgen", "dep:rustls", "dep:sha2", "dep:hex", "dep:x509-parser"]
 engine = [
     "intercept-identity",
@@ -125,6 +126,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 
 [dev-dependencies]
 serde_json = { workspace = true }
-time.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

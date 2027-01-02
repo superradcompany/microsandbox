@@ -29,6 +29,44 @@ it("imports the shared core without a native provider and explains missing provi
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 
+it("loads a native addon without scoped restore network options", () => {
+  const home = mkdtempSync(join(tmpdir(), "msb-restore-network-"));
+  try {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { createRequire } from "node:module";
+      import { join } from "node:path";
+
+      const native = createRequire(import.meta.url)("./native/index.cjs");
+      delete native.RestoreNetworkBuilder;
+      delete native.RestoreBuilder.prototype.network;
+
+      const { NetworkPolicy, Sandbox, UnsupportedError } = await import("./dist/index.js");
+      const missing = join(process.env.MSB_HOME, "missing.msb");
+      const builder = Sandbox.restore({ reference: missing, referenceKind: "path" })
+        .name("destination")
+        .networkPolicy(NetworkPolicy.allowAll())
+        .maxTcpConnections(0);
+      let configured = false;
+      assert.throws(() => builder.network((network) => {
+        configured = true;
+        return network;
+      }), UnsupportedError);
+      assert.equal(configured, false);
+      await assert.rejects(builder.restore(), /missing\\.msb/);
+    `], {
+      cwd: root,
+      env: { ...process.env, MSB_HOME: home, MSB_BACKEND: "local", MSB_CONFIG_PATH: join(home, "config.json") },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    expect(result.error, result.stderr).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 const local = process.env.MSB_NODE_LOCAL_PROVIDER;
 const remote = process.env.MSB_NODE_REMOTE_PROVIDER;
 const full = process.env.MSB_NODE_FULL_PROVIDER;

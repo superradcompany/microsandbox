@@ -262,16 +262,15 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
   });
 });
 
-describe("Node.js SDK Pull Progress", () => {
+describe.skipIf(!msbPath())("Node.js SDK Pull Progress", () => {
 	const NAME_ITER = "sdk-pp-i";
 	const NAME_RECV = "sdk-pp-r";
 	const NAME_DETACHED = "sdk-pp-d";
 	const NAME_ERROR = "sdk-pp-e";
-	const NAME_DOUBLE = "sdk-pp-x";
 	const STARTUP_TEST_TIMEOUT_MS = 300_000;
 
 	afterAll(async () => {
-		for (const n of [NAME_ITER, NAME_RECV, NAME_DETACHED, NAME_ERROR, NAME_DOUBLE]) {
+		for (const n of [NAME_ITER, NAME_RECV, NAME_DETACHED, NAME_ERROR]) {
 			await Sandbox.remove(n).catch(() => {});
 		}
 	});
@@ -323,6 +322,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 		const sb = await session.awaitSandbox();
 		expect(sb.name).toBe(NAME_ITER);
+		await expect(session.awaitSandbox()).rejects.toThrow(/already (called|consumed)/);
 		await sb.stop();
 	}, STARTUP_TEST_TIMEOUT_MS);
 
@@ -387,23 +387,6 @@ describe("Node.js SDK Pull Progress", () => {
 
 		await expect(session.awaitSandbox()).rejects.toThrow(/not.*cache|cached|not found/i);
 	}, 60_000);
-
-	it("awaitSandbox() rejects on the second call", async () => {
-		const session = await Sandbox.builder(NAME_DOUBLE)
-			.image("ghcr.io/superradcompany/ci/alpine")
-			.cpus(1)
-			.memory(512)
-			.replace()
-			.createWithPullProgress();
-
-		for await (const _ev of session) {}
-
-		const sb = await session.awaitSandbox();
-		expect(sb.name).toBe(NAME_DOUBLE);
-		await expect(session.awaitSandbox()).rejects.toThrow(/already (called|consumed)/);
-
-		await sb.stop();
-	}, STARTUP_TEST_TIMEOUT_MS);
 });
 
 describe.skipIf(!msbPath())("listWith by labels", () => {
@@ -421,11 +404,11 @@ describe.skipIf(!msbPath())("listWith by labels", () => {
       .replace();
 
   beforeAll(async () => {
-    created = [
-      await build(webName).label("owner", owner).label("tier", "web").create(),
-      await build(jobName).label("owner", owner).label("tier", "job").create(),
-      await build(otherName).label("owner", `${owner}-else`).create(),
-    ];
+    created = await Promise.all([
+      build(webName).label("owner", owner).label("tier", "web").create(),
+      build(jobName).label("owner", owner).label("tier", "job").create(),
+      build(otherName).label("owner", `${owner}-else`).create(),
+    ]);
   }, 300_000);
 
   afterAll(async () => {

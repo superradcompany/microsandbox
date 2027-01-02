@@ -24,7 +24,7 @@ class CheckpointIntegrationTests(unittest.TestCase):
                          "cancelled_backing_preparation_reaps_and_reconciles")
         for binary, test, _ in HARNESS.CASES:
             command = HARNESS.test_command(Path("/archive"), Path("/workspace"), binary, test)
-            self.assertEqual(command[-1], f"binary(={binary}) & test(={test})")
+            self.assertEqual(command[-1], f"binary(=integration) & test(={binary}::{test})")
             self.assertIn("--run-ignored=only", command)
             self.assertEqual(command[command.index("--no-tests") + 1], "fail")
 
@@ -101,6 +101,26 @@ class CheckpointIntegrationTests(unittest.TestCase):
         command = suite.run.call_args.args[1]
         extracted = Path(command[command.index("--extract-to") + 1])
         self.assertFalse(extracted.exists())
+
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory)
+            suite = object.__new__(HARNESS.Suite)
+            suite.args = SimpleNamespace(workspace=Path("/repo"), archive=None,
+                                         extracted_archive=extracted, image="alpine")
+            suite.output = Path("/output")
+            suite.home = Path("/tmp/cbh-test/home")
+            suite.env = {"MSB_PROGRESS_SNAPSHOT": "ci-progress:baseline"}
+            suite.msb = mock.Mock()
+            suite.cleanup = mock.Mock()
+            suite.run = mock.Mock()
+            suite.execute()
+            self.assertEqual(suite.run.call_count, 7)  # shim + all six cases (zero extraction)
+            for call in suite.run.call_args_list[1:]:
+                command = call.args[1]
+                self.assertNotIn("--archive-file", command)
+                self.assertEqual(command[command.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
 
 
 if __name__ == "__main__":

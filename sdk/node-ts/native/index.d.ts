@@ -667,8 +667,8 @@ export type JsNetworkBuilder = NetworkBuilder
  * Mirrors `microsandbox_network::policy::NetworkPolicyBuilder`. All
  * inputs are recorded eagerly; `.build()` replays them onto the Rust
  * builder, which lazily parses string IPs/CIDRs/domains and validates
- * `direction`-set + ICMP-egress-only invariants. The first error is
- * surfaced from `.build()`.
+ * `direction`-set, ICMP-egress-only, and ICMP-without-ports invariants.
+ * The first error is surfaced from `.build()`.
  */
 export declare class NetworkPolicyBuilder {
   constructor()
@@ -900,6 +900,11 @@ export declare class RestoreBuilder {
   maxTcpConnections(count: number): this
   /** Cap destination host-side UDP sessions; zero selects unlimited. */
   maxUdpConnections(count: number): this
+  /**
+   * Set destination network overrides in one scope. The callback receives a
+   * `RestoreNetworkBuilder` that exposes only the settings a restore can change.
+   */
+  network(configure: (arg: RestoreNetworkBuilder) => RestoreNetworkBuilder): this
   /** Disable networking; full restore rejects removal of a captured NIC. */
   disableNetwork(): this
   /** Set guest security for disk boot; explicit changes are rejected by full restore. */
@@ -968,6 +973,22 @@ export declare class RestoreBuilder {
   restoreWithProgress(): Promise<JsPullProgressCreate>
 }
 export type JsRestoreBuilder = RestoreBuilder
+
+/** Destination network settings that a restore can change. Unset settings are left unchanged. */
+export declare class RestoreNetworkBuilder {
+  constructor()
+  /** Set only host-side network policy, without DNS, TLS, or guest bootstrap changes. */
+  policyJson(json: string): this
+  /** Set host-side policy from the existing policy builder. */
+  policyFromBuilder(builder: NetworkPolicyBuilder): this
+  /** Cap destination host-side TCP connections; zero selects unlimited. */
+  maxTcpConnections(count: number): this
+  /** Cap destination host-side UDP sessions; zero selects unlimited. */
+  maxUdpConnections(count: number): this
+  /** Enable or disable DNS rebind protection on the destination host's resolver. */
+  dnsRebindProtection(enabled: boolean): this
+}
+export type JsRestoreNetworkBuilder = RestoreNetworkBuilder
 
 /**
  * Fluent builder for the root disk of an OCI image.
@@ -1353,7 +1374,7 @@ export declare class Sandbox {
 /**
  * Fluent builder for a sandbox. Mirrors `microsandbox::sandbox::SandboxBuilder`
  * 1:1; setters mutate in place and return `this`. Closure-style
- * sub-builders (volume / patch / network / secret / registry / imageWith)
+ * sub-builders (volume / patch / network / secret / secrets / registry / imageWith)
  * receive a fresh napi-wrapped builder, let JS chain on it, and route
  * the result back through the core SDK's closure callback. Sandbox names are
  * limited to 128 UTF-8 bytes.
@@ -1516,6 +1537,8 @@ export declare class SandboxBuilder {
   vsockDgram(hostPath: string, port: number): this
   /** Add a secret via a callback. */
   secret(configure: (arg: JsSecretBuilder) => JsSecretBuilder): this
+  /** Configure sandbox-wide secret defaults via a callback. */
+  secrets(configure: (arg: JsSecretsBuilder) => JsSecretsBuilder): this
   /**
    * Shorthand: add a secret. Auto-generates the placeholder as
    * `$MSB_<env_var>` and allows substitution only on `allowed_host`.
@@ -1684,6 +1707,15 @@ export declare class SecretBuilder {
 }
 export type JsSecretBuilder = SecretBuilder
 
+/** Fluent builder for sandbox-wide secret defaults. */
+export declare class SecretsBuilder {
+  /** Allow a host to receive unchanged secret placeholders by default. Repeated calls add hosts. */
+  allowPlaceholdersFor(host: string): this
+  /** Set the default action for placeholders that cannot be substituted or passed through. */
+  violationAction(action: string): this
+}
+export type JsSecretsBuilder = SecretsBuilder
+
 /** A public URL for one sandbox port. */
 export declare class Service {
   /** Create a Service. Without a target, the SDK refuses before any request. */
@@ -1737,7 +1769,7 @@ export type JsSftpClient = SftpClient
 
 /** A backend-neutral snapshot artifact. */
 export declare class Snapshot {
-  /** Whether this native library enforces import byte limits. */
+  /** Advertise support before an older provider can ignore the requested limit. */
   static supportsImportBudget(): boolean
   /**
    * Consume destination options; the receiver always selects the source and backend.
@@ -2273,8 +2305,12 @@ export declare function imageList(): Promise<Array<ImageInfo>>
  */
 export declare function imageLoad(inputPath: string, tag?: string | undefined | null): Promise<Array<ImageInfo>>
 
-/** Remove cached image data that is not used by any sandbox or indexed snapshot. */
-export declare function imagePrune(): Promise<ImagePruneReportJs>
+/**
+ * Remove cached image data that is not used by any sandbox or indexed snapshot.
+ * `danglingOnly` removes only manifests with no image reference or pin, and
+ * never removes an image reference.
+ */
+export declare function imagePrune(danglingOnly?: boolean | undefined | null, cacheDir?: string | undefined | null): Promise<ImagePruneReportJs>
 
 /** Summary of artifacts removed by `imagePrune`. */
 export interface ImagePruneReportJs {
@@ -2283,6 +2319,8 @@ export interface ImagePruneReportJs {
   layersRemoved: number
   fsmetaRemoved: number
   vmdkRemoved: number
+  flatRefsRemoved: number
+  flatBlobsRemoved: number
   skippedInUse: number
   bytesReclaimed?: number
 }
@@ -2328,8 +2366,8 @@ export interface LoadOpts {
   group?: string
   /** Select the unique imported tip even when it is not a fast-forward. */
   setHead?: boolean
-  /** Maximum logical bytes imported; omit for unlimited. */
-  maximumDiskBytes?: number;
+  /** Maximum logical bytes imported. */
+  maximumDiskBytes?: number
 }
 
 /** One captured log entry from `exec.log`. */
@@ -2654,6 +2692,10 @@ export interface SandboxModifyOptions {
   workdir?: string
   secrets?: Record<string, SecretModifySpec>
   secretsRemove?: Array<string>
+  /** Mounts to add; each replaces any mount already at its guest path. */
+  mounts?: Array<VolumeMount>
+  /** Guest paths of the mounts to remove. */
+  mountsRemove?: Array<string>
   ports?: Array<ModifyPort>
   portsRemove?: Array<ModifyPortEndpoint>
   policy?: string
@@ -2775,10 +2817,12 @@ export interface SecretModifySubstitution {
 
 /** Host-side source for secret material. */
 export interface SecretSourceInput {
-  /** Source kind. Currently only `env` is supported for proxy credentials. */
+  /** Source kind (`env` or `store`). */
   kind: string
   /** Host environment variable name. */
-  var: string
+  var?: string
+  /** Host secret-store reference. */
+  reference?: string
 }
 
 /** Injection sites for a secret value. */
@@ -2845,6 +2889,12 @@ export interface SnapshotCaptureOptions {
   guestFlush?: string
   labels?: Record<string, string>
 }
+
+/**
+ * Report that this native build applies mount changes in `modify`, so the TypeScript layer
+ * can refuse them cleanly when paired with an older native addon.
+ */
+export declare function supportsModifyMounts(): boolean
 
 /** Built snapshot configuration produced by `SnapshotBuilder.build()`. */
 export interface SnapshotConfig {
@@ -2998,6 +3048,10 @@ export interface StreamOpenResult {
   /** Opaque stream handle. Pass to `streamNext()` and `streamClose()`. */
   handle: bigint
 }
+
+/** Whether this native library supports dangling-only image prune. */
+export declare function supportsCacheDirImagePrune(): boolean
+export declare function supportsDanglingOnlyImagePrune(): boolean
 
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean
