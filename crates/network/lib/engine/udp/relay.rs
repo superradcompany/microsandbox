@@ -59,7 +59,7 @@ const MAX_IPV6_UDP_PAYLOAD_LEN: usize = 65_527;
 const RECV_BUF_SIZE: usize = MAX_IPV6_UDP_PAYLOAD_LEN;
 
 /// Ethernet header length.
-const ETH_HDR_LEN: usize = 14;
+pub(crate) const ETH_HDR_LEN: usize = 14;
 
 /// IPv4 header length (no options).
 const IPV4_HDR_LEN: usize = 20;
@@ -711,6 +711,7 @@ impl UdpRelay {
 /// Construct an ethernet frame containing a UDP response for the guest.
 ///
 /// Builds Ethernet + IPv4/IPv6 + UDP headers using smoltcp's wire module.
+#[cfg(test)]
 pub(crate) fn construct_udp_response(
     src: SocketAddr,
     dst: SocketAddr,
@@ -742,7 +743,7 @@ pub(crate) fn construct_udp_response(
 }
 
 /// Construct one or more ethernet frames containing a UDP response for the guest.
-fn construct_udp_response_frames(
+pub(crate) fn construct_udp_response_frames(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
