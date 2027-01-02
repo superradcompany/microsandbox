@@ -49,6 +49,7 @@ pub struct JsSocks5ProxyBuilder {
 }
 
 /// Host-side source for secret material.
+#[derive(Clone)]
 #[napi(object, js_name = "SecretSourceInput")]
 pub struct JsSecretSourceInput {
     /// Source kind (`env` or `store`).
@@ -202,6 +203,27 @@ impl JsSocks5ProxyBuilder {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Convert a JavaScript secret source. `subject` names what it is for in the
+/// error for an unknown kind.
+pub(crate) fn secret_source_from_js(
+    source: JsSecretSourceInput,
+    subject: &str,
+) -> Result<SecretSource> {
+    match (source.kind.as_str(), source.var, source.reference) {
+        ("env", Some(var), None) => Ok(SecretSource::env(var)),
+        ("env", _, _) => Err(napi::Error::from_reason(
+            "environment secret source requires only var",
+        )),
+        ("store", None, Some(reference)) => Ok(SecretSource::store(reference)),
+        ("store", _, _) => Err(napi::Error::from_reason(
+            "store secret source requires only reference",
+        )),
+        (kind, _, _) => Err(napi::Error::from_reason(format!(
+            "unsupported {subject} source {kind:?}; expected env or store"
+        ))),
+    }
+}
+
 /// Apply credentials to the proxy builder currently selected for `protocol`.
 ///
 /// `builder_name` names the JavaScript builder class so the errors keep pointing
@@ -213,25 +235,7 @@ fn apply_selection_credentials(
     username: String,
     password: JsSecretSourceInput,
 ) -> Result<()> {
-    let password = match (password.kind.as_str(), password.var, password.reference) {
-        ("env", Some(var), None) => SecretSource::env(var),
-        ("env", _, _) => {
-            return Err(napi::Error::from_reason(
-                "environment secret source requires only var",
-            ));
-        }
-        ("store", None, Some(reference)) => SecretSource::store(reference),
-        ("store", _, _) => {
-            return Err(napi::Error::from_reason(
-                "store secret source requires only reference",
-            ));
-        }
-        (kind, _, _) => {
-            return Err(napi::Error::from_reason(format!(
-                "unsupported {protocol} password source {kind:?}; expected env or store"
-            )));
-        }
-    };
+    let password = secret_source_from_js(password, &format!("{protocol} password"))?;
 
     let builder = selection
         .borrow_mut()

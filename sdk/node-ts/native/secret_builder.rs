@@ -4,7 +4,9 @@ use napi_derive::napi;
 use microsandbox_network::builder::{
     SecretBuilder as RustSecretBuilder, SecretsBuilder as RustSecretsBuilder,
 };
-use microsandbox_network::secrets::config::SecretEntry as RustSecretEntry;
+use microsandbox_network::secrets::config::{SecretEntry as RustSecretEntry, SecretSource};
+
+use crate::outbound_proxy_builder::{JsSecretSourceInput, secret_source_from_js};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -16,8 +18,10 @@ use microsandbox_network::secrets::config::SecretEntry as RustSecretEntry;
 pub struct JsSecretEntry {
     /// Environment variable name exposed to the sandbox (holds the placeholder).
     pub env_var: String,
-    /// Secret value (never enters the sandbox).
+    /// Secret value (never enters the sandbox). Empty when `source` is set.
     pub value: String,
+    /// Host-side source the value is read from, when set with `source()`.
+    pub source: Option<JsSecretSourceInput>,
     /// Placeholder string the sandbox sees instead of the real value.
     pub placeholder: String,
     /// Exact host names allowed to receive this secret.
@@ -82,11 +86,23 @@ impl JsSecretBuilder {
         Ok(self)
     }
 
-    /// Secret value (required).
+    /// Secret value. Exactly one of `value()` or `source()` is required.
     #[napi]
     pub fn value(&mut self, value: String) -> Result<&Self> {
         let prev = self.take_inner_builder()?;
         self.inner = Some(prev.value(value));
+        Ok(self)
+    }
+
+    /// Read the value from a host-side source instead of passing it to `value()`.
+    ///
+    /// A local sandbox config records only the reference, and the value is
+    /// read from the host when the sandbox starts.
+    #[napi]
+    pub fn source(&mut self, source: JsSecretSourceInput) -> Result<&Self> {
+        let source = secret_source_from_js(source, "secret")?;
+        let prev = self.take_inner_builder()?;
+        self.inner = Some(prev.source(source));
         Ok(self)
     }
 
@@ -264,6 +280,7 @@ pub(crate) fn to_js_secret_entry(entry: RustSecretEntry) -> JsSecretEntry {
     JsSecretEntry {
         env_var: entry.env_var,
         value: entry.value.to_string(),
+        source: entry.source.map(to_js_secret_source),
         placeholder: entry.placeholder,
         allowed_hosts,
         allowed_host_patterns,
@@ -292,6 +309,18 @@ pub(crate) fn to_js_secret_entry(entry: RustSecretEntry) -> JsSecretEntry {
             query: entry.substitution.query,
             body: entry.substitution.body,
         },
+    }
+}
+
+fn to_js_secret_source(source: SecretSource) -> JsSecretSourceInput {
+    let (kind, var, reference) = match source {
+        SecretSource::Env { var } => ("env", Some(var), None),
+        SecretSource::Store { reference } => ("store", None, Some(reference)),
+    };
+    JsSecretSourceInput {
+        kind: kind.to_string(),
+        var,
+        reference,
     }
 }
 

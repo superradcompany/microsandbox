@@ -829,6 +829,40 @@ describe("NetworkBuilder secret passthrough", () => {
       expect(secret.substitution.body).toBe(true);
     },
   );
+
+  it.each([SecretSource.env("HOST_TOKEN"), SecretSource.store("prod/token")])(
+    "keeps a $kind secret source as a reference",
+    (source) => {
+      const secret = new SecretBuilder()
+        .env("API_KEY")
+        .source(source)
+        .allow("api.github.com")
+        .build();
+
+      expect(secret.source).toEqual(source);
+      expect(secret.value).toBe("");
+      expect(secret.placeholder).toBe("$MSB_API_KEY");
+    },
+  );
+
+  it("requires exactly one of a secret value and a secret source", () => {
+    const secret = () => new SecretBuilder().env("API_KEY").allow("a.example");
+
+    expect(() => secret().build()).toThrow(/exactly one/);
+    expect(() =>
+      secret().value("sk-abc").source(SecretSource.env("HOST_TOKEN")).build(),
+    ).toThrow(/exactly one/);
+  });
+
+  it("rejects a malformed secret source", () => {
+    const source = (value: unknown) => () =>
+      new SecretBuilder().source(value as SecretSource);
+
+    expect(source({ kind: "env" })).toThrow(/requires only var/);
+    expect(source({ kind: "file", var: "X" })).toThrow(
+      /unsupported secret source "file"/,
+    );
+  });
 });
 
 describe("NetworkBuilder ports", () => {
@@ -1097,6 +1131,21 @@ describe("SandboxBuilder secret defaults", () => {
         secrets: [{ envVar: "API_TOKEN", allowedHosts: [{ exact: "api.example.com" }] }],
       },
     });
+  });
+
+  it("stores the reference of a sourced secret, not the host value", async () => {
+    vi.stubEnv("HOST_TOKEN", "sk-host-value");
+    try {
+      const config = await Sandbox.builder("secret-source")
+        .image("alpine")
+        .secret(s => s.env("API_TOKEN").source(SecretSource.env("HOST_TOKEN")).allow("api.example.com"))
+        .build();
+
+      expect(config.network).toHaveProperty("secrets.secrets.0.source", { kind: "env", var: "HOST_TOKEN" });
+      expect(JSON.stringify(config)).not.toContain("sk-host-value");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps the existing defaults if a later callback throws", async () => {

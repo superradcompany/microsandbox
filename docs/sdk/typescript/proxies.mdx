@@ -107,7 +107,7 @@ The source is resolved once each time the sandbox starts. Changing it affects th
 env(variable: string): SecretSource
 ```
 
-Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password. Import `SecretSource` from `microsandbox`.
+Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password, or for a [secret](/sdk/typescript/secrets#secret-source). Import `SecretSource` from `microsandbox`.
 
 ### store()
 
@@ -115,7 +115,7 @@ Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT passwo
 store(reference: string): SecretSource
 ```
 
-Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
+Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password, or for a [secret](/sdk/typescript/secrets#secret-source). Populate it with `msb secret set REFERENCE` before starting the sandbox.
 
 ## OutboundProxy
 

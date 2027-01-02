@@ -1712,8 +1712,15 @@ export declare class SecretBuilder {
   constructor()
   /** Environment variable to expose the placeholder under (required). */
   env(envVar: string): this
-  /** Secret value (required). */
+  /** Secret value. Exactly one of `value()` or `source()` is required. */
   value(value: string): this
+  /**
+   * Read the value from a host-side source instead of passing it to `value()`.
+   *
+   * A local sandbox config records only the reference, and the value is
+   * read from the host when the sandbox starts.
+   */
+  source(source: SecretSourceInput): this
   /** Custom placeholder. Auto-generated as `$MSB_<env>` when unset. */
   placeholder(placeholder: string): this
   /** Add a host allowed to receive the substituted secret value. */
@@ -2810,8 +2817,10 @@ export interface ScopedVerifyUpstream {
 export interface SecretEntry {
   /** Environment variable name exposed to the sandbox (holds the placeholder). */
   envVar: string
-  /** Secret value (never enters the sandbox). */
+  /** Secret value (never enters the sandbox). Empty when `source` is set. */
   value: string
+  /** Host-side source the value is read from, when set with `source()`. */
+  source?: SecretSourceInput
   /** Placeholder string the sandbox sees instead of the real value. */
   placeholder: string
   /** Exact host names allowed to receive this secret. */

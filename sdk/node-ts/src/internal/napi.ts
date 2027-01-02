@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import type { LogLevel } from "../log-level.js";
 import type { PullPolicy } from "../pull-policy.js";
 import type { RegistryAuth } from "../registry.js";
-import type { NetworkConfig, SecretSubstitution } from "../network-config.js";
+import type { NetworkConfig, SecretSource, SecretSubstitution } from "../network-config.js";
 import type { NetworkPolicy } from "../policy/types.js";
 import { msbPath } from "./resolve-binary.js";
 
@@ -1131,6 +1131,7 @@ export interface NapiTlsConfig {
 export interface NapiSecretBuilder {
   env(varName: string): this;
   value(value: string): this;
+  source(source: SecretSource): this;
   placeholder(placeholder: string): this;
   allow(host: string): this;
   allowAnyHostDangerous(iUnderstand: boolean): this;
@@ -1154,6 +1155,7 @@ export interface NapiSecretsBuilder {
 export interface NapiSecretEntry {
   readonly envVar: string;
   readonly value: string;
+  readonly source?: SecretSource;
   readonly placeholder: string;
   readonly allowedHosts: string[];
   readonly allowedHostPatterns: string[];
