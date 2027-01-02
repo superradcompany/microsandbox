@@ -53,6 +53,12 @@ pub(crate) const PEEK_BUF_SIZE: usize = 16384;
 /// falling back to a cache-only egress decision.
 pub(crate) const PEEK_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long a connection the guest has closed waits for more data from the server.
+///
+/// The guest's kernel forgets such a connection after its own FIN timeout, so without a limit a
+/// server that never closes its side would hold the connection until the sandbox stops.
+pub(crate) const HALF_CLOSED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -629,6 +635,12 @@ impl TcpProxy {
                     }
                 }
 
+                // The guest is gone and the server neither sends nor closes.
+                _ = tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT), if guest_eof && pending_to_guest.is_none() => {
+                    tracing::debug!(dst = %connect_dst, "closing half-closed connection: server went silent");
+                    break;
+                }
+
                 // Flush a held server → guest chunk once the guest channel has
                 // capacity, while keeping the guest → server arm active.
                 permit = to_smoltcp.reserve(), if pending_to_guest.is_some() => {
@@ -961,6 +973,11 @@ async fn relay_connected_stream(
                         }
                     }
                 }
+            }
+            // The guest is gone and the server neither sends nor closes.
+            _ = tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT), if guest_eof => {
+                tracing::debug!("closing half-closed connection: server went silent");
+                break;
             }
             result = server_rx.read(&mut server_buf) => {
                 match result {
@@ -4129,5 +4146,73 @@ mod tests {
         })
         .await
         .expect("proxy and server tasks did not finish after reply drain");
+    }
+
+    /// Accepts one connection, sends each chunk just before the idle limit would
+    /// expire, and then keeps the connection open without sending anything.
+    async fn server_that_never_closes(chunks: usize) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..chunks {
+                tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+                stream.write_all(b"x").await.unwrap();
+                // Block the paused clock until the bytes have arrived.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::future::pending::<()>().await;
+        });
+        addr
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_gives_up_on_silent_server_after_guest_closed() {
+        let addr = server_that_never_closes(0).await;
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(4);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(4);
+        from_tx.send(Bytes::from_static(b"hello")).await.unwrap();
+        drop(from_tx);
+
+        let proxy = TcpProxy::new(
+            None,
+            addr,
+            UpstreamTcpTarget::direct(addr),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(NetworkPolicy::default()),
+            Arc::new(SecretsConfig::default()),
+            None,
+            false,
+            Arc::new(ProxyConnectState::new()),
+            None,
+            tokio::sync::watch::channel(None).1,
+        );
+        tokio::time::timeout(HALF_CLOSED_IDLE_TIMEOUT * 2, proxy.try_run())
+            .await
+            .expect("the connection should not outlive the idle limit")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_limit_restarts_with_every_reply() {
+        let addr = server_that_never_closes(3).await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(4);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(4);
+        drop(from_tx);
+
+        let relay = relay_connected_stream(stream, from_rx, to_tx, Arc::new(SharedState::new(4)));
+        tokio::time::timeout(HALF_CLOSED_IDLE_TIMEOUT * 5, relay)
+            .await
+            .expect("the connection should not outlive the idle limit")
+            .unwrap();
+
+        let mut received = Vec::new();
+        while let Some(chunk) = to_rx.recv().await {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"xxx");
     }
 }
