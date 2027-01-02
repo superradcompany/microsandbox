@@ -491,6 +491,14 @@ fn normalize_domain(domain: &str) -> String {
 /// 2. Microsandbox home TLS path (`$MSB_HOME/tls` or `~/.microsandbox/tls`)
 /// 3. Auto-generate and persist to the microsandbox home TLS path
 fn load_or_generate_ca(config: &TlsConfig) -> Result<CertAuthority, TlsStateError> {
+    load_or_generate_ca_in(config, &default_ca_dir())
+}
+
+/// Load or generate a managed CA beneath an explicit TLS directory.
+fn load_or_generate_ca_in(
+    config: &TlsConfig,
+    default_dir: &Path,
+) -> Result<CertAuthority, TlsStateError> {
     match (
         &config.intercept_ca.cert_path,
         &config.intercept_ca.key_path,
@@ -525,33 +533,42 @@ fn load_or_generate_ca(config: &TlsConfig) -> Result<CertAuthority, TlsStateErro
         (None, None) => {}
     }
 
-    // 2. Try the same microsandbox home root used by cache/db/logs/metrics.
-    let default_dir = default_ca_dir();
     let cert_path = default_dir.join("ca.crt");
     let key_path = default_dir.join("ca.key");
+    if let Err(error) = ensure_private_ca_dir(default_dir) {
+        tracing::warn!(error = %error, "failed to prepare private CA directory, CA will not persist");
+        return Ok(CertAuthority::generate());
+    }
 
-    if cert_path.exists()
-        && key_path.exists()
-        && let (Ok(cert_pem), Ok(key_pem)) = (std::fs::read(&cert_path), std::fs::read(&key_path))
-        && let Ok(ca) = CertAuthority::load(&cert_pem, &key_pem)
-    {
+    if let (Ok(cert_pem), Ok(key_pem)) = (
+        read_private_ca_file(&cert_path),
+        read_private_ca_file(&key_path),
+    ) && let Ok(ca) = CertAuthority::load(&cert_pem, &key_pem).and_then(|ca| {
+        ca.verify_signing_key()?;
+        Ok(ca)
+    }) {
         tracing::debug!("loaded persisted CA from {:?}", cert_path);
         return Ok(ca);
     }
 
-    // 3. Auto-generate and persist.
+    // Auto-generate and persist without following links or inheriting shared ACLs.
     let ca = CertAuthority::generate();
-    if let Err(e) = std::fs::create_dir_all(&default_dir) {
-        tracing::warn!(error = %e, "failed to create CA directory, CA will not persist");
-    } else {
-        if let Err(e) = std::fs::write(&cert_path, ca.cert_pem()) {
-            tracing::warn!(error = %e, "failed to persist CA certificate");
+    let cert_written = match write_private_ca_file(&cert_path, &ca.cert_pem()) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to persist CA certificate");
+            false
         }
-        if let Err(e) = write_key_file(&key_path, &ca.key_pem()) {
-            tracing::warn!(error = %e, "failed to persist CA key");
-        } else {
-            tracing::info!("generated and persisted CA to {:?}", default_dir);
+    };
+    let key_written = match write_private_ca_file(&key_path, &ca.key_pem()) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to persist CA key");
+            false
         }
+    };
+    if cert_written && key_written {
+        tracing::info!("generated and persisted CA to {:?}", default_dir);
     }
     Ok(ca)
 }
@@ -566,28 +583,84 @@ fn default_ca_dir_from_home(home: impl AsRef<Path>) -> PathBuf {
     home.as_ref().join(TLS_SUBDIR)
 }
 
-/// Write a private key file with restricted permissions (0o600) from creation.
-///
-/// Uses `OpenOptions` with mode set at creation time to avoid the TOCTOU race
-/// of write-then-chmod where the file is briefly world-readable.
-fn write_key_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+const MAX_MANAGED_CA_BYTES: u64 = 64 * 1024;
+
+fn ensure_private_ca_dir(path: &Path) -> std::io::Result<()> {
+    microsandbox_utils::private_file::create_private_dir_all(path)?;
+    microsandbox_utils::private_file::harden_existing_directory(path)
+}
+
+fn open_private_ca_file(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "TLS CA file must not be a symbolic link",
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if write {
+        options.write(true).create(true);
+    }
+    #[cfg(windows)]
+    options.write(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data)?;
+        if write {
+            options.mode(0o600);
+        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    #[cfg(not(unix))]
+
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("TLS CA path must be a regular file"));
+    }
+    #[cfg(unix)]
     {
-        std::fs::write(path, data)?;
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(std::io::Error::other("TLS CA path must not be a hard link"));
+        }
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other(
+                "TLS CA path must not be a reparse point",
+            ));
+        }
+    }
+    microsandbox_utils::private_file::harden(&file, false)?;
+    Ok(file)
+}
+
+fn read_private_ca_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = open_private_ca_file(path, false)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANAGED_CA_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANAGED_CA_BYTES {
+        return Err(std::io::Error::other("TLS CA file exceeds 64 KiB"));
+    }
+    Ok(bytes)
+}
+
+fn write_private_ca_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut file = open_private_ca_file(path, true)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -746,6 +819,70 @@ mod tests {
             default_ca_dir_from_home(&home),
             home.join(microsandbox_utils::TLS_SUBDIR)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_ca_repairs_directory_and_key_permissions_and_reloads() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("tls");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cert_path = dir.join("ca.crt");
+        let key_path = dir.join("ca.key");
+        std::fs::write(&cert_path, b"invalid cert").unwrap();
+        std::fs::write(&key_path, b"invalid key").unwrap();
+        std::fs::set_permissions(&cert_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let ca = load_or_generate_ca_in(&TlsConfig::default(), &dir).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        microsandbox_utils::private_file::verify(&std::fs::File::open(&key_path).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&cert_path).unwrap(), ca.cert_pem());
+
+        // Reloading an existing identity also repairs permissions weakened later.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reloaded = load_or_generate_ca_in(&TlsConfig::default(), &dir).unwrap();
+        assert_eq!(reloaded.cert_pem(), ca.cert_pem());
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_ca_refuses_symlinked_key_without_overwriting_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("tls");
+        std::fs::create_dir(&dir).unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"do-not-overwrite").unwrap();
+        let key_path = dir.join("ca.key");
+        symlink(&victim, &key_path).unwrap();
+
+        let ca = load_or_generate_ca_in(&TlsConfig::default(), &dir).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+        assert!(
+            std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!ca.cert_pem().is_empty());
     }
 
     #[test]
