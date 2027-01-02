@@ -684,14 +684,27 @@ pub async fn handle_fs_request(
                     // Run the mutation in an unaborted worker so relay disconnect cleanup
                     // cannot drop `write_guard` while a resize/metadata syscall is still
                     // executing, and serialize per-handle `FSetStat` calls in FIFO order.
+                    // If the client disconnects while still queued (before touching disk),
+                    // `resp_tx.closed()` cancels the pending mutation cleanly.
                     tokio::spawn(async move {
                         let _write_guard = write_guard;
+                        let mut resp_tx = resp_tx;
                         if let Some(prev) = prev {
-                            let _ = prev.await;
+                            tokio::select! {
+                                biased;
+                                _ = resp_tx.closed() => {
+                                    let _ = done_tx.send(());
+                                    return;
+                                }
+                                _ = prev => {}
+                            }
                         }
-                        let resp = apply_file_fsetstat(file, meta_fd, attrs).await;
+                        let resp =
+                            apply_file_fsetstat(file, meta_fd, attrs, Some(&mut resp_tx)).await;
                         let _ = done_tx.send(());
-                        let _ = resp_tx.send(resp);
+                        if let Some(resp) = resp {
+                            let _ = resp_tx.send(resp);
+                        }
                     });
                     let tx = session_tx.clone();
                     let task = tokio::spawn(async move {
@@ -1193,20 +1206,31 @@ async fn apply_file_fsetstat(
     file: Arc<Mutex<tokio::fs::File>>,
     meta_fd: Arc<std::fs::File>,
     mut attrs: FsSetAttrs,
-) -> FsResponse {
+    resp_tx: Option<&mut oneshot::Sender<FsResponse>>,
+) -> Option<FsResponse> {
     if let Some(size) = attrs.size.take() {
         // Resize through `tokio::fs::File` so any pending async writes
         // complete before truncation instead of racing with `meta_fd`.
-        let file = file.lock().await;
+        let file = match resp_tx {
+            Some(tx) => tokio::select! {
+                biased;
+                _ = tx.closed() => return None,
+                locked = file.lock() => locked,
+            },
+            None => file.lock().await,
+        };
         if let Err(e) = file.set_len(size).await {
-            return error_response(format!("fsetstat: set_len: {e}"));
+            return Some(error_response(format!("fsetstat: set_len: {e}")));
         }
+    } else if resp_tx.is_some_and(|tx| tx.is_closed()) {
+        return None;
     }
-    match tokio::task::spawn_blocking(move || apply_fd_attrs(&meta_fd, attrs)).await {
+    let resp = match tokio::task::spawn_blocking(move || apply_fd_attrs(&meta_fd, attrs)).await {
         Ok(Ok(())) => ok_response(None),
         Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
         Err(e) => error_response(format!("fsetstat: {e}")),
-    }
+    };
+    Some(resp)
 }
 
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
@@ -1215,7 +1239,9 @@ async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttr
             if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fsetstat: {e}"));
             }
-            apply_file_fsetstat(Arc::clone(file), Arc::clone(meta_fd), attrs).await
+            apply_file_fsetstat(Arc::clone(file), Arc::clone(meta_fd), attrs, None)
+                .await
+                .unwrap_or_else(|| ok_response(None))
         }
         Some(entry @ FsHandleEntry::Dir { dir, .. }) => {
             if let Err(e) = entry.ensure_owner(handle, id) {
