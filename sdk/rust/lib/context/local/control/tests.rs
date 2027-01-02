@@ -182,6 +182,7 @@ mod unix {
             sandbox_id,
             run_id: 1,
             pid: 1,
+            recorded_pid: 1,
             start: ProcessStart(1, 1),
         }
     }
@@ -949,6 +950,7 @@ mod unix {
                     sandbox_id: fixture.sandbox_id,
                     run_id: fixture.run_id,
                     pid: std::process::id() as i32,
+                    recorded_pid: std::process::id() as i32,
                     start: ProcessStart(1, 1),
                 },
                 GatedConnector::new(false),

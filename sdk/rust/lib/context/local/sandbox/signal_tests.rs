@@ -301,6 +301,85 @@ async fn kill_sandbox_still_kills_a_proven_runtime() {
     );
 }
 
+/// A runtime inside a PID namespace records a PID that means something else to the caller.
+/// Needs `bwrap` with unprivileged user namespaces, and passes without running where absent.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kill_sandbox_kills_a_runtime_recorded_under_a_namespaced_pid() {
+    use std::process::Stdio;
+
+    use sea_orm::sea_query::Expr;
+
+    const NAMESPACE: [&str; 7] = [
+        "--unshare-user",
+        "--unshare-pid",
+        "--dev-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+    ];
+    let usable = Command::new("bwrap")
+        .args(NAMESPACE)
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success());
+    if !usable {
+        println!("skipped: bwrap cannot create a PID namespace here");
+        return;
+    }
+
+    let home = test_home();
+    // The recorded PID is corrected below, once the namespace has assigned one.
+    let (backend, id) = backend_with_stale_running_pid(home.path(), "namespaced", 1).await;
+    let lock =
+        microsandbox_runtime::ipc::lifecycle_lock_path(&backend.config().run_dir(), "namespaced");
+    let mut command = Command::new("bwrap");
+    command
+        .args(NAMESPACE)
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "context::local::sandbox::signal_tests::lifecycle_signal_child",
+            "--nocapture",
+        ])
+        .env("MSB_LIFECYCLE_SIGNAL_CHILD", "1")
+        .env("MSB_TEST_OWNER_LIFECYCLE", &lock)
+        // The first run row of a fresh catalog.
+        .env("MSB_TEST_OWNER_RUN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = scopeguard::guard(command.spawn().unwrap(), |mut child| {
+        cleanup_child(&mut child);
+    });
+    expect_line(&child_lines(child.stdout.take().unwrap()), "ready");
+    let owner = microsandbox_runtime::ipc::run_owner_pid(&lock, 1)
+        .unwrap()
+        .unwrap();
+    let status = std::fs::read_to_string(format!("/proc/{owner}/status")).unwrap();
+    let inner: i32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .and_then(|pids| pids.split_whitespace().last())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(inner, owner);
+    run_entity::Entity::update_many()
+        .col_expr(run_entity::Column::Pid, Expr::value(inner))
+        .exec(backend.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+    backend.kill_sandbox("namespaced", None).await.unwrap();
+
+    assert!(!wait_child(&mut child).success());
+    assert_eq!(
+        recorded_sandbox_status(&backend, id).await,
+        SandboxStatus::Stopped
+    );
+}
+
 #[tokio::test]
 async fn drain_sandbox_still_drains_a_proven_runtime() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};

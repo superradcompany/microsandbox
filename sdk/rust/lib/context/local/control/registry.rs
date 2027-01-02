@@ -26,7 +26,10 @@ const MAX_SESSIONS: usize = 256;
 pub(super) struct RuntimeKey {
     pub sandbox_id: i32,
     pub run_id: i32,
+    /// The runtime's PID as this process sees it.
     pub pid: i32,
+    /// The PID the runtime stored on its run row, which differs under a PID namespace.
+    pub recorded_pid: i32,
     pub start: ProcessStart,
 }
 

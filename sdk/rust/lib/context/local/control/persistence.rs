@@ -50,7 +50,7 @@ impl ControlSession {
                     key.run_id.into(),
                     key.sandbox_id.into(),
                     key.run_id.into(),
-                    key.pid.into(),
+                    key.recorded_pid.into(),
                 ],
             ))
             .await?;

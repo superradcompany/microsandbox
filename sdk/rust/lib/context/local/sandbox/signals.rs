@@ -8,6 +8,7 @@ use microsandbox_runtime::ipc::{
 };
 
 use super::{LocalContext, process_exit::RuntimeExit, run_entity, sandbox_entity};
+use crate::context::local::control_lookup::visible_run_pid;
 use crate::sandbox::{SandboxConfig, SandboxStatus};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
@@ -115,7 +116,7 @@ pub(super) fn capture_run_exit(
     run: Option<&run_entity::Model>,
     lifecycle: &Path,
 ) -> std::io::Result<Option<RuntimeExit>> {
-    let pid = run.and_then(|run| run.pid);
+    let pid = run.and_then(|run| Some(visible_run_pid(lifecycle, run.id, run.pid?)));
     #[cfg(target_os = "linux")]
     {
         RuntimeExit::capture_for_run(pid, lifecycle, run.map(|run| run.id))

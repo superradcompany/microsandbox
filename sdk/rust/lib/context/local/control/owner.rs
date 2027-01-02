@@ -11,6 +11,7 @@ use microsandbox_db::{
     entity::{run, sandbox},
 };
 use microsandbox_protocol_client::{BoxFuture, BoxTransport};
+use microsandbox_runtime::ipc::lifecycle_lock_path;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -19,6 +20,7 @@ use tokio::time::Instant;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
 use super::super::LocalContext;
+use super::super::control_lookup::visible_run_pid;
 use super::identity::{DatabaseIdentity, ProcessIdentity};
 use super::registry::RuntimeKey;
 use super::session::ControlSession;
@@ -34,6 +36,7 @@ struct RuntimeOwner {
     key: RuntimeKey,
     process: ProcessIdentity,
     endpoints: Vec<PathBuf>,
+    lifecycle: PathBuf,
     allow_starting: bool,
 }
 
@@ -93,15 +96,18 @@ impl LocalContext {
         let run = current_run(pools.read(), model.id, allow_starting)
             .await
             .map_err(|error| MicrosandboxError::ControlClient(Arc::new(error)))?;
-        let pid = run.pid.ok_or_else(|| {
+        let lifecycle = lifecycle_lock_path(&self.config().run_dir(), name);
+        let recorded_pid = run.pid.ok_or_else(|| {
             MicrosandboxError::ControlClient(Arc::new(ControlClientError::RuntimeChanged))
         })?;
+        let pid = visible_run_pid(&lifecycle, run.id, recorded_pid);
         let process = ProcessIdentity::capture(pid)
             .map_err(|error| MicrosandboxError::ControlClient(Arc::new(error)))?;
         let key = RuntimeKey {
             sandbox_id: model.id,
             run_id: run.id,
             pid,
+            recorded_pid,
             start: process.start,
         };
         let owner = Arc::new(RuntimeOwner {
@@ -110,6 +116,7 @@ impl LocalContext {
             key,
             process,
             endpoints,
+            lifecycle,
             allow_starting,
         });
         owner
@@ -217,7 +224,10 @@ impl VerifiedControlConnector for RuntimeOwner {
             )
             .await
             .map_err(|_| ClientError::new(ErrorKind::Timeout))??;
-            if run.id != self.key.run_id || run.pid != Some(self.key.pid) {
+            let pid = run
+                .pid
+                .map(|pid| visible_run_pid(&self.lifecycle, run.id, pid));
+            if run.id != self.key.run_id || pid != Some(self.key.pid) {
                 return Err(ControlClientError::RuntimeChanged);
             }
             // Catch replacement while the database read was in flight too.
