@@ -283,6 +283,12 @@ impl CgroupFreezer {
 }
 
 impl WorkloadPlacement {
+    /// Stand in for `cgroup.procs` so a test can control when placement completes.
+    #[cfg(test)]
+    pub(crate) fn for_test(cgroup_procs: OwnedFd) -> Self {
+        Self { cgroup_procs }
+    }
+
     /// Move the calling child into the workload cgroup before it executes user code.
     pub(crate) fn place_current(&self) -> io::Result<()> {
         let bytes = b"0";
@@ -315,6 +321,12 @@ impl WorkloadPlacement {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl AsRawFd for WorkloadPlacement {
+    fn as_raw_fd(&self) -> RawFd {
+        self.cgroup_procs.as_raw_fd()
+    }
+}
 
 impl FreezerControl for CgroupFreezer {
     fn placement(&self) -> io::Result<WorkloadPlacement> {

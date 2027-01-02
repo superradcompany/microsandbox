@@ -35,6 +35,10 @@ static PROCESS_MANAGER: OnceLock<Arc<ProcessManager>> = OnceLock::new();
 /// starving exec spawning and signalling indefinitely.
 const REAP_BATCH_SIZE: usize = 64;
 
+/// Kernel `PF_FORKNOEXEC` task flag: set by fork and cleared by a successful exec, before
+/// close-on-exec descriptors are closed.
+const PF_FORKNOEXEC: u64 = 0x40;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -58,6 +62,8 @@ struct ProcessManagerState {
 struct TrackedProcess {
     generation: u64,
     exit_tx: Option<oneshot::Sender<i32>>,
+    /// Whether the child had executed a program, recorded when it is reaped.
+    executed: bool,
 }
 
 /// Keeps process reaping paused until a newly spawned PID is tracked.
@@ -182,6 +188,28 @@ impl ProcessManager {
             // an unrelated process that reused its PID. Only the still-existing
             // process group is a valid target for the completed registration.
             signal_process_group_only(identity.pid, signum)
+        }
+    }
+
+    /// Returns whether a forked child went on to execute a program, even if it has since exited.
+    ///
+    /// Holding the state lock keeps an exited child unreaped, and its status readable, for the
+    /// duration of the check.
+    pub(crate) fn has_executed(&self, identity: ProcessIdentity) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.processes.get(&identity.pid) {
+            Some(process) if process.generation == identity.generation => {
+                if process.exit_tx.is_some() {
+                    process_has_executed(identity.pid)
+                } else {
+                    process.executed
+                }
+            }
+            // The session was already released, so nobody is waiting for the answer.
+            _ => false,
         }
     }
 
@@ -322,6 +350,7 @@ impl ProcessManagerState {
                 entry.insert(TrackedProcess {
                     generation,
                     exit_tx: Some(exit_tx),
+                    executed: false,
                 });
                 Ok(ProcessExitWatcher { identity, receiver })
             }
@@ -332,6 +361,7 @@ impl ProcessManagerState {
                 entry.insert(TrackedProcess {
                     generation,
                     exit_tx: Some(exit_tx),
+                    executed: false,
                 });
                 Ok(ProcessExitWatcher { identity, receiver })
             }
@@ -355,14 +385,30 @@ impl ProcessManagerState {
     fn reap_exited_batch(&mut self) -> std::io::Result<bool> {
         let mut reaped = 0;
         while reaped < REAP_BATCH_SIZE {
-            let mut status = 0;
-            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            // Look before reaping: a child's exec state is unreadable once it is reaped.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            let pid = match unsafe { libc::waitid(libc::P_ALL, 0, &mut info, flags) } {
+                0 => unsafe { info.si_pid() },
+                error => error,
+            };
             if pid > 0 {
+                let executed = self
+                    .processes
+                    .get(&pid)
+                    .is_some_and(|process| process.exit_tx.is_some())
+                    && process_has_executed(pid);
+                let mut status = 0;
+                if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
+                    // Another owner, such as terminal teardown, reaped it first.
+                    continue;
+                }
                 reaped += 1;
                 let mut remove = false;
                 if let Some(process) = self.processes.get_mut(&pid)
                     && let Some(exit_tx) = process.exit_tx.take()
                 {
+                    process.executed = executed;
                     // Keep a completed registration as a tombstone while the
                     // exec session drains output and remains signalable. If the
                     // watcher was already dropped, no session owns the identity.
@@ -455,6 +501,20 @@ impl Future for ProcessExitWatcher {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Reads whether an unreaped child has executed a program since it was forked.
+fn process_has_executed(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        // Without procfs, assume the usual case: the child reached its command.
+        return true;
+    };
+    // The command name may contain spaces and parentheses, so count fields after its last `)`.
+    let flags = stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(6))
+        .and_then(|flags| flags.parse::<u64>().ok());
+    flags.is_none_or(|flags| flags & PF_FORKNOEXEC == 0)
+}
 
 fn run_process_manager_thread(
     manager: Arc<ProcessManager>,
@@ -754,6 +814,51 @@ mod tests {
 
         assert!(!manager.reap_exited_batch().expect("reap untracked child"));
         assert_already_reaped(orphan_pid);
+
+        assert_exec_state_survives_reaping(&manager);
+    }
+
+    /// A child killed before exec must stay distinguishable from one that ran its command,
+    /// whether or not the reaper got to it first.
+    fn assert_exec_state_survives_reaping(manager: &ProcessManager) {
+        let guard = manager.spawn_guard().expect("spawn guard");
+        let forked = unsafe { libc::fork() };
+        assert!(forked >= 0, "fork: {}", std::io::Error::last_os_error());
+        if forked == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        let forked_watcher = guard.track(forked).expect("track forked child");
+        let guard = manager.spawn_guard().expect("spawn guard");
+        let command = Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .spawn()
+            .expect("spawn command");
+        let command_pid = command.id() as i32;
+        drop(command);
+        let command_watcher = guard.track(command_pid).expect("track command");
+
+        assert!(!manager.has_executed(forked_watcher.identity()));
+        assert_eq!(unsafe { libc::kill(forked, libc::SIGKILL) }, 0);
+        for pid in [forked, command_pid] {
+            wait_until_exited_without_reaping(pid);
+        }
+        for reaped in [false, true] {
+            if reaped {
+                manager.reap_exited_batch().expect("reap killed children");
+                assert_already_reaped(forked);
+                assert_already_reaped(command_pid);
+            }
+            assert!(
+                !manager.has_executed(forked_watcher.identity()),
+                "reaped={reaped}"
+            );
+            assert!(
+                manager.has_executed(command_watcher.identity()),
+                "reaped={reaped}"
+            );
+        }
     }
 
     fn wait_until_exited_without_reaping(pid: i32) {
