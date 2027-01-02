@@ -36,6 +36,16 @@ pub enum AgentdError {
     #[error("exec session error: {0}")]
     ExecSession(String),
 
+    /// The OS failed while looking up a guest user or group. Reads like `ExecSession`, but keeps
+    /// the OS error for callers that classify it.
+    #[error("exec session error: {context}: {source}")]
+    AccountLookup {
+        /// The lookup that failed.
+        context: String,
+        /// The error the OS reported.
+        source: std::io::Error,
+    },
+
     /// The configured guest user name could not be resolved.
     #[error("exec session error: guest user not found: {0}")]
     UserNotFound(String),

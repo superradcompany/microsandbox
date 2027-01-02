@@ -3771,6 +3771,9 @@ mod tests {
                     error: None,
                     data: matches!(request.op, FsOp::OpenFile { .. })
                         .then_some(FsResponseData::Handle(1)),
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 };
                 let reply =
                     Message::with_payload(MessageType::FsResponse, message.id, &response).unwrap();

@@ -336,6 +336,44 @@ pub enum FsResponseData {
     },
 }
 
+/// Coarse classification of a failed filesystem operation, so clients can branch without parsing
+/// `FsResponse::error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsErrorKind {
+    /// The path or one of its parents does not exist (`ENOENT`).
+    NotFound,
+
+    /// The operation was denied (`EACCES`, `EPERM`).
+    PermissionDenied,
+
+    /// The target already exists (`EEXIST`).
+    AlreadyExists,
+
+    /// The directory still has entries (`ENOTEMPTY`).
+    NotEmpty,
+
+    /// The operation does not apply to directories (`EISDIR`).
+    IsDirectory,
+
+    /// A path component or the target is not a directory (`ENOTDIR`).
+    NotDirectory,
+
+    /// The filesystem is out of space (`ENOSPC`).
+    NoSpace,
+
+    /// The file would exceed a size limit (`EFBIG`).
+    TooLarge,
+
+    /// The kernel rejected an argument (`EINVAL`).
+    InvalidInput,
+
+    /// Any other I/O failure; `errno` and `errno_name` carry the specifics. Kinds introduced by
+    /// newer guests also decode as this variant.
+    #[serde(other)]
+    Io,
+}
+
 /// Terminal response for a filesystem operation.
 ///
 /// This is always the last message sent for a given correlation ID.
@@ -353,6 +391,18 @@ pub struct FsResponse {
     /// Optional result data (for stat/list operations).
     #[serde(default)]
     pub data: Option<FsResponseData>,
+
+    /// Classification of the failure when it came from an OS-level error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<FsErrorKind>,
+
+    /// `errno` of the failing syscall, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno: Option<i32>,
+
+    /// Standard errno name such as `"ENOENT"`, populated when `errno` is recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_name: Option<String>,
 }
 
 /// A chunk of file data for streaming read/write operations.
@@ -376,6 +426,16 @@ mod tests {
         codec,
         message::{Message, MessageType},
     };
+
+    /// `FsResponse` as shipped before generation 16.
+    #[derive(Serialize, Deserialize)]
+    struct LegacyResponse {
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        data: Option<FsResponseData>,
+    }
 
     #[test]
     fn inline_fs_payloads_roundtrip_cbor() {
@@ -403,6 +463,9 @@ mod tests {
             ok: true,
             error: None,
             data: Some(FsResponseData::Data(b"hello".to_vec())),
+            error_kind: None,
+            errno: None,
+            errno_name: None,
         };
         bytes.clear();
         ciborium::into_writer(&data_resp, &mut bytes).unwrap();
@@ -412,6 +475,9 @@ mod tests {
         let too_large = FsResponse {
             ok: true,
             error: None,
+            error_kind: None,
+            errno: None,
+            errno_name: None,
             data: Some(FsResponseData::TooLarge {
                 size: Some(512 * 1024),
             }),
@@ -445,6 +511,9 @@ mod tests {
             ok: true,
             error: None,
             data: Some(FsResponseData::Data(payload)),
+            error_kind: None,
+            errno: None,
+            errno_name: None,
         };
         let read_msg = Message::with_payload(MessageType::FsResponse, 1, &read_resp).unwrap();
         let mut read_frame = Vec::new();
@@ -486,5 +555,131 @@ mod tests {
         let too_large_unsized = FsResponseData::TooLarge { size: None };
         ciborium::into_writer(&too_large_unsized, &mut bytes).unwrap();
         assert_eq!(bytes, b"\xa1\x68TooLarge\xa0");
+    }
+
+    #[test]
+    fn typed_error_fields_are_additive() {
+        let typed = FsResponse {
+            ok: false,
+            error: Some("stat: No such file or directory (os error 2)".into()),
+            data: None,
+            error_kind: Some(FsErrorKind::NotFound),
+            errno: Some(2),
+            errno_name: Some("ENOENT".into()),
+        };
+        let legacy: LegacyResponse = ciborium::from_reader(encode(&typed).as_slice()).unwrap();
+        assert!(!legacy.ok);
+        assert_eq!(legacy.error, typed.error);
+        assert!(legacy.data.is_none());
+
+        let current: FsResponse = ciborium::from_reader(encode(&legacy).as_slice()).unwrap();
+        assert!(!current.ok);
+        assert_eq!(current.error, typed.error);
+        assert_eq!(current.error_kind, None);
+        assert_eq!(current.errno, None);
+        assert_eq!(current.errno_name, None);
+
+        let minimal: FsResponse = ciborium::from_reader(b"\xa1\x62ok\xf5".as_slice()).unwrap();
+        assert!(minimal.ok);
+        assert_eq!(minimal.error_kind, None);
+        assert_eq!(minimal.errno, None);
+        assert_eq!(minimal.errno_name, None);
+    }
+
+    #[test]
+    fn untyped_responses_keep_their_generation_15_bytes() {
+        let success = FsResponse {
+            ok: true,
+            error: None,
+            data: None,
+            error_kind: None,
+            errno: None,
+            errno_name: None,
+        };
+        assert_eq!(encode(&success), b"\xa3\x62ok\xf5\x65error\xf6\x64data\xf6");
+
+        let with_data = FsResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Handle(7)),
+            error_kind: None,
+            errno: None,
+            errno_name: None,
+        };
+        let legacy_with_data = LegacyResponse {
+            ok: true,
+            error: None,
+            data: Some(FsResponseData::Handle(7)),
+        };
+        assert_eq!(encode(&with_data), encode(&legacy_with_data));
+
+        let failure = FsResponse {
+            ok: false,
+            error: Some("close: invalid handle: 7".into()),
+            data: None,
+            error_kind: None,
+            errno: None,
+            errno_name: None,
+        };
+        let legacy_failure = LegacyResponse {
+            ok: false,
+            error: failure.error.clone(),
+            data: None,
+        };
+        assert_eq!(encode(&failure), encode(&legacy_failure));
+    }
+
+    #[test]
+    fn typed_error_matches_golden_cbor() {
+        let response = FsResponse {
+            ok: false,
+            error: Some("e".into()),
+            data: None,
+            error_kind: Some(FsErrorKind::NotEmpty),
+            errno: Some(39),
+            errno_name: Some("ENOTEMPTY".into()),
+        };
+
+        let mut expected = b"\xa6\x62ok\xf4\x65error\x61e\x64data\xf6".to_vec();
+        expected.extend_from_slice(b"\x6aerror_kind\x69not_empty");
+        expected.extend_from_slice(b"\x65errno\x18\x27");
+        expected.extend_from_slice(b"\x6aerrno_name\x69ENOTEMPTY");
+        assert_eq!(encode(&response), expected);
+    }
+
+    #[test]
+    fn error_kinds_use_snake_case_wire_names() {
+        for (kind, wire) in [
+            (FsErrorKind::NotFound, "not_found"),
+            (FsErrorKind::PermissionDenied, "permission_denied"),
+            (FsErrorKind::AlreadyExists, "already_exists"),
+            (FsErrorKind::NotEmpty, "not_empty"),
+            (FsErrorKind::IsDirectory, "is_directory"),
+            (FsErrorKind::NotDirectory, "not_directory"),
+            (FsErrorKind::NoSpace, "no_space"),
+            (FsErrorKind::TooLarge, "too_large"),
+            (FsErrorKind::InvalidInput, "invalid_input"),
+            (FsErrorKind::Io, "io"),
+        ] {
+            let bytes = encode(&kind);
+            assert_eq!(bytes, encode(&wire));
+            let decoded: FsErrorKind = ciborium::from_reader(bytes.as_slice()).unwrap();
+            assert_eq!(decoded, kind);
+        }
+    }
+
+    #[test]
+    fn unknown_error_kind_decodes_as_io() {
+        let bytes = b"\xa2\x62ok\xf4\x6aerror_kind\x69read_only";
+
+        let response: FsResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.error_kind, Some(FsErrorKind::Io));
+    }
+
+    fn encode(value: &impl Serialize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(value, &mut bytes).unwrap();
+        bytes
     }
 }

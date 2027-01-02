@@ -358,6 +358,9 @@ async fn play_guest<S>(
                             ok: true,
                             error: None,
                             data: Some(FsResponseData::Handle(1)),
+                            error_kind: None,
+                            errno: None,
+                            errno_name: None,
                         };
                         vec![Message::with_payload(MessageType::FsResponse, id, &opened)]
                     }
@@ -406,6 +409,9 @@ async fn play_guest<S>(
                                 ok: true,
                                 error: None,
                                 data: None,
+                                error_kind: None,
+                                errno: None,
+                                errno_name: None,
                             };
                             vec![
                                 Message::with_payload(MessageType::BulkFinish, id, &finish),
@@ -419,6 +425,9 @@ async fn play_guest<S>(
                                 ok: true,
                                 error: None,
                                 data: None,
+                                error_kind: None,
+                                errno: None,
+                                errno_name: None,
                             };
                             vec![
                                 Message::with_payload(MessageType::FsData, id, &chunk),
@@ -437,6 +446,9 @@ async fn play_guest<S>(
                             ok: true,
                             error: None,
                             data: None,
+                            error_kind: None,
+                            errno: None,
+                            errno_name: None,
                         };
                         vec![Message::with_payload(MessageType::FsResponse, id, &done)]
                     }
@@ -445,6 +457,9 @@ async fn play_guest<S>(
                             ok: true,
                             error: None,
                             data: None,
+                            error_kind: None,
+                            errno: None,
+                            errno_name: None,
                         };
                         vec![Message::with_payload(MessageType::FsResponse, id, &done)]
                     }
@@ -457,6 +472,9 @@ async fn play_guest<S>(
                     "/work/large.bin" => FsResponse {
                         ok: true,
                         error: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                         data: Some(FsResponseData::TooLarge {
                             size: Some(999_999),
                         }),
@@ -465,21 +483,33 @@ async fn play_guest<S>(
                         ok: false,
                         error: Some("open: No such file or directory".into()),
                         data: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                     "/work/malformed.txt" => FsResponse {
                         ok: true,
                         error: None,
                         data: Some(FsResponseData::Handle(7)),
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                     "/work/over-cap-reply.bin" => FsResponse {
                         ok: true,
                         error: None,
                         data: Some(FsResponseData::Data(vec![0xFF; 2048])),
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                     _ => FsResponse {
                         ok: true,
                         error: None,
                         data: Some(FsResponseData::Data(b"inline-contents".to_vec())),
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 };
                 vec![Message::with_payload(MessageType::FsResponse, id, &resp)]
@@ -492,11 +522,17 @@ async fn play_guest<S>(
                         ok: true,
                         error: None,
                         data: Some(FsResponseData::Handle(9)),
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                     _ => FsResponse {
                         ok: true,
                         error: None,
                         data: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 };
                 vec![Message::with_payload(MessageType::FsResponse, id, &done)]
@@ -508,6 +544,9 @@ async fn play_guest<S>(
                         ok: true,
                         error: None,
                         data: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     };
                     vec![Message::with_payload(MessageType::FsResponse, id, &done)]
                 } else {

@@ -132,6 +132,9 @@ async fn serve_copy_fixture(mut stream: DuplexStream) -> anyhow::Result<()> {
             ok: true,
             error: None,
             data,
+            error_kind: None,
+            errno: None,
+            errno_name: None,
         };
         let reply = Message::with_payload(MessageType::FsResponse, message.id, &response)?;
         write_message(&mut stream, &reply).await?;

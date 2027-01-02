@@ -2536,6 +2536,9 @@ mod tests {
                     ok: true,
                     error: None,
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap();

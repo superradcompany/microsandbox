@@ -312,6 +312,9 @@ async fn owned_file_retains_its_opening_run_after_receiver_changes_generation() 
                         ok: true,
                         error: None,
                         data,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 )
                 .unwrap(),
@@ -369,6 +372,9 @@ async fn filesystem_stream_releases_run_on_terminal_success_or_failure() {
                         ok: true,
                         error: None,
                         data: Some(FsResponseData::Handle(23)),
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 )
                 .unwrap(),
@@ -402,6 +408,9 @@ async fn filesystem_stream_releases_run_on_terminal_success_or_failure() {
                         ok: success,
                         error: (!success).then(|| "read failed".into()),
                         data: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 )
                 .unwrap(),
@@ -422,6 +431,9 @@ async fn filesystem_stream_releases_run_on_terminal_success_or_failure() {
                         ok: true,
                         error: None,
                         data: None,
+                        error_kind: None,
+                        errno: None,
+                        errno_name: None,
                     },
                 )
                 .unwrap(),
@@ -523,6 +535,9 @@ async fn cancelled_filesystem_open_closes_a_late_returned_handle() {
                 ok: true,
                 error: None,
                 data: Some(FsResponseData::Handle(47)),
+                error_kind: None,
+                errno: None,
+                errno_name: None,
             },
         )
         .unwrap(),
@@ -543,6 +558,9 @@ async fn cancelled_filesystem_open_closes_a_late_returned_handle() {
                 ok: true,
                 error: None,
                 data: None,
+                error_kind: None,
+                errno: None,
+                errno_name: None,
             },
         )
         .unwrap(),
@@ -588,6 +606,9 @@ async fn creation_workdir_validation_uses_ready_session_before_running_publicati
                     ok: false,
                     error: Some("missing workdir".into()),
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap(),

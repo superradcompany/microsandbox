@@ -70,29 +70,42 @@ const SESSION_BULK_COMMAND_CAPACITY: usize = 128;
 
 /// Map an `errno` integer to its standard symbolic name. Returns
 /// `None` for unrecognized values; we only enumerate the ones that
-/// can plausibly come out of fork/exec/setrlimit/setuid paths.
-fn errno_name(e: i32) -> Option<&'static str> {
+/// can plausibly come out of fork/exec/setrlimit/setuid paths and
+/// guest filesystem operations.
+pub(crate) fn errno_name(e: i32) -> Option<&'static str> {
     match e {
         libc::E2BIG => Some("E2BIG"),
         libc::EACCES => Some("EACCES"),
         libc::EAGAIN => Some("EAGAIN"),
+        libc::EBADF => Some("EBADF"),
         libc::EBUSY => Some("EBUSY"),
+        libc::EDQUOT => Some("EDQUOT"),
+        libc::EEXIST => Some("EEXIST"),
         libc::EFAULT => Some("EFAULT"),
+        libc::EFBIG => Some("EFBIG"),
         libc::EINVAL => Some("EINVAL"),
         libc::EIO => Some("EIO"),
         libc::EISDIR => Some("EISDIR"),
         libc::ELOOP => Some("ELOOP"),
         libc::EMFILE => Some("EMFILE"),
+        libc::EMLINK => Some("EMLINK"),
         libc::ENAMETOOLONG => Some("ENAMETOOLONG"),
         libc::ENFILE => Some("ENFILE"),
         libc::ENOENT => Some("ENOENT"),
         libc::ENOEXEC => Some("ENOEXEC"),
         libc::ENOMEM => Some("ENOMEM"),
+        libc::ENOSPC => Some("ENOSPC"),
         libc::ENOSYS => Some("ENOSYS"),
         libc::ENOTDIR => Some("ENOTDIR"),
+        libc::ENOTEMPTY => Some("ENOTEMPTY"),
         libc::ENXIO => Some("ENXIO"),
         libc::EPERM => Some("EPERM"),
+        libc::EPIPE => Some("EPIPE"),
+        libc::ERANGE => Some("ERANGE"),
+        libc::EROFS => Some("EROFS"),
+        libc::ESPIPE => Some("ESPIPE"),
         libc::ETXTBSY => Some("ETXTBSY"),
+        libc::EXDEV => Some("EXDEV"),
         _ => None,
     }
 }
@@ -1877,22 +1890,41 @@ pub(crate) fn resolve_default_user(default_user: Option<&str>) -> AgentdResult<(
 /// Like [`resolve_default_user`], plus the supplementary groups exec would apply to that user.
 pub(crate) fn resolve_user_groups(user: &str) -> AgentdResult<(u32, u32, Vec<libc::gid_t>)> {
     let resolved = resolve_user_spec(user)?;
-    let mut groups = Vec::new();
-    if let Some(ref name) = resolved.initgroups_user {
-        let mut count: libc::c_int = 32;
-        loop {
-            groups.resize(count as usize, 0);
-            if unsafe {
-                libc::getgrouplist(name.as_ptr(), resolved.gid, groups.as_mut_ptr(), &mut count)
-            } >= 0
-            {
-                groups.truncate(count as usize);
-                break;
-            }
-            count = count.max(groups.len() as libc::c_int + 1);
-        }
-    }
+    let groups = match resolved.initgroups_user {
+        Some(ref name) => collect_groups(|groups, count| unsafe {
+            libc::getgrouplist(name.as_ptr(), resolved.gid, groups.as_mut_ptr(), count)
+        })
+        .map_err(|source| AgentdError::AccountLookup {
+            context: format!("failed to resolve groups of guest user {name:?}"),
+            source,
+        })?,
+        None => Vec::new(),
+    };
     Ok((resolved.uid, resolved.gid, groups))
+}
+
+/// Calls `getgrouplist` through `query`, growing the buffer until every group fits.
+///
+/// A failure that asks for no more room than it was given is an OS error: musl returns `-1` both
+/// for a short buffer and when it cannot read `/etc/group`.
+fn collect_groups(
+    mut query: impl FnMut(&mut [libc::gid_t], &mut libc::c_int) -> libc::c_int,
+) -> std::io::Result<Vec<libc::gid_t>> {
+    let mut groups = vec![0; 32];
+    loop {
+        let mut count = groups.len() as libc::c_int;
+        let ret = query(&mut groups, &mut count);
+        let error = std::io::Error::last_os_error();
+        let count = count as usize;
+        if ret >= 0 {
+            groups.truncate(count);
+            return Ok(groups);
+        }
+        if count <= groups.len() {
+            return Err(error);
+        }
+        groups.resize(count, 0);
+    }
 }
 
 fn resolve_requested_user(
@@ -2006,10 +2038,10 @@ fn lookup_passwd_by_name(name: &str) -> AgentdResult<Option<PasswdEntry>> {
         )
     };
     if rc != 0 && !is_missing_entry_error(rc) {
-        return Err(AgentdError::ExecSession(format!(
-            "failed to resolve guest user {name:?}: {}",
-            std::io::Error::from_raw_os_error(rc)
-        )));
+        return Err(AgentdError::AccountLookup {
+            context: format!("failed to resolve guest user {name:?}"),
+            source: std::io::Error::from_raw_os_error(rc),
+        });
     }
     if rc != 0 || result.is_null() {
         return Ok(None);
@@ -2044,10 +2076,10 @@ fn lookup_passwd_by_uid(uid: libc::uid_t) -> AgentdResult<ResolvedUserLookup> {
         )
     };
     if rc != 0 && !is_missing_entry_error(rc) {
-        return Err(AgentdError::ExecSession(format!(
-            "failed to resolve guest uid {uid}: {}",
-            std::io::Error::from_raw_os_error(rc)
-        )));
+        return Err(AgentdError::AccountLookup {
+            context: format!("failed to resolve guest uid {uid}"),
+            source: std::io::Error::from_raw_os_error(rc),
+        });
     }
     if rc != 0 || result.is_null() {
         return Ok(ResolvedUserLookup::Numeric(uid));
@@ -2084,10 +2116,10 @@ fn lookup_group_by_name(name: &str) -> AgentdResult<Option<GroupEntry>> {
         )
     };
     if rc != 0 && !is_missing_entry_error(rc) {
-        return Err(AgentdError::ExecSession(format!(
-            "failed to resolve guest group {name:?}: {}",
-            std::io::Error::from_raw_os_error(rc)
-        )));
+        return Err(AgentdError::AccountLookup {
+            context: format!("failed to resolve guest group {name:?}"),
+            source: std::io::Error::from_raw_os_error(rc),
+        });
     }
     if rc != 0 || result.is_null() {
         return Ok(None);
@@ -2413,6 +2445,8 @@ mod tests {
 
     use microsandbox_protocol::exec::ExecRequest;
 
+    use crate::test_support::{ExhaustedDescriptors, run_isolated};
+
     use super::*;
 
     const REAP_HELPER_ENV: &str = "MSB_AGENTD_SESSION_REAP_HELPER";
@@ -2552,6 +2586,55 @@ mod tests {
         for rc in [libc::EIO, libc::ENOMEM, libc::ERANGE, libc::EMFILE] {
             assert!(!is_missing_entry_error(rc));
         }
+    }
+
+    #[test]
+    fn test_account_lookup_failures_keep_the_os_error() {
+        run_isolated(
+            "session::tests::test_account_lookup_failures_keep_the_os_error",
+            async {
+                let _exhausted = ExhaustedDescriptors::new();
+
+                for (error, subject) in [
+                    (resolve_user_spec("nobody").err(), "user \"nobody\""),
+                    (resolve_user_spec("65534").err(), "uid 65534"),
+                    (resolve_group_spec("tty").err(), "group \"tty\""),
+                ] {
+                    let error = error.expect("lookup without free descriptors");
+                    let source = std::error::Error::source(&error)
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .unwrap_or_else(|| panic!("no OS error in {error:?}"));
+
+                    assert_eq!(source.raw_os_error(), Some(libc::EMFILE));
+                    assert_eq!(
+                        error.to_string(),
+                        format!("exec session error: failed to resolve guest {subject}: {source}"),
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn test_collect_groups_grows_the_buffer_and_stops_on_os_errors() {
+        let groups = collect_groups(|groups, count| {
+            let available = groups.len();
+            *count = 40;
+            if available < 40 {
+                return -1;
+            }
+            groups[..40].fill(7);
+            40
+        })
+        .expect("collect more groups than the first buffer holds");
+        assert_eq!(groups, vec![7; 40]);
+
+        let error = collect_groups(|_, _| {
+            nix::errno::Errno::EMFILE.set();
+            -1
+        })
+        .expect_err("report a failure that needs no larger buffer");
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
     }
 
     #[test]

@@ -3366,6 +3366,9 @@ async fn handle_message_with_charge(
                     ok: false,
                     error: Some(format!("unknown write session: {}", msg.id)),
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 };
                 let reply = Message::with_payload(MessageType::FsResponse, msg.id, &resp)
                     .map_err(|e| AgentdError::ExecSession(format!("encode fs error: {e}")))?;
@@ -4016,6 +4019,9 @@ fn encode_bulk_fs_failure(id: u32, error: String, out_buf: &mut Vec<u8>) -> Agen
             ok: false,
             error: Some(error),
             data: None,
+            error_kind: None,
+            errno: None,
+            errno_name: None,
         },
     )
     .map_err(|error| AgentdError::ExecSession(format!("encode fs failure: {error}")))?;
@@ -4050,6 +4056,9 @@ fn encode_bulk_terminal_failure(
                     ok: false,
                     error: Some(error),
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .map_err(|error| {
@@ -4600,14 +4609,17 @@ fn request_guest_poweroff() -> AgentdResult<()> {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+    use std::path::{Path, PathBuf};
 
     use bytes::Bytes;
     use microsandbox_protocol::bulk::{BulkOffer, DEFAULT_BULK_WINDOW};
-    use microsandbox_protocol::fs::{FsOp, FsOpenOptions, FsResponseData};
+    use microsandbox_protocol::fs::{FsErrorKind, FsOp, FsOpenOptions, FsResponseData};
     use microsandbox_protocol::transport::relay_client_id_range;
     use microsandbox_protocol::{exec::ExecLimits, message::PROTOCOL_VERSION};
     use tokio::io::AsyncReadExt;
     use tokio::sync::mpsc::error::TryRecvError;
+
+    use crate::test_support::{ExhaustedDescriptors, run_isolated};
 
     async fn test_timeout<F: Future>(future: F) -> F::Output {
         time::timeout(Duration::from_secs(5), future)
@@ -7197,6 +7209,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exec_reports_user_lookup_failures_as_untyped_messages() {
+        run_isolated(
+            "agent::tests::exec_reports_user_lookup_failures_as_untyped_messages",
+            async {
+                let mut state = AgentState::default();
+                let (mut sender, _output) = SessionOutputSender::channel();
+                let config = AgentdConfig {
+                    exec_limits: None,
+                    user: None,
+                    security_profile: Default::default(),
+                    default_cwd: None,
+                    default_env: Vec::new(),
+                };
+                let request = ExecRequest {
+                    cmd: "/bin/true".into(),
+                    args: vec![],
+                    env: vec![],
+                    cwd: None,
+                    user: Some("nobody".into()),
+                    tty: false,
+                    rows: 24,
+                    cols: 80,
+                    rlimits: vec![],
+                };
+                let mut encoded = Vec::new();
+                // The manager opens descriptors on first use, so start it before they run out.
+                crate::process::ProcessManager::get().unwrap();
+                let _exhausted = ExhaustedDescriptors::new();
+
+                handle_message(
+                    Message::with_payload(MessageType::ExecRequest, 1, &request).unwrap(),
+                    &mut state,
+                    &mut ActivityTracker::new(),
+                    &mut sender,
+                    &mut encoded,
+                    &config,
+                    &mut WorkloadLatch::unavailable("test process has no workload cgroup"),
+                    &heartbeat::HeartbeatControl::default(),
+                )
+                .await
+                .unwrap();
+
+                let reply = decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice()));
+                assert_eq!(reply.t, MessageType::ExecFailed, "{reply:?}");
+                let failure: ExecFailed = reply.payload().unwrap();
+                assert_eq!(failure.kind, ExecFailureKind::Other);
+                assert_eq!(failure.errno, None);
+                assert_eq!(failure.errno_name, None);
+                assert_eq!(failure.stage, None);
+                assert_eq!(
+                    failure.message,
+                    format!(
+                        "exec session error: failed to resolve guest user \"nobody\": {}",
+                        std::io::Error::from_raw_os_error(libc::EMFILE)
+                    )
+                );
+            },
+        );
+    }
+
     #[tokio::test]
     async fn restore_detaches_piped_and_pty_workloads_without_killing_or_reusing_output() {
         for tty in [false, true] {
@@ -8006,6 +8079,286 @@ mod tests {
                 initial_credit.control_bytes
             );
         });
+    }
+
+    #[test]
+    fn recursive_remove_dir_does_not_block_the_agent_loop() {
+        let rt = single_blocking_thread_runtime();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = create_remove_tree(dir.path());
+            let (release, blocker) = hold_blocking_thread();
+            let mut ctx = MessageTestContext::new();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+
+            let out = ctx
+                .handle(recursive_remove_message(10, &tree), &mut sender)
+                .await;
+            assert!(out.is_empty());
+            assert!(ctx.state.read_sessions.contains_key(&10));
+            assert!(ctx.state.fs.has_active_inline_writes());
+
+            // An unrelated request is answered while the delete is still waiting to run.
+            let close = FsRequest {
+                op: FsOp::CloseHandle { handle: 7 },
+                bulk: None,
+            };
+            let out = ctx
+                .handle(
+                    Message::with_payload(MessageType::FsRequest, 11, &close).unwrap(),
+                    &mut sender,
+                )
+                .await;
+            let reply = decode_reply_skipping_credit(&mut BytesMut::from(out.as_slice()));
+            assert_eq!(reply.t, MessageType::FsResponse);
+            assert_eq!(reply.id, 11);
+            assert!(ctx.state.read_sessions.contains_key(&10));
+            assert!(tree.exists());
+
+            drop(release);
+            test_timeout(blocker).await.unwrap();
+            let (id, resp, _) = recv_fs_response(&mut output).await;
+            assert_eq!(id, 10);
+            assert!(resp.ok, "{:?}", resp.error);
+            assert!(!tree.exists());
+        });
+    }
+
+    #[test]
+    fn disconnect_cancels_recursive_remove_dir() {
+        // Holding the only blocking thread keeps the traversal queued until the disconnect lands.
+        let rt = single_blocking_thread_runtime();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = create_remove_tree(dir.path());
+            let (release, blocker) = hold_blocking_thread();
+            let mut ctx = MessageTestContext::new();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+            let client = ctx.connect(&sender, 0, [0x66; CLIENT_INCARNATION_SIZE]);
+
+            let out = ctx
+                .handle(
+                    recursive_remove_message(client.id_start, &tree),
+                    &mut sender,
+                )
+                .await;
+            assert!(out.is_empty());
+
+            // Let the spawned task reserve output capacity and enqueue its blocking traversal.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            ctx.disconnect(&mut sender, &client).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(ctx.state.read_sessions.is_empty());
+            assert!(ctx.state.fs.has_active_inline_writes());
+
+            drop(release);
+            test_timeout(blocker).await.unwrap();
+            test_timeout(async {
+                while ctx.state.fs.has_active_inline_writes() {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+
+            assert_eq!(std::fs::read(tree.join("file")).unwrap(), b"data");
+            assert_eq!(std::fs::read(tree.join("nested/file")).unwrap(), b"data");
+            assert!(matches!(output.try_recv(), Err(TryRecvError::Empty)));
+        });
+    }
+
+    #[tokio::test]
+    async fn recursive_remove_dir_completes_and_retires_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = create_remove_tree(dir.path());
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+
+        let out = ctx
+            .handle(recursive_remove_message(10, &tree), &mut sender)
+            .await;
+        assert!(out.is_empty());
+
+        let (id, resp, completion) = recv_fs_response(&mut output).await;
+        assert_eq!(id, 10);
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.error_kind, None);
+        assert_eq!(resp.errno, None);
+        assert_eq!(resp.errno_name, None);
+        assert!(!tree.exists());
+        assert!(!ctx.state.fs.has_active_inline_writes());
+        assert!(matches!(completion, Some(RawSessionCompletion::FsRead)));
+
+        assert!(ctx.state.read_sessions.contains_key(&10));
+        complete_raw_session(
+            id,
+            completion,
+            &mut ctx.state.read_sessions,
+            &mut ctx.state.tcp_sessions,
+        );
+        assert!(ctx.state.read_sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recursive_remove_dir_failure_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+
+        let out = ctx
+            .handle(
+                recursive_remove_message(10, &dir.path().join("missing")),
+                &mut sender,
+            )
+            .await;
+        assert!(out.is_empty());
+
+        let (_, resp, _) = recv_fs_response(&mut output).await;
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("remove_dir: No such file or directory (os error 2)")
+        );
+        assert_eq!(resp.error_kind, Some(FsErrorKind::NotFound));
+        assert_eq!(resp.errno, Some(libc::ENOENT));
+        assert_eq!(resp.errno_name.as_deref(), Some("ENOENT"));
+    }
+
+    #[tokio::test]
+    async fn recursive_remove_dir_with_embedded_nul_is_invalid_input() {
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+
+        let out = ctx
+            .handle(
+                recursive_remove_message(10, Path::new("/missing\0tree")),
+                &mut sender,
+            )
+            .await;
+        assert!(out.is_empty());
+
+        let (_, resp, _) = recv_fs_response(&mut output).await;
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("remove_dir: file name contained an unexpected NUL byte")
+        );
+        assert_eq!(resp.error_kind, Some(FsErrorKind::InvalidInput));
+        assert_eq!(resp.errno, None);
+        assert_eq!(resp.errno_name, None);
+    }
+
+    #[tokio::test]
+    async fn in_flight_recursive_remove_blocks_external_mount_sync_on_freeze() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = create_remove_tree(dir.path());
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+
+        // Saturate the outbound control budget so the delete stays queued.
+        let saturated_budget = sender.reserve(32 * 1024 * 1024).await.unwrap();
+        let out = ctx
+            .handle(recursive_remove_message(10, &tree), &mut sender)
+            .await;
+        assert!(out.is_empty());
+        assert!(ctx.state.fs.has_active_inline_writes());
+
+        let freeze = Message::with_payload(
+            MessageType::WorkloadFreeze,
+            u32::MAX,
+            &WorkloadFreeze {
+                external_mount_tags: vec!["ext0".into()],
+                attempt_id: "recursive-remove-gate".into(),
+                host_input: ctx.state.input_window.position(),
+            },
+        )
+        .unwrap();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+        };
+        let mut freeze_out = Vec::new();
+        test_timeout(handle_message(
+            freeze,
+            &mut ctx.state,
+            &mut ActivityTracker::new(),
+            &mut sender,
+            &mut freeze_out,
+            &config,
+            &mut crate::workload::tests::fake_latch(),
+            &heartbeat::HeartbeatControl::default(),
+        ))
+        .await
+        .unwrap();
+        let frozen: WorkloadFrozen =
+            decode_reply_skipping_credit(&mut BytesMut::from(freeze_out.as_slice()))
+                .payload()
+                .unwrap();
+        assert!(!frozen.external_mounts_synced);
+        assert!(tree.exists());
+
+        drop(saturated_budget);
+        let (_, resp, _) = recv_fs_response(&mut output).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert!(!tree.exists());
+        assert!(!ctx.state.fs.has_active_inline_writes());
+    }
+
+    fn single_blocking_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Occupies one blocking thread until the returned sender is dropped.
+    fn hold_blocking_thread() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (release, released) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = released.recv();
+        });
+        (release, blocker)
+    }
+
+    fn create_remove_tree(parent: &Path) -> PathBuf {
+        let tree = parent.join("tree");
+        std::fs::create_dir_all(tree.join("nested")).unwrap();
+        std::fs::write(tree.join("file"), b"data").unwrap();
+        std::fs::write(tree.join("nested/file"), b"data").unwrap();
+        tree
+    }
+
+    fn recursive_remove_message(id: u32, path: &Path) -> Message {
+        let request = FsRequest {
+            op: FsOp::RemoveDir {
+                path: path.to_string_lossy().into_owned(),
+                recursive: true,
+            },
+            bulk: None,
+        };
+        Message::with_payload(MessageType::FsRequest, id, &request).unwrap()
+    }
+
+    async fn recv_fs_response(
+        output: &mut tokio::sync::mpsc::Receiver<SessionOutputEnvelope>,
+    ) -> (u32, FsResponse, Option<RawSessionCompletion>) {
+        let envelope = test_timeout(output.recv()).await.unwrap();
+        let SessionOutput::Raw(mut raw) = envelope.output else {
+            panic!("expected a raw filesystem response");
+        };
+        let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::FsResponse);
+        (envelope.id, reply.payload().unwrap(), raw.completion)
     }
 
     async fn send_fs_bulk_record(

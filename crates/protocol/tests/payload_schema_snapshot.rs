@@ -34,7 +34,7 @@ use microsandbox_protocol::{
         ExecLimits, ExecOutputAck, ExecRequest, ExecResize, ExecRlimit, ExecSignal, ExecStarted,
         ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     },
-    fs::{FsData, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
+    fs::{FsData, FsErrorKind, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
     message::PROTOCOL_VERSION,
     tcp::{TcpConnect, TcpData, TcpFailed},
     transport::{BulkTransportReady, LocalTransportReady, RelayLeaseReady},
@@ -282,6 +282,9 @@ fn render_payload_shapes() -> String {
                 ok: true,
                 error: Some("err".into()),
                 data: Some(FsResponseData::Data(vec![1])),
+                error_kind: Some(FsErrorKind::NotFound),
+                errno: Some(2),
+                errno_name: Some("ENOENT".into()),
             }),
             "FsWriteFileRequest": entry(&FsWriteFileRequest {
                 path: "/tmp/a".into(),
