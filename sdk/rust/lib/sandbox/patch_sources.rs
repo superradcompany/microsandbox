@@ -7,8 +7,10 @@ use std::fs::Permissions;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::num::NonZero;
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, absolute};
 use std::sync::Arc;
 
@@ -314,6 +316,7 @@ impl Budget {
         destination: &Path,
         depth: usize,
     ) -> io::Result<()> {
+        #[cfg(not(target_os = "linux"))]
         let source_device = device(&file).map_err(|err| path_error(source, err))?;
 
         #[cfg(unix)]
@@ -384,6 +387,9 @@ impl Budget {
                     .into_std()
             };
 
+            // Overlayfs can report different device IDs within one mount.
+            // On Linux, open_child enforces the mount boundary during lookup.
+            #[cfg(not(target_os = "linux"))]
             if device(&child).map_err(|err| path_error(&source_child, err))? != source_device {
                 return Err(path_error(
                     &source_child,
@@ -450,6 +456,7 @@ fn path_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn device(file: &File) -> io::Result<u64> {
     #[cfg(unix)]
     {
@@ -473,6 +480,8 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixListener;
+    #[cfg(target_os = "linux")]
+    use std::ptr;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -686,7 +695,12 @@ mod tests {
             max_bytes: None,
             ..PatchesConfig::default()
         });
-        assert!(unbounded_bytes.prepare(&patches).await.is_ok());
+        let prepared = unbounded_bytes.prepare(&patches).await.unwrap();
+        let [Patch::CopyDir { src, .. }] = prepared.patches(&patches) else {
+            panic!("copy patch missing")
+        };
+        assert!(src.starts_with(prepared.stage.as_ref().unwrap().path()));
+        assert_eq!(fs::read(src.join("b/data")).unwrap(), b"0123456789");
 
         // `u64::MAX` must not overflow when bounding the copy reader.
         let max_u64_bytes = PatchStaging::from_config(&PatchesConfig {
@@ -736,6 +750,76 @@ mod tests {
         let second = unbounded_concurrency.prepare(&patches).await.unwrap();
         let third = unbounded_concurrency.prepare(&patches).await.unwrap();
         drop((first, second, third));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires root with CAP_SYS_ADMIN for tmpfs and bind mounts"]
+    async fn staged_copy_dir_refuses_child_mounts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let child = source.join("child");
+        let bind_source = root.join("bind-source");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&bind_source).unwrap();
+        let mount_point = CString::new(child.as_os_str().as_bytes()).unwrap();
+        let bind_source = CString::new(bind_source.as_os_str().as_bytes()).unwrap();
+        let source_device = fs::metadata(&source).unwrap().dev();
+        let patches = [Patch::CopyDir {
+            src: source,
+            dst: "/copied".into(),
+            replace: false,
+        }];
+
+        let staging = PatchStaging::enabled_default();
+        staging.prepare(&patches).await.unwrap();
+
+        let expected = format!(
+            "{}: {}",
+            child.display(),
+            io::Error::from_raw_os_error(libc::EXDEV)
+        );
+        for (mount_source, fs_type, flags) in [
+            (c"tmpfs", c"tmpfs".as_ptr(), 0),
+            (bind_source.as_c_str(), ptr::null(), libc::MS_BIND),
+        ] {
+            let result = unsafe {
+                libc::mount(
+                    mount_source.as_ptr(),
+                    mount_point.as_ptr(),
+                    fs_type,
+                    flags,
+                    ptr::null(),
+                )
+            };
+            assert_eq!(
+                result,
+                0,
+                "mount on {child:?}: {}",
+                io::Error::last_os_error()
+            );
+            let _mount = scopeguard::guard(&mount_point, |mount_point| {
+                let result = unsafe { libc::umount2(mount_point.as_ptr(), libc::MNT_DETACH) };
+                if result != 0 {
+                    let error = io::Error::last_os_error();
+                    if std::thread::panicking() {
+                        eprintln!("unmount {child:?}: {error}");
+                    } else {
+                        panic!("unmount {child:?}: {error}");
+                    }
+                }
+            });
+
+            let child_device = fs::metadata(&child).unwrap().dev();
+            assert_eq!(child_device == source_device, flags == libc::MS_BIND);
+
+            let result = staging.prepare(&patches).await;
+            let Err(MicrosandboxError::PatchFailed(message)) = result else {
+                panic!("staging did not refuse mounted child {child:?}");
+            };
+            assert!(message.contains(&expected), "{message}");
+        }
     }
 
     #[tokio::test]
