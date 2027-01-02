@@ -1106,7 +1106,9 @@ Cross-version behavior: no SQLite migration, launch JSON change, or agent protoc
 
 ## Remote sandbox lifecycle and restore options
 
-The SDK requests an optional agent ticket on remote restart and on create or start when waiting for the sandbox to run. The bound handle sends the ticket at most once alongside bearer authentication. Stop and restart discard the previous run's ticket. The SDK evicts unused tickets after ten seconds. Older servers can ignore the request header. Stop completion requests `wait_for=stopped`, retries without the query on HTTP 400 and polls by ID for nonterminal responses. A rejected stop, including a superseded run, remains an error.
+The SDK requests an optional agent ticket on remote restart and on create or start when waiting for the sandbox to run. The bound handle sends the ticket at most once alongside bearer authentication. Start, restart and stop discard the previous ticket and prevent earlier launch responses from installing a ticket on the same bound handle. The SDK evicts unused tickets after ten seconds. Older servers can ignore the request header.
+
+Stop completion requests `wait_for=stopped`, retries without the query on HTTP 400 and polls by ID for nonterminal responses. On HTTP 409 `invalid_state_transition`, the SDK checks the same ID for a completed or ongoing shutdown. Other conflicts, including superseded runs, remain errors. For ephemeral sandboxes, destroy accepts a missing destination on refresh after observing `stopping` or `saving_state`, or on removal after a successful stop.
 
 Restore uses the existing destination lifecycle policy. Omission preserves the default. Go checks the native library's `restore_boot_options` for explicit `ephemeral` values, and Node checks for the native setter. No snapshot, launch or guest protocol format changes.
 

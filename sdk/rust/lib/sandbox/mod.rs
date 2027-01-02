@@ -963,7 +963,7 @@ impl Sandbox {
             self.backend.clone(),
             &self.name,
             self.identity(),
-            self.is_local_ephemeral(),
+            self.ephemeral,
             None,
         )
         .await
@@ -999,7 +999,7 @@ impl Sandbox {
             self.backend.clone(),
             &self.name,
             self.identity(),
-            self.is_local_ephemeral(),
+            self.ephemeral,
             Some(timeout),
         )
         .await

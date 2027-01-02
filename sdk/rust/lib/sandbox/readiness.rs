@@ -106,7 +106,7 @@ impl Sandbox {
             backend,
             identity: record.identity(),
             name: record.name().to_owned(),
-            ephemeral: record.is_local_ephemeral(),
+            ephemeral: record.is_ephemeral(),
             binding: Arc::new(SandboxBinding::default()),
         }
     }

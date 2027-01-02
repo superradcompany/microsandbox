@@ -377,6 +377,23 @@ async fn remote_api_live() {
             a.check("snapshot_manifest", snap.manifest()).await;
             a.check("snapshot_state", snap.state()).await;
             a.check("snapshot_verify", snap.verify()).await;
+            let ephemeral_name = format!("{name}-ephemeral");
+            let ephemeral = a
+                .check(
+                    "snapshot_restore_ephemeral",
+                    s.restore_ref(snap.reference())
+                        .name(&ephemeral_name)
+                        .ephemeral(true)
+                        .restore(),
+                )
+                .await;
+            if let Some(ephemeral) = ephemeral {
+                a.check("ephemeral_restore_cleanup", ephemeral.destroy())
+                    .await;
+                a.check("ephemeral_restore_cleanup_verified", s.get(&ephemeral_name))
+                    .await;
+            }
+            // Restore again from the same source after removing the ephemeral destination.
             let restored = a
                 .check(
                     "snapshot_restore",

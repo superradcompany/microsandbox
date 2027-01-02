@@ -41,7 +41,13 @@ const AGENT_TICKET_TTL: Duration = Duration::from_secs(10);
 pub(super) struct AgentIdentity {
     name: String,
     pub(super) id: String,
-    ticket: Mutex<Option<Arc<AgentTicket>>>,
+    state: Mutex<AgentState>,
+}
+
+#[derive(Default)]
+struct AgentState {
+    generation: u64,
+    ticket: Option<Arc<AgentTicket>>,
 }
 
 pub(super) struct AgentTicket {
@@ -71,12 +77,23 @@ impl AgentTicket {
 }
 
 impl AgentIdentity {
-    pub(super) fn set_ticket(self: &Arc<Self>, ticket: Option<AgentTicket>) {
-        let mut slot = self.ticket.lock().unwrap();
-        *slot = ticket
+    /// Invalidate both the current ticket and any launch responses still in flight.
+    pub(super) fn begin_lifecycle_transition(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.ticket = None;
+        state.generation
+    }
+
+    pub(super) fn install_ticket(self: &Arc<Self>, generation: u64, ticket: Option<AgentTicket>) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation != generation {
+            return;
+        }
+        state.ticket = ticket
             .filter(|ticket| ticket.expires_at > Instant::now())
             .map(Arc::new);
-        let Some(ticket) = slot.as_ref() else {
+        let Some(ticket) = state.ticket.as_ref() else {
             return;
         };
 
@@ -87,14 +104,16 @@ impl AgentIdentity {
         tokio::spawn(async move {
             tokio::time::sleep_until(expires_at).await;
             if let (Some(identity), Some(expired)) = (identity.upgrade(), pending.upgrade()) {
-                let mut slot = identity.ticket.lock().unwrap();
-                slot.take_if(|current| Arc::ptr_eq(current, &expired));
+                let mut state = identity.state.lock().unwrap();
+                state
+                    .ticket
+                    .take_if(|current| Arc::ptr_eq(current, &expired));
             }
         });
     }
 
     fn take_ticket(&self) -> Option<WsHeaderValue> {
-        let ticket = self.ticket.lock().unwrap().take()?;
+        let ticket = self.state.lock().unwrap().ticket.take()?;
         // Enforce expiry even if the cleanup task has not run yet.
         if Instant::now() >= ticket.expires_at {
             return None;
@@ -107,12 +126,8 @@ impl AgentIdentity {
 }
 
 impl RemoteContext {
-    pub(super) fn clear_agent_ticket(&self, id: &str) {
-        if let Some(bound) = &self.agent_identity
-            && bound.id == id
-        {
-            bound.set_ticket(None);
-        }
+    pub(super) fn agent_identity_for_id(&self, id: &str) -> Option<&Arc<AgentIdentity>> {
+        self.agent_identity.as_ref().filter(|bound| bound.id == id)
     }
 
     pub(super) fn agent_identity_for_name(&self, name: &str) -> Option<&Arc<AgentIdentity>> {
@@ -184,7 +199,7 @@ impl Context for RemoteContext {
         bound.agent_identity = Some(Arc::new(AgentIdentity {
             name: name.to_owned(),
             id: id.to_owned(),
-            ticket: Mutex::new(None),
+            state: Mutex::default(),
         }));
         Some(Arc::new(bound))
     }
@@ -363,9 +378,9 @@ mod tests {
         let identity = Arc::new(AgentIdentity {
             name: "sandbox".into(),
             id: "sandbox-id".into(),
-            ticket: Mutex::new(None),
+            state: Mutex::default(),
         });
-        identity.set_ticket(Some(test_ticket()));
+        identity.install_ticket(0, Some(test_ticket()));
         identity
     }
 
@@ -379,18 +394,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unused_ticket_is_evicted_without_a_dial() {
         let identity = identity_with_ticket();
-        assert!(identity.ticket.lock().unwrap().is_some());
+        assert!(identity.state.lock().unwrap().ticket.is_some());
 
         tokio::time::sleep(AGENT_TICKET_TTL + Duration::from_millis(1)).await;
 
-        assert!(identity.ticket.lock().unwrap().is_none());
+        assert!(identity.state.lock().unwrap().ticket.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn previous_expiry_cannot_clear_a_replacement_ticket() {
         let identity = identity_with_ticket();
         tokio::time::sleep(AGENT_TICKET_TTL / 2).await;
-        identity.set_ticket(Some(test_ticket()));
+        let generation = identity.begin_lifecycle_transition();
+        identity.install_ticket(generation, Some(test_ticket()));
 
         tokio::time::sleep(AGENT_TICKET_TTL / 2 + Duration::from_millis(1)).await;
 
@@ -403,7 +419,7 @@ mod tests {
     async fn expiry_task_does_not_retain_identity_or_ticket() {
         let identity = identity_with_ticket();
         let owner = Arc::downgrade(&identity);
-        let ticket = Arc::downgrade(identity.ticket.lock().unwrap().as_ref().unwrap());
+        let ticket = Arc::downgrade(identity.state.lock().unwrap().ticket.as_ref().unwrap());
 
         drop(identity);
 

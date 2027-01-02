@@ -27,7 +27,7 @@ use microsandbox_types::CloudCreateSandboxResponse;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc},
 };
 use tokio_tungstenite::tungstenite::handshake::server::Request;
 
@@ -51,10 +51,19 @@ struct FakeGateway {
     fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
     fs_read_bulk_windows: Arc<std::sync::Mutex<Vec<u64>>>,
     stopped: Arc<AtomicBool>,
+    delay: Arc<LaunchDelay>,
     /// Signals active guest connections to disconnect (simulating an external stop).
     disconnect_tx: broadcast::Sender<()>,
     closes: mpsc::UnboundedReceiver<()>,
     signals: mpsc::UnboundedReceiver<(u32, i32)>,
+}
+
+/// Hold one launch response until a later lifecycle request has completed.
+#[derive(Default)]
+struct LaunchDelay {
+    armed: AtomicBool,
+    pending: Notify,
+    release: Notify,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -93,6 +102,8 @@ impl FakeGateway {
         let recorded_fs_ops = Arc::clone(&fs_ops);
         let recorded_fs_read_bulk_windows = Arc::clone(&fs_read_bulk_windows);
         let stopped_state = Arc::clone(&stopped);
+        let delay = Arc::new(LaunchDelay::default());
+        let launch_delay = Arc::clone(&delay);
         let disconnect = disconnect_tx.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -102,6 +113,7 @@ impl FakeGateway {
                 let recorded_fs_ops = Arc::clone(&recorded_fs_ops);
                 let recorded_fs_read_bulk_windows = Arc::clone(&recorded_fs_read_bulk_windows);
                 let stopped_state = Arc::clone(&stopped_state);
+                let delay = Arc::clone(&launch_delay);
                 let hello = hello.clone();
                 let close_tx = close_tx.clone();
                 let signal_tx = signal_tx.clone();
@@ -177,7 +189,7 @@ impl FakeGateway {
                         let _ = close_tx.send(());
                     } else {
                         control_counted.fetch_add(1, Ordering::SeqCst);
-                        serve_http_control(stream, &stopped_state, restart_ticket).await;
+                        serve_http_control(stream, &stopped_state, restart_ticket, &delay).await;
                     }
                 });
             }
@@ -191,6 +203,7 @@ impl FakeGateway {
             fs_ops,
             fs_read_bulk_windows,
             stopped,
+            delay,
             disconnect_tx,
             closes,
             signals,
@@ -263,7 +276,12 @@ impl FakeGateway {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool, restart_ticket: bool) {
+async fn serve_http_control(
+    mut stream: TcpStream,
+    stopped: &AtomicBool,
+    restart_ticket: bool,
+    delay: &LaunchDelay,
+) {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         let Ok(byte) = stream.read_u8().await else {
@@ -331,7 +349,11 @@ async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool, restart
         && header_text
             .lines()
             .any(|line| line.eq_ignore_ascii_case("x-msb-request-agent-ticket: 1"));
-    let ticket = if requested_ticket && restart_ticket && path.ends_with("/restart") {
+    let ticket = if requested_ticket && delay.armed.swap(false, Ordering::SeqCst) {
+        delay.pending.notify_one();
+        delay.release.notified().await;
+        "x-msb-agent-ticket: agent_tok_stale\r\n"
+    } else if requested_ticket && restart_ticket && path.ends_with("/restart") {
         "x-msb-agent-ticket: agent_tok_restart\r\n"
     } else if requested_ticket
         && header_text
@@ -662,6 +684,64 @@ async fn stop_before_first_dial_discards_the_unused_ticket() {
         assert_eq!(gateway.upgrades(), 1);
         assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn late_start_or_restart_cannot_restore_a_ticket_after_stop() {
+    for restart in [false, true] {
+        let gateway = FakeGateway::start_with_options(Ready::default(), None, true).await;
+        let sandbox = gateway.sandbox();
+        gateway.stopped.store(!restart, Ordering::SeqCst);
+        gateway.delay.armed.store(true, Ordering::SeqCst);
+
+        let earlier = sandbox.clone();
+        let launch = tokio::spawn(async move {
+            if restart {
+                earlier.restart().await.map(drop)
+            } else {
+                earlier.ensure_running().await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), gateway.delay.pending.notified())
+            .await
+            .unwrap();
+        sandbox.stop().await.unwrap();
+        gateway.delay.release.notify_one();
+        launch.await.unwrap().unwrap();
+
+        // Simulate an independent start so we can inspect the next dial.
+        gateway.stopped.store(false, Ordering::SeqCst);
+        let _client = sandbox
+            .backend()
+            .dial_agent("sandbox", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn late_restart_cannot_replace_the_newer_ticket() {
+    let gateway = FakeGateway::start_with_options(Ready::default(), None, true).await;
+    let sandbox = gateway.sandbox();
+    gateway.delay.armed.store(true, Ordering::SeqCst);
+
+    let earlier = sandbox.clone();
+    let first = tokio::spawn(async move { earlier.restart().await });
+    tokio::time::timeout(Duration::from_secs(3), gateway.delay.pending.notified())
+        .await
+        .unwrap();
+    let newer = sandbox.restart().await.unwrap();
+    gateway.delay.release.notify_one();
+    let _older = first.await.unwrap().unwrap();
+
+    // The gateway checks the exact restart ticket during the upgrade.
+    let _client = newer
+        .backend()
+        .dial_agent("sandbox", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

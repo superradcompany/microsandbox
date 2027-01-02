@@ -33,7 +33,7 @@ pub(super) async fn stop(
         }
         #[cfg(feature = "cloud")]
         if let (Some(cloud), SandboxIdentity::Cloud(id)) = (backend.as_cloud(), &identity) {
-            return cloud.stop_complete(id).await;
+            return cloud.stop_complete(id, _ephemeral).await;
         }
         // The cloud control-plane's terminal status is its completion authority. Local process
         // locks have no meaning there; keep the backend identity checks on every observation.

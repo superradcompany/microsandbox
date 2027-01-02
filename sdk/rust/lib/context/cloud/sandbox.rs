@@ -169,7 +169,7 @@ impl CloudLaunch {
         if let Some(cloud) = sandbox.backend().as_cloud()
             && let Some(identity) = &cloud.agent_identity
         {
-            identity.set_ticket(self.ticket);
+            identity.install_ticket(self.generation, self.ticket);
         }
         sandbox
     }
@@ -177,12 +177,32 @@ impl CloudLaunch {
 
 impl RemoteContext {
     /// Stop the captured cloud identity and observe completion, including ephemeral deletion.
-    pub(crate) async fn stop_complete(&self, id: &str) -> MicrosandboxResult<()> {
-        let mut observed = self.stop_sandbox_by_id(id, true).await?;
+    pub(crate) async fn stop_complete(
+        &self,
+        id: &str,
+        known_ephemeral: bool,
+    ) -> MicrosandboxResult<()> {
+        let (mut observed, rejection) = match self.stop_sandbox_by_id(id, true).await {
+            Ok(current) => (current, None),
+            // Older providers reject a duplicate stop. Observe the same ID without
+            // resubmitting the request or waiting for a different run to finish.
+            Err(error @ MicrosandboxError::CloudHttp { status: 409, .. })
+                if is_cloud_code(&error, "invalid_state_transition") =>
+            {
+                match self.get_sandbox_by_id(id).await {
+                    Ok(current) => (current, Some(error)),
+                    Err(MicrosandboxError::SandboxNotFound(_)) if known_ephemeral => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         let ephemeral = observed.ephemeral;
         loop {
             match observed.status {
                 CloudSandboxStatus::Stopped | CloudSandboxStatus::Failed => return Ok(()),
+                CloudSandboxStatus::Stopping | CloudSandboxStatus::SavingState => {}
+                _ if let Some(error) = rejection => return Err(error),
                 CloudSandboxStatus::RecoveryDecisionRequired => {
                     return Err(MicrosandboxError::Runtime(format!(
                         "cloud sandbox {:?} needs a recovery decision before it can stop",
@@ -192,8 +212,6 @@ impl RemoteContext {
                 CloudSandboxStatus::Created
                 | CloudSandboxStatus::Starting
                 | CloudSandboxStatus::Running
-                | CloudSandboxStatus::Stopping
-                | CloudSandboxStatus::SavingState
                 | CloudSandboxStatus::TemporarilyUnavailable => {}
                 _ => {
                     return Err(MicrosandboxError::Runtime(format!(
@@ -203,8 +221,8 @@ impl RemoteContext {
                 }
             }
 
-            // The server timed out or did not support waiting. Only disappearance
-            // after an accepted stop of a confirmed ephemeral sandbox is success.
+            // The stop was accepted or already in progress. A confirmed ephemeral
+            // sandbox can disappear before the next observation.
             tokio::time::sleep(Duration::from_millis(100)).await;
             observed = match self.get_sandbox_by_id(id).await {
                 Ok(current) => current,
@@ -2328,9 +2346,13 @@ mod tests {
         use crate::test_support::fake_server::{FakeServer, respond};
 
         for ephemeral in [None, Some(true), Some(false)] {
-            let server =
-                FakeServer::scripted(vec![respond(201, None, CLOUD_SANDBOX_RESPONSE_FIXTURE)])
-                    .await;
+            let mut fixture: serde_json::Value =
+                serde_json::from_str(CLOUD_SANDBOX_RESPONSE_FIXTURE).unwrap();
+            let expected = ephemeral.unwrap_or(false);
+            fixture["name"] = "restored".into();
+            fixture["ephemeral"] = expected.into();
+            fixture["spec"]["lifecycle"]["ephemeral"] = expected.into();
+            let server = FakeServer::scripted(vec![respond(201, None, &fixture.to_string())]).await;
             let mut builder = server
                 .backend()
                 .sandboxes()
@@ -2341,12 +2363,22 @@ mod tests {
             if let Some(value) = ephemeral {
                 builder = builder.ephemeral(value);
             }
-            let _sandbox = builder.restore().await.unwrap();
+            let sandbox = builder.restore().await.unwrap();
+            assert_eq!(
+                sandbox
+                    .prepared_runtime()
+                    .unwrap()
+                    .config
+                    .spec
+                    .lifecycle
+                    .ephemeral,
+                expected
+            );
 
             let request = server.only_request();
             let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
             assert_eq!(body["source"], "disk_snapshot");
-            assert_eq!(body["lifecycle"]["ephemeral"], ephemeral.unwrap_or(false));
+            assert_eq!(body["lifecycle"]["ephemeral"], expected);
         }
     }
 

@@ -88,6 +88,8 @@ pub struct SandboxRecord {
     pub(super) backend: Arc<dyn Context>,
     inner: SandboxRecordInner,
     name: String,
+    // The provider can omit the spec even when the sandbox is ephemeral.
+    cloud_ephemeral: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -105,6 +107,7 @@ impl SandboxRecord {
         let name = model.name.clone();
         Self {
             backend,
+            cloud_ephemeral: false,
             inner: SandboxRecordInner::Local(SandboxRecordLocalState {
                 db_id: model.id,
                 status: model.status,
@@ -134,6 +137,7 @@ impl SandboxRecord {
         let name = cloud.name.clone();
         Ok(Self {
             backend,
+            cloud_ephemeral: cloud.ephemeral,
             inner: SandboxRecordInner::Cloud(SandboxRecordCloudState {
                 id: cloud.id,
                 org_id: cloud.org_id,
@@ -742,8 +746,9 @@ impl SandboxRecord {
                     // independently of redacted creation-only fields. Invalid
                     // runtime settings must fail preparation rather than vanish.
                     let spec = serde_json::from_str(&cloud.config_json)?;
-                    let config =
+                    let mut config =
                         crate::context::sandbox::sandbox_config_from_cloud_spec(&self.name, spec)?;
+                    config.spec.lifecycle.ephemeral = self.cloud_ephemeral;
                     let created_at = cloud.created_at.ok_or_else(|| {
                         MicrosandboxError::Runtime(format!(
                             "cloud sandbox {:?} is missing its creation timestamp",
@@ -817,7 +822,7 @@ impl SandboxRecord {
             self.backend.clone(),
             &self.name,
             self.identity(),
-            self.is_local_ephemeral(),
+            self.is_ephemeral(),
             None,
         )
         .await
@@ -830,7 +835,7 @@ impl SandboxRecord {
             self.backend.clone(),
             &self.name,
             self.identity(),
-            self.is_local_ephemeral(),
+            self.is_ephemeral(),
             Some(timeout),
         )
         .await
@@ -940,12 +945,24 @@ impl SandboxRecord {
 
     /// Stop and remove this exact sandbox with explicit lifecycle options.
     pub async fn destroy_with(&self, options: DestroyOptions) -> MicrosandboxResult<()> {
-        let current = self.refresh().await?;
-        if destroy_requires_stop(current.status_snapshot()) {
+        let current = match self.refresh().await {
+            Ok(current) => current,
+            // Automatic removal can finish between the observed shutdown and this refresh.
+            Err(MicrosandboxError::SandboxNotFound(_)) if self.is_draining_cloud_ephemeral() => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let needs_stop = destroy_requires_stop(current.status_snapshot());
+        if needs_stop {
             stop_for_convergence(&current, options.force, options.timeout).await?;
         }
         match current.remove().await {
             Ok(()) => Ok(()),
+            // The ID-scoped delete may race automatic removal after a successful stop.
+            Err(MicrosandboxError::SandboxNotFound(_)) if needs_stop && current.cloud_ephemeral => {
+                Ok(())
+            }
             Err(error)
                 if current.is_local_ephemeral()
                     && super::sandbox_not_found_for_name(&error, &current.name) =>
@@ -960,9 +977,13 @@ impl SandboxRecord {
 
     /// Wait until this sandbox is observed in a terminal non-running state.
     pub async fn wait_until_stopped(&self) -> MicrosandboxResult<SandboxStopResult> {
+        let mut removing = self.is_draining_cloud_ephemeral();
         loop {
             let current = match self.refresh_for_lifecycle().await {
                 Ok(current) => current,
+                Err(MicrosandboxError::SandboxNotFound(_)) if removing => {
+                    return Ok(super::ephemeral_cleanup_stop_result(&self.name));
+                }
                 Err(error)
                     if self.is_local_ephemeral()
                         && super::sandbox_not_found_for_name(&error, &self.name) =>
@@ -971,6 +992,7 @@ impl SandboxRecord {
                 }
                 Err(error) => return Err(error),
             };
+            removing = current.is_draining_cloud_ephemeral();
             let status = current.status_snapshot();
             if sandbox_status_is_terminal(status) {
                 return Ok(SandboxStopResult {
@@ -1033,7 +1055,15 @@ impl SandboxRecord {
         }
     }
 
-    pub(crate) fn is_local_ephemeral(&self) -> bool {
+    pub(super) fn is_ephemeral(&self) -> bool {
+        self.cloud_ephemeral || self.is_local_ephemeral()
+    }
+
+    fn is_draining_cloud_ephemeral(&self) -> bool {
+        self.cloud_ephemeral && self.status_snapshot() == SandboxStatus::Draining
+    }
+
+    fn is_local_ephemeral(&self) -> bool {
         is_local_ephemeral_handle(&self.inner)
     }
 }

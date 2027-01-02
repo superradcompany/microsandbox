@@ -52,6 +52,8 @@ const CLOUD_RESTART_HTTP_ALLOWANCE: Duration = Duration::from_secs(4 * 60);
 pub(super) struct CloudLaunch {
     pub(super) sandbox: CloudCreateSandboxResponse,
     pub(super) ticket: Option<AgentTicket>,
+    /// Fresh identities start at zero. Bound launches capture their generation before dispatch.
+    pub(super) generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,25 +167,27 @@ impl RemoteContext {
             };
             request = request.query(&query).timeout(CLOUD_READY_HTTP_TIMEOUT);
         }
-        Self::send_launch(request, "POST /v1/sandboxes", start).await
+        Self::send_launch(request, "POST /v1/sandboxes", start, 0).await
     }
 
     async fn send_launch(
         mut request: RequestBuilder,
         op: &str,
         wait_for_running: bool,
+        generation: u64,
     ) -> MicrosandboxResult<CloudLaunch> {
         if wait_for_running {
             request = request.header(REQUEST_AGENT_TICKET, "1");
         }
         let response = request.send().await.map_err(|e| cloud_io_error(op, e))?;
-        Self::decode_launch(response, op, wait_for_running).await
+        Self::decode_launch(response, op, wait_for_running, generation).await
     }
 
     async fn decode_launch(
         mut response: Response,
         op: &str,
         requested_ticket: bool,
+        generation: u64,
     ) -> MicrosandboxResult<CloudLaunch> {
         let ticket = if requested_ticket {
             AgentTicket::from_response(&mut response)
@@ -191,7 +195,11 @@ impl RemoteContext {
             None
         };
         let sandbox = decode_json(response, op).await?;
-        Ok(CloudLaunch { sandbox, ticket })
+        Ok(CloudLaunch {
+            sandbox,
+            ticket,
+            generation,
+        })
     }
 
     /// `GET /v1/sandboxes` — paginated.
@@ -259,16 +267,22 @@ impl RemoteContext {
         name: &str,
     ) -> MicrosandboxResult<CloudLaunch> {
         let path = format!("/v1/sandboxes/by-name/{}/start", urlencoding(name));
-        self.start_at_path(&path).await
+        let generation = self
+            .agent_identity_for_name(name)
+            .map_or(0, |identity| identity.begin_lifecycle_transition());
+        self.start_at_path(&path, generation).await
     }
 
     /// `POST /v1/sandboxes/:id/start`, waiting for readiness.
     pub(super) async fn start_sandbox_by_id(&self, id: &str) -> MicrosandboxResult<CloudLaunch> {
         let path = format!("/v1/sandboxes/{}/start", urlencoding(id));
-        self.start_at_path(&path).await
+        let generation = self
+            .agent_identity_for_id(id)
+            .map_or(0, |identity| identity.begin_lifecycle_transition());
+        self.start_at_path(&path, generation).await
     }
 
-    async fn start_at_path(&self, path: &str) -> MicrosandboxResult<CloudLaunch> {
+    async fn start_at_path(&self, path: &str, generation: u64) -> MicrosandboxResult<CloudLaunch> {
         let url = format!("{}{path}", self.inner.url);
         let op = format!("POST {path}");
         let query = CloudSandboxWaitQuery {
@@ -281,7 +295,7 @@ impl RemoteContext {
             .json(&serde_json::json!({}))
             .query(&query)
             .timeout(CLOUD_READY_HTTP_TIMEOUT);
-        Self::send_launch(request, &op, true).await
+        Self::send_launch(request, &op, true, generation).await
     }
 
     /// `POST /v1/sandboxes/:id/restart`.
@@ -291,7 +305,9 @@ impl RemoteContext {
         force: bool,
         timeout_secs: u64,
     ) -> MicrosandboxResult<CloudLaunch> {
-        self.clear_agent_ticket(id);
+        let generation = self
+            .agent_identity_for_id(id)
+            .map_or(0, |identity| identity.begin_lifecycle_transition());
         let url = format!(
             "{}/v1/sandboxes/{}/restart",
             self.inner.url,
@@ -313,7 +329,8 @@ impl RemoteContext {
             .await
             .map_err(|e| cloud_io_error("POST /v1/sandboxes/:id/restart", e))?;
         if resp.status() != StatusCode::NOT_FOUND {
-            return Self::decode_launch(resp, "POST /v1/sandboxes/:id/restart", true).await;
+            return Self::decode_launch(resp, "POST /v1/sandboxes/:id/restart", true, generation)
+                .await;
         }
 
         // A missing sandbox carries an error code; a bare 404 is an API
@@ -373,7 +390,7 @@ impl RemoteContext {
     /// `POST /v1/sandboxes/by-name/:name/stop`.
     pub async fn stop_sandbox(&self, name: &str) -> MicrosandboxResult<CloudCreateSandboxResponse> {
         if let Some(bound) = self.agent_identity_for_name(name) {
-            bound.set_ticket(None);
+            bound.begin_lifecycle_transition();
         }
         let path = format!("/v1/sandboxes/by-name/{}/stop", urlencoding(name));
         let url = format!("{}{path}", self.inner.url);
@@ -393,7 +410,9 @@ impl RemoteContext {
         id: &str,
         wait: bool,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
-        self.clear_agent_ticket(id);
+        if let Some(bound) = self.agent_identity_for_id(id) {
+            bound.begin_lifecycle_transition();
+        }
         let path = format!("/v1/sandboxes/{}/stop", urlencoding(id));
         let url = format!("{}{path}", self.inner.url);
         let op = format!("POST {path}");

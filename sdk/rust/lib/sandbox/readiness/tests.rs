@@ -627,7 +627,7 @@ async fn remote_stop_waits_through_checkpoint_save() {
     context
         .as_cloud()
         .unwrap()
-        .stop_complete("original")
+        .stop_complete("original", false)
         .await
         .unwrap();
     server.await.unwrap();
@@ -640,6 +640,12 @@ async fn remote_stop_polls_in_progress_shutdown_without_resubmitting_stop() {
             (
                 "POST",
                 "/v1/sandboxes/original/stop",
+                409,
+                json!({"error":{"code":"invalid_state_transition","message":"already stopping"}}),
+            ),
+            (
+                "GET",
+                "/v1/sandboxes/original",
                 200,
                 sandbox("original", status),
             ),
@@ -654,7 +660,7 @@ async fn remote_stop_polls_in_progress_shutdown_without_resubmitting_stop() {
         context
             .as_cloud()
             .unwrap()
-            .stop_complete("original")
+            .stop_complete("original", false)
             .await
             .unwrap();
         server.await.unwrap();
@@ -682,7 +688,7 @@ async fn remote_save_failure_propagates_without_inventing_completion() {
         context
             .as_cloud()
             .unwrap()
-            .stop_complete("original")
+            .stop_complete("original", false)
             .await
             .is_err()
     );
