@@ -2077,6 +2077,8 @@ class Network:
     """Hosts that may receive unchanged secret placeholders by default."""
     http: HttpConfig | None = None
     """HTTP denial response settings."""
+    trust_host_cas: bool = field(default=False, kw_only=True)
+    """Copy the host's trusted root CAs into the guest at boot. Local sandboxes only."""
 
     @classmethod
     def none(cls) -> Network:
@@ -2186,6 +2188,8 @@ class Network:
                 if not isinstance(self.http.secret_deny_message, str):
                     raise TypeError("HttpConfig.secret_deny_message must be a str or None")
                 d["http"]["secret_deny_message"] = self.http.secret_deny_message
+        if self.trust_host_cas:
+            d["trust_host_cas"] = True
         return d
 
 
