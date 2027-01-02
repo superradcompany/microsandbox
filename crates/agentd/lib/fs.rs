@@ -45,6 +45,10 @@ use crate::session::{
 /// Default maximum number of entries returned by one `ReadDir` request.
 const DEFAULT_READ_DIR_LIMIT: u32 = 128;
 
+/// Conservative encoded-size ceiling for one `ReadDir` response page, keeping every
+/// page safely below the 4 MiB wire frame limit even when a caller asks for a huge limit.
+const MAX_READ_DIR_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Maximum number of open filesystem handles owned by one relay client.
 const MAX_OPEN_HANDLES_PER_OWNER: usize = 1024;
 
@@ -151,8 +155,16 @@ impl DirHandle {
             .map_err(|_| "directory cursor lock poisoned".to_owned())?;
         let dir_fd = self.fd.as_raw_fd();
         let mut entries = Vec::new();
+        let mut estimated_bytes = 64usize;
+        // Worst-case encoded contribution of one entry (base path + NAME_MAX + metadata fields).
+        let worst_entry_bytes = base_path.len().saturating_add(512);
 
         while entries.len() < limit {
+            if !entries.is_empty()
+                && estimated_bytes.saturating_add(worst_entry_bytes) > MAX_READ_DIR_RESPONSE_BYTES
+            {
+                break;
+            }
             let Some(name) = next_dir_name(&mut stream)? else {
                 break;
             };
@@ -160,6 +172,7 @@ impl DirHandle {
                 .join(OsStr::from_bytes(&name))
                 .to_string_lossy()
                 .into_owned();
+            estimated_bytes = estimated_bytes.saturating_add(display.len().saturating_add(192));
             let c_name = CString::new(name).map_err(|e| format!("readdir entry name: {e}"))?;
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe {
@@ -1120,15 +1133,32 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
 }
 
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
-    let (file, _, _) = match state.file(id, handle, false, false) {
-        Ok(v) => v,
-        Err(e) => return error_response(format!("fsetstat: {e}")),
-    };
-
-    let mut file = file.lock().await;
-    match apply_file_attrs(&mut file, attrs).await {
-        Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("fsetstat: {e}")),
+    match state.handles.get(&handle) {
+        Some(entry @ FsHandleEntry::File { file, .. }) => {
+            if let Err(e) = entry.ensure_owner(handle, id) {
+                return error_response(format!("fsetstat: {e}"));
+            }
+            let mut file = file.lock().await;
+            match apply_file_attrs(&mut file, attrs).await {
+                Ok(()) => ok_response(None),
+                Err(e) => error_response(format!("fsetstat: {e}")),
+            }
+        }
+        Some(entry @ FsHandleEntry::Dir { dir, .. }) => {
+            if let Err(e) = entry.ensure_owner(handle, id) {
+                return error_response(format!("fsetstat: {e}"));
+            }
+            if attrs.size.is_some() {
+                return error_response("fsetstat: cannot resize directory".into());
+            }
+            let dir = Arc::clone(dir);
+            match tokio::task::spawn_blocking(move || apply_dir_attrs(&dir.fd, attrs)).await {
+                Ok(Ok(())) => ok_response(None),
+                Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
+                Err(e) => error_response(format!("fsetstat: {e}")),
+            }
+        }
+        None => error_response(format!("fsetstat: invalid handle: {handle}")),
     }
 }
 
@@ -1479,12 +1509,15 @@ async fn handle_bulk_read_stream(
     mut credit_rx: watch::Receiver<Option<BulkCredit>>,
     tx: &SessionOutputSender,
 ) {
-    let mut file = file.lock().await;
-    if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
-        send_raw_response(id, false, Some(format!("seek: {error}")), None, tx).await;
-        return;
+    {
+        let mut locked = file.lock().await;
+        if let Err(error) = locked.seek(std::io::SeekFrom::Start(offset)).await {
+            send_raw_response(id, false, Some(format!("seek: {error}")), None, tx).await;
+            return;
+        }
     }
 
+    let mut next_offset = offset;
     let mut remaining = len;
     loop {
         if remaining == Some(0) {
@@ -1518,9 +1551,22 @@ async fn handle_bulk_read_stream(
             return;
         };
         let mut payload = vec![0u8; read_len];
-        match file.read(&mut payload).await {
+        // Acquire the file mutex only around seek+read so concurrent metadata
+        // operations on the same handle never stall waiting on bulk credit.
+        let read_result = {
+            let mut locked = file.lock().await;
+            match locked.seek(std::io::SeekFrom::Start(next_offset)).await {
+                Ok(_) => locked
+                    .read(&mut payload)
+                    .await
+                    .map_err(|e| format!("read: {e}")),
+                Err(e) => Err(format!("seek: {e}")),
+            }
+        };
+        match read_result {
             Ok(0) => break,
             Ok(read) => {
+                next_offset = next_offset.saturating_add(read as u64);
                 payload.truncate(read);
                 if let Some(remaining) = &mut remaining {
                     *remaining = remaining.saturating_sub(read as u64);
@@ -1555,7 +1601,7 @@ async fn handle_bulk_read_stream(
                 }
             }
             Err(error) => {
-                send_raw_response(id, false, Some(format!("read: {error}")), None, tx).await;
+                send_raw_response(id, false, Some(error), None, tx).await;
                 return;
             }
         }
@@ -1738,6 +1784,28 @@ async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Resu
 
     if attrs.atime.is_some() || attrs.mtime.is_some() {
         set_times_fd(file.as_raw_fd(), attrs.atime, attrs.mtime)?;
+    }
+
+    Ok(())
+}
+
+fn apply_dir_attrs(dir: &std::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
+    if let Some(mode) = attrs.mode {
+        dir.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod: {e}"))?;
+    }
+
+    if attrs.uid.is_some() || attrs.gid.is_some() {
+        let uid = attrs.uid.map(|v| v as libc::uid_t).unwrap_or(!0);
+        let gid = attrs.gid.map(|v| v as libc::gid_t).unwrap_or(!0);
+        let rc = unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) };
+        if rc != 0 {
+            return Err(format!("fchown: {}", std::io::Error::last_os_error()));
+        }
+    }
+
+    if attrs.atime.is_some() || attrs.mtime.is_some() {
+        set_times_fd(dir.as_raw_fd(), attrs.atime, attrs.mtime)?;
     }
 
     Ok(())

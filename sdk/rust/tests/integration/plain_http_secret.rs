@@ -38,7 +38,9 @@ use tokio::task::JoinHandle;
 #[cfg(feature = "local")]
 use zeroize::Zeroizing;
 
+//--------------------------------------------------------------------------------------------------
 // Constants
+//--------------------------------------------------------------------------------------------------
 
 // Match the mirrored fixture used by the other SDK integration tests.
 const ALPINE_IMAGE: &str = "ghcr.io/superradcompany/ci/alpine:latest";
@@ -49,7 +51,9 @@ const PLACEHOLDER: &str = "MSB_API_KEY";
 #[cfg(all(feature = "local", feature = "keyring"))]
 const MANAGED_KEYRING_SERVICE: &str = "dev.microsandbox.managed-secret";
 
+//--------------------------------------------------------------------------------------------------
 // Types
+//--------------------------------------------------------------------------------------------------
 
 /// Minimal HTTP server that accepts one connection and returns the Authorization header value.
 struct HostHttp {
@@ -57,7 +61,9 @@ struct HostHttp {
     handle: Option<JoinHandle<io::Result<String>>>,
 }
 
+//--------------------------------------------------------------------------------------------------
 // Methods
+//--------------------------------------------------------------------------------------------------
 
 impl HostHttp {
     async fn start() -> io::Result<Self> {
@@ -138,7 +144,9 @@ impl Drop for HostHttp {
     }
 }
 
+//--------------------------------------------------------------------------------------------------
 // Functions
+//--------------------------------------------------------------------------------------------------
 
 async fn teardown(sb: Sandbox, name: &str) {
     // Best-effort: a dropped proxy connection can break the agent pipe, so a
@@ -297,7 +305,9 @@ fn assert_managed_secret_removed(reference: &str, file_mode: bool) {
     let _ = reference;
 }
 
+//--------------------------------------------------------------------------------------------------
 // Tests
+//--------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "keyring")]
 #[msb_test]

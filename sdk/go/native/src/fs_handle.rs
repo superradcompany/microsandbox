@@ -223,7 +223,14 @@ fn with_fs_handle<T>(
     let handle = slot
         .as_ref()
         .ok_or_else(|| FfiError::invalid_fs_handle(id))?;
-    rt().block_on(run_cancellable(token, f(handle)))
+    let result = rt().block_on(run_cancellable(token, f(handle)));
+    // Enter the runtime before dropping `entry` so if a concurrent `Close`
+    // removed this id from the registry while the slot was busy, `FsHandleState::drop`
+    // can spawn the guest close instead of skipping it without an active runtime.
+    let _enter = rt().enter();
+    drop(slot);
+    drop(entry);
+    result
 }
 
 /// Decode `msb_fs_open_file`'s options payload.

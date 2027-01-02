@@ -5,6 +5,10 @@ use std::{
     process::{Command, Output},
 };
 
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
 fn check(dir: &Path, contents: &str) -> Output {
     let file = dir.join("Sandboxfile");
     std::fs::write(&file, contents).unwrap();
@@ -24,24 +28,6 @@ fn check(dir: &Path, contents: &str) -> Output {
         .arg(file)
         .output()
         .unwrap()
-}
-
-#[test]
-fn valid_file_passes_without_a_backend_or_runtime_home() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("invalid-config.json"), "not json").unwrap();
-    let output = check(
-        dir.path(),
-        "image: alpine\nmemory: 512M\nmax_duration: 1h\n",
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-    assert!(!dir.path().join("runtime").exists());
 }
 
 fn parity_directory() -> tempfile::TempDir {
@@ -110,6 +96,28 @@ fn parity(dir: &Path, contents: &str, valid: bool) {
         assert_eq!(check_error, create_error, "{contents}");
         assert!(!create_error.contains("runtime installation is incomplete"));
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[test]
+fn valid_file_passes_without_a_backend_or_runtime_home() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("invalid-config.json"), "not json").unwrap();
+    let output = check(
+        dir.path(),
+        "image: alpine\nmemory: 512M\nmax_duration: 1h\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    assert!(!dir.path().join("runtime").exists());
 }
 
 #[test]

@@ -1680,6 +1680,56 @@ pub(crate) mod agent {
         resolve_filesystem_bulk_read_window(advertised)
     }
 
+    /// Cancels an in-flight bulk stream setup (and closes any owned handle) if the
+    /// caller drops or times out before `FsReadStream`/`FsWriteSink` takes ownership.
+    struct PendingFsStreamGuard {
+        id: u32,
+        client: Option<Arc<AgentConnection>>,
+        close_handle: Option<AgentFsHandle>,
+        bulk: bool,
+    }
+
+    impl PendingFsStreamGuard {
+        fn new(
+            id: u32,
+            client: Arc<AgentConnection>,
+            close_handle: Option<AgentFsHandle>,
+            bulk: bool,
+        ) -> Self {
+            Self {
+                id,
+                client: Some(client),
+                close_handle,
+                bulk,
+            }
+        }
+
+        fn disarm(mut self) {
+            self.client = None;
+            self.close_handle = None;
+            self.bulk = false;
+        }
+    }
+
+    impl Drop for PendingFsStreamGuard {
+        fn drop(&mut self) {
+            if !self.bulk && self.close_handle.is_none() {
+                return;
+            }
+            if let Some(client) = self.client.take() {
+                super::spawn_fs_cleanup(
+                    None,
+                    self.id,
+                    client,
+                    self.close_handle.take(),
+                    self.bulk,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
     pub(crate) async fn read_handle_stream_on(
         client: Arc<AgentConnection>,
         handle: AgentFsHandle,
@@ -1698,6 +1748,7 @@ pub(crate) mod agent {
             }),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
+        let guard = PendingFsStreamGuard::new(id, client.clone(), close_handle, req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =
@@ -1720,6 +1771,7 @@ pub(crate) mod agent {
             }
             None => None,
         };
+        guard.disarm();
 
         // The stream must retain the same relay client while the handle is in
         // use; agentd rejects handle operations from a different client range.
@@ -1789,6 +1841,7 @@ pub(crate) mod agent {
             .then(BulkOffer::filesystem_write),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
+        let guard = PendingFsStreamGuard::new(id, client.clone(), close_handle, req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =
@@ -1810,6 +1863,7 @@ pub(crate) mod agent {
             }
             None => None,
         };
+        guard.disarm();
         Ok(FsWriteSink::new(id, client, rx, close_handle, bulk))
     }
 

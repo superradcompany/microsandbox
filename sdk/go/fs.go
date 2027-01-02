@@ -2,8 +2,10 @@ package microsandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -196,16 +198,36 @@ func (fs *SandboxFSOps) Exists(ctx context.Context, path string) (bool, error) {
 // ---------------------------------------------------------------------------
 
 // FsReadStream is an open streaming read from a guest file. Obtain via
-// SandboxFSOps.ReadStream. Must be closed with Close when done.
+// SandboxFSOps.ReadStream or FsHandle.ReadStreamAt. Must be closed with Close
+// when done.
 type FsReadStream struct {
-	inner *ffi.FsReadStreamHandle
+	inner           *ffi.FsReadStreamHandle
+	cursorUncertain atomic.Bool
 }
 
 // Recv returns the next chunk of data. Returns nil, nil at EOF.
+//
+// A cancelled receive may have already dequeued a chunk in the FFI layer before
+// the caller stopped waiting, so subsequent Recv calls return ErrFilesystem;
+// close and reopen the stream to resume without silent byte gaps.
 func (s *FsReadStream) Recv(ctx context.Context) ([]byte, error) {
+	if s.cursorUncertain.Load() {
+		return nil, &Error{
+			Kind:    ErrFilesystem,
+			Message: "read stream position is unreliable after a cancelled receive; close and reopen the stream",
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrapFFI(err)
+	}
 	chunk, err := s.inner.Recv(ctx)
 	if err != nil {
-		return nil, wrapFFI(err)
+		wrapped := wrapFFI(err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			IsKind(wrapped, ErrCancelled) {
+			s.cursorUncertain.Store(true)
+		}
+		return nil, wrapped
 	}
 	return chunk, nil
 }

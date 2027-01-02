@@ -6,6 +6,10 @@ use std::{env, fs};
 
 use microsandbox::{LocalContext, SecretStoreMode, SecretStoreSource};
 
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
 #[test]
 fn local_context_user_secret_round_trips_against_temp_home() {
     let dir = tempfile::tempdir().unwrap();
