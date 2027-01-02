@@ -156,6 +156,93 @@ pub(crate) fn store_unlinked_fd(data: &InodeData, fd: i32) {
     let _ = retained.replace(new_file);
 }
 
+/// Return whether a probed directory descriptor is observed as unlinked in the
+/// host namespace.
+///
+/// Checks `fstat` first (`st_nlink == 0`, or `ENOENT`/`ESTALE` on network
+/// mounts such as NFS). When a backing filesystem keeps a positive link count
+/// on removed directories (for example overlayfs merged or whiteout
+/// directories), reopens the `O_PATH` descriptor through `/proc/self/fd` and
+/// probes `getdents64`, which Linux VFS rejects with `ENOENT` once `vfs_rmdir`
+/// or `vfs_rename` marks the directory `S_DEAD`. Conservatively returns `false`
+/// for live directories as well as inconclusive probe errors (such as `EACCES`,
+/// `EMFILE`, `EIO`, or `EINTR`).
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_fd_is_unlinked(fs: &PassthroughFs, fd: RawFd) -> bool {
+    match platform::fstat(fd) {
+        Ok(st) if st.st_nlink == 0 => return true,
+        Ok(_) => {}
+        Err(err) => {
+            return matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESTALE));
+        }
+    }
+
+    directory_fd_is_dead_via_getdents(fs, fd)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn directory_fd_is_dead_via_getdents(fs: &PassthroughFs, fd: RawFd) -> bool {
+    let mut fd_buf = [0u8; 20];
+    let fd_str = format_fd_cstr(fd, &mut fd_buf);
+    let dir_fd = unsafe {
+        libc::openat(
+            fs.proc_self_fd.as_raw_fd(),
+            fd_str,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT | libc::ESTALE)
+        );
+    }
+    let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+
+    let mut dirent_buf = [0u8; 512];
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_getdents64,
+            dir_file.as_raw_fd(),
+            dirent_buf.as_mut_ptr(),
+            dirent_buf.len(),
+        )
+    };
+    ret < 0
+        && matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT | libc::ESTALE)
+        )
+}
+
+/// Reconcile a tracked directory after `unlinkat(AT_REMOVEDIR)` or a
+/// directory-overwriting `renameat2`.
+///
+/// When `unlinked` is true, clears all recorded aliases (including stale
+/// host-renamed names), releases the anchor, retains `fd`, and unindexes the
+/// host identity so a newly created directory reusing `(ino, dev, mnt_id)`
+/// (for example on NFS) does not collide with the detached entry. Otherwise,
+/// drops only `alias` and closes `fd`, preserving a live directory moved
+/// before removal.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_directory_removal_locked(
+    inodes: &mut MultikeyBTreeMap<u64, InodeAltKey, Arc<InodeData>>,
+    data: &Arc<InodeData>,
+    alias: &NamespaceAlias,
+    fd: i32,
+    unlinked: bool,
+) {
+    if unlinked {
+        data.aliases.write().unwrap().clear();
+        set_anchor_locked(inodes, data, None);
+        store_unlinked_fd(data, fd);
+        inodes.detach_alt(&data.inode);
+    } else {
+        let _ = remove_alias_locked(inodes, data, alias);
+        unsafe { libc::close(fd) };
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn store_unlinked_fd(data: &InodeData, fd: i32) {
     let previous = data.unlinked_fd.swap(fd as i64, Ordering::AcqRel);
@@ -826,7 +913,7 @@ pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_stat_from_fd(fd: RawFd) -> io::Result<(stat64, InodeAltKey)> {
+pub(crate) fn linux_stat_from_fd(fd: RawFd) -> io::Result<(stat64, InodeAltKey)> {
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
     let ret = unsafe {
         libc::statx(

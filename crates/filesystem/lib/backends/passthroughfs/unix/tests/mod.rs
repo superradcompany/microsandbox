@@ -51,6 +51,25 @@ thread_local! {
     pub(super) static BEFORE_CREATE_REGISTRATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
+#[cfg(target_os = "linux")]
+type DirRemovalHook = Box<dyn FnOnce(&PassthroughFs)>;
+
+// Replace a host directory entry after probing it but before rmdir/renameat2.
+#[cfg(target_os = "linux")]
+thread_local! {
+    pub(super) static BEFORE_DIR_REMOVAL: std::cell::RefCell<Option<DirRemovalHook>> = Default::default();
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn before_dir_removal(fs: &PassthroughFs) {
+    BEFORE_DIR_REMOVAL.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(fs);
+        }
+    });
+}
+
 /// Linux errno constants for assertion matching.
 ///
 /// The PassthroughFs always returns Linux errno values regardless of host OS

@@ -19,8 +19,8 @@ use std::{
 
 /// A BTreeMap that supports 2 types of keys per value.
 ///
-/// There is a 1:1 relationship between the two key types: for each `K1` in the
-/// map there is exactly one `K2` and vice versa.
+/// Each primary key `K1` in `main` owns at most one alternate key `K2`, and
+/// each `K2` in `alt` maps back to a unique `K1` in `main`.
 ///
 /// Copied from msb_krun's `src/devices/src/virtio/fs/multikey.rs` to avoid
 /// depending on msb_krun internals.
@@ -30,7 +30,7 @@ where
     K1: Ord,
     K2: Ord,
 {
-    main: BTreeMap<K1, (K2, V)>,
+    main: BTreeMap<K1, (Option<K2>, V)>,
     alt: BTreeMap<K2, K1>,
 }
 
@@ -153,14 +153,28 @@ where
             None
         };
         self.main
-            .insert(k1, (k2.clone(), v))
+            .insert(k1, (Some(k2.clone()), v))
             .or(oldval)
             .map(|(oldk2, v)| {
-                if oldk2 != k2 {
+                if let Some(oldk2) = oldk2
+                    && oldk2 != k2
+                {
                     self.alt.remove(&oldk2);
                 }
                 v
             })
+    }
+
+    /// Unindex an entry's alternate key while keeping it accessible by its primary key.
+    #[cfg(target_os = "linux")]
+    pub fn detach_alt<Q>(&mut self, key: &Q) -> Option<K2>
+    where
+        K1: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let k2 = self.main.get_mut(key)?.0.take()?;
+        self.alt.remove(&k2);
+        Some(k2)
     }
 
     /// Remove an entry by its primary key.
@@ -170,7 +184,9 @@ where
         Q: Ord + ?Sized,
     {
         self.main.remove(key).map(|(k2, v)| {
-            self.alt.remove(&k2);
+            if let Some(k2) = k2 {
+                self.alt.remove(&k2);
+            }
             v
         })
     }
@@ -226,5 +242,30 @@ impl NamespaceAlias {
             parent,
             name: name.to_vec(),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_key_reuse_survives_old_inode_removal() {
+        let mut map = MultikeyBTreeMap::new();
+        map.insert(2u64, 42u64, "old");
+
+        assert_eq!(map.detach_alt(&2), Some(42));
+        assert_eq!(map.detach_alt(&2), None);
+        assert_eq!(map.get(&2), Some(&"old"));
+        assert_eq!(map.get_alt(&42), None);
+
+        assert_eq!(map.insert(3, 42, "new"), None);
+        assert_eq!(map.get(&2), Some(&"old"));
+        assert_eq!(map.get(&3), Some(&"new"));
+        assert_eq!(map.get_alt(&42), Some(&"new"));
+
+        assert_eq!(map.remove(&2), Some("old"));
+        assert_eq!(map.get(&2), None);
+        assert_eq!(map.get_alt(&42), Some(&"new"));
     }
 }
