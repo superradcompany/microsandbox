@@ -1351,7 +1351,7 @@ impl SshSession {
         originator_address: &str,
         originator_port: u32,
         session: &mut Session,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Result<(), ChannelOpenFailure>> {
         if host_to_connect.is_empty() || port_to_connect > u16::MAX as u32 {
             tracing::warn!(
                 host = host_to_connect,
@@ -1360,7 +1360,7 @@ impl SshSession {
                 originator_port,
                 "ssh direct-tcpip rejected invalid destination"
             );
-            return Ok(false);
+            return Ok(Err(ChannelOpenFailure::AdministrativelyProhibited));
         }
 
         let client = self.agent_client().await?;
@@ -1369,7 +1369,7 @@ impl SshSession {
                 negotiated_version = client.negotiated_version(),
                 "ssh direct-tcpip needs a newer sandbox runtime; restart the sandbox to enable forwarding"
             );
-            return Ok(false);
+            return Ok(Err(ChannelOpenFailure::AdministrativelyProhibited));
         }
 
         let channel_id = channel.id();
@@ -1387,7 +1387,7 @@ impl SshSession {
                 port = port_to_connect,
                 "ssh direct-tcpip rejected because agent stream closed before connect reply"
             );
-            return Ok(false);
+            return Ok(Err(ChannelOpenFailure::ConnectFailed));
         };
 
         let AgentFrame::Control(first) = first else {
@@ -1396,7 +1396,7 @@ impl SshSession {
                 port = port_to_connect,
                 "ssh direct-tcpip received raw data before connect reply"
             );
-            return Ok(false);
+            return Ok(Err(ChannelOpenFailure::ConnectFailed));
         };
         match first.t {
             MessageType::TcpConnected => {
@@ -1410,7 +1410,7 @@ impl SshSession {
                                 port = port_to_connect,
                                 "ssh direct-tcpip stream closed before bulk acceptance"
                             );
-                            return Ok(false);
+                            return Ok(Err(ChannelOpenFailure::ConnectFailed));
                         };
                         if accepted_message.t != MessageType::BulkAccepted {
                             tracing::warn!(
@@ -1419,7 +1419,7 @@ impl SshSession {
                                 message_type = accepted_message.t.as_str(),
                                 "ssh direct-tcpip received unexpected bulk negotiation reply"
                             );
-                            return Ok(false);
+                            return Ok(Err(ChannelOpenFailure::ConnectFailed));
                         }
                         let accepted = accepted_message
                             .payload::<microsandbox_protocol::bulk::BulkAccepted>()?;
@@ -1500,7 +1500,7 @@ impl SshSession {
                         relay,
                     },
                 );
-                Ok(true)
+                Ok(Ok(()))
             }
             MessageType::TcpFailed => {
                 let failed: TcpFailed = first.payload()?;
@@ -1510,7 +1510,7 @@ impl SshSession {
                     error = failed.error,
                     "ssh direct-tcpip rejected because guest TCP connect failed"
                 );
-                Ok(false)
+                Ok(Err(ChannelOpenFailure::ConnectFailed))
             }
             other => {
                 tracing::warn!(
@@ -1519,7 +1519,7 @@ impl SshSession {
                     message_type = other.as_str(),
                     "ssh direct-tcpip rejected unexpected agent reply"
                 );
-                Ok(false)
+                Ok(Err(ChannelOpenFailure::ConnectFailed))
             }
         }
     }
@@ -1581,7 +1581,7 @@ impl russh::server::Handler for SshSession {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let accepted = self
+        match self
             .start_tcp_forward(
                 channel,
                 host_to_connect,
@@ -1590,13 +1590,10 @@ impl russh::server::Handler for SshSession {
                 originator_port,
                 session,
             )
-            .await?;
-        if accepted {
-            reply.accept().await;
-        } else {
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
+            .await?
+        {
+            Ok(()) => reply.accept().await,
+            Err(reason) => reply.reject(reason).await,
         }
         Ok(())
     }
@@ -3921,6 +3918,365 @@ relhome:x:1001:1001:rel:relative/home:/bin/sh
             ),
             None
         );
+    }
+
+    #[cfg(feature = "local")]
+    async fn direct_tcpip_test_client(
+        agent_client: Arc<AgentClient>,
+    ) -> (
+        russh::client::Handle<SshClientHandler>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        tempfile::TempDir,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(home.path())
+                .build()
+                .unwrap(),
+        );
+        let config = crate::SandboxConfig::default();
+        let make_local_state = || crate::context::SandboxLocalState {
+            db_id: 0,
+            run_id: None,
+            handle: None,
+            cleanup: None,
+            owned_run_id: None,
+            client: Arc::clone(&agent_client),
+        };
+        let sandbox = Sandbox::from_local(backend, make_local_state(), config.clone());
+        let runtime = Arc::new(RuntimeSession::new(
+            crate::context::SandboxInner::Local(Arc::new(make_local_state())),
+            config,
+        ));
+
+        let mut rng = russh::keys::key::safe_rng();
+        let host_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let client_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let authorized_key = client_key.public_key().public_key_base64();
+
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let settings = SshSettings {
+            sandbox: sandbox.observer(),
+            runtime,
+            authorized_keys: Arc::new(vec![authorized_key]),
+            guest_user: None,
+            sftp: false,
+        };
+        let mut session = SshSession::new(settings);
+        session.client = Some(agent_client);
+
+        let (client_io, server_io) = tokio::io::duplex(SSH_IN_PROCESS_DUPLEX_CAPACITY);
+        let server_task = tokio::spawn(async move {
+            let server = russh::server::run_stream(server_config, server_io, session).await?;
+            server.await
+        });
+
+        let mut handle = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            client_io,
+            SshClientHandler,
+        )
+        .await
+        .unwrap();
+        let auth = handle
+            .authenticate_publickey(
+                "root",
+                PrivateKeyWithHashAlg::new(Arc::new(client_key), None),
+            )
+            .await
+            .unwrap();
+        assert!(auth.success());
+
+        (handle, server_task, home)
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn direct_tcpip_rejects_guest_tcp_failed_with_connect_failed() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            message::{Message, MessageType, PROTOCOL_VERSION},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let agent_task = tokio::spawn(async move {
+                server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+                server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                let mut ready =
+                    Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+                ready.v = PROTOCOL_VERSION;
+                codec::write_message(&mut server_io, &ready).await.unwrap();
+
+                let msg = codec::read_message(&mut server_io).await.unwrap();
+                assert_eq!(msg.t, MessageType::TcpConnect);
+                let req: TcpConnect = msg.payload().unwrap();
+                assert_eq!(req.host, "127.0.0.1");
+                assert_eq!(req.port, 9999);
+
+                let reply = Message::with_payload(
+                    MessageType::TcpFailed,
+                    msg.id,
+                    &TcpFailed {
+                        error: "connection refused".into(),
+                    },
+                )
+                .unwrap();
+                codec::write_message(&mut server_io, &reply).await.unwrap();
+                // Keep stream open until client disconnects.
+                let _ = codec::read_message(&mut server_io).await;
+            });
+
+            let agent_client = Arc::new(
+                AgentClient::connect_stream_with_timeout(client_io, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+            let (handle, server_task, _home) = direct_tcpip_test_client(agent_client).await;
+
+            let err = handle
+                .channel_open_direct_tcpip("127.0.0.1", 9999, "127.0.0.1", 12345)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed)
+                ),
+                "expected ConnectFailed, got {err:?}"
+            );
+
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            let _ = server_task.await;
+            agent_task.abort();
+        })
+        .await
+        .expect("direct-tcpip TcpFailed test timed out");
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn direct_tcpip_rejects_unsupported_runtime_with_administratively_prohibited() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            message::{Message, MessageType},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let agent_task = tokio::spawn(async move {
+                server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+                server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                let mut ready =
+                    Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+                // Generation 2 predates MessageType::TcpConnect (generation 4).
+                ready.v = 2;
+                codec::write_message(&mut server_io, &ready).await.unwrap();
+                let _ = codec::read_message(&mut server_io).await;
+            });
+
+            let agent_client = Arc::new(
+                AgentClient::connect_stream_with_timeout(client_io, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+            assert!(!agent_client.supports(MessageType::TcpConnect));
+            let (handle, server_task, _home) = direct_tcpip_test_client(agent_client).await;
+
+            let err = handle
+                .channel_open_direct_tcpip("127.0.0.1", 9999, "127.0.0.1", 12345)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::AdministrativelyProhibited
+                    )
+                ),
+                "expected AdministrativelyProhibited, got {err:?}"
+            );
+
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            let _ = server_task.await;
+            agent_task.abort();
+        })
+        .await
+        .expect("direct-tcpip unsupported runtime test timed out");
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn direct_tcpip_rejects_closed_agent_stream_with_connect_failed() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            message::{Message, MessageType, PROTOCOL_VERSION},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let agent_task = tokio::spawn(async move {
+                server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+                server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                let mut ready =
+                    Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+                ready.v = PROTOCOL_VERSION;
+                codec::write_message(&mut server_io, &ready).await.unwrap();
+
+                let msg = codec::read_message(&mut server_io).await.unwrap();
+                assert_eq!(msg.t, MessageType::TcpConnect);
+                // Close stream without sending a connect reply.
+                drop(server_io);
+            });
+
+            let agent_client = Arc::new(
+                AgentClient::connect_stream_with_timeout(client_io, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+            let (handle, server_task, _home) = direct_tcpip_test_client(agent_client).await;
+
+            let err = handle
+                .channel_open_direct_tcpip("127.0.0.1", 9999, "127.0.0.1", 12345)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed)
+                ),
+                "expected ConnectFailed, got {err:?}"
+            );
+
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            let _ = server_task.await;
+            let _ = agent_task.await;
+        })
+        .await
+        .expect("direct-tcpip closed stream test timed out");
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn direct_tcpip_rejects_invalid_destination_with_administratively_prohibited() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            message::{Message, MessageType, PROTOCOL_VERSION},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let agent_task = tokio::spawn(async move {
+                server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+                server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                let mut ready =
+                    Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+                ready.v = PROTOCOL_VERSION;
+                codec::write_message(&mut server_io, &ready).await.unwrap();
+                let _ = codec::read_message(&mut server_io).await;
+            });
+
+            let agent_client = Arc::new(
+                AgentClient::connect_stream_with_timeout(client_io, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+            let (handle, server_task, _home) = direct_tcpip_test_client(agent_client).await;
+
+            for (host, port) in [("", 9999), ("127.0.0.1", 70_000)] {
+                let err = handle
+                    .channel_open_direct_tcpip(host, port, "127.0.0.1", 12345)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        russh::Error::ChannelOpenFailure(
+                            ChannelOpenFailure::AdministrativelyProhibited
+                        )
+                    ),
+                    "host={host:?} port={port}: expected AdministrativelyProhibited, got {err:?}"
+                );
+            }
+
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            let _ = server_task.await;
+            agent_task.abort();
+        })
+        .await
+        .expect("direct-tcpip invalid destination test timed out");
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn direct_tcpip_accepts_when_guest_tcp_connect_succeeds() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            message::{Message, MessageType},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let agent_task = tokio::spawn(async move {
+                server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+                server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+                let mut ready =
+                    Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+                // Generation 4 supports TcpConnect without bulk negotiation.
+                ready.v = 4;
+                codec::write_message(&mut server_io, &ready).await.unwrap();
+
+                let msg = codec::read_message(&mut server_io).await.unwrap();
+                assert_eq!(msg.t, MessageType::TcpConnect);
+                let reply =
+                    Message::with_payload(MessageType::TcpConnected, msg.id, &TcpConnected {})
+                        .unwrap();
+                codec::write_message(&mut server_io, &reply).await.unwrap();
+                let _ = codec::read_message(&mut server_io).await;
+            });
+
+            let agent_client = Arc::new(
+                AgentClient::connect_stream_with_timeout(client_io, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+            let (handle, server_task, _home) = direct_tcpip_test_client(agent_client).await;
+
+            let channel = handle
+                .channel_open_direct_tcpip("127.0.0.1", 8080, "127.0.0.1", 12345)
+                .await
+                .unwrap();
+            channel.close().await.unwrap();
+
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            let _ = server_task.await;
+            agent_task.abort();
+        })
+        .await
+        .expect("direct-tcpip accept test timed out");
     }
 }
 
