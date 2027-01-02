@@ -462,6 +462,9 @@ impl LocalContext {
                 Err(error) => return Err(error),
             };
             let latest = self.latest_stop_run(id).await?;
+            // Ephemeral teardown can delete the row between the two reads above, and its runs
+            // go with it (cascade). A run that vanished is that removal, not a restart.
+            let model = model.filter(|_| !(ephemeral && run_id.is_some() && latest.is_none()));
             if model.is_some() && latest.as_ref().map(|run| run.id) != run_id {
                 return Err(MicrosandboxError::Runtime(format!(
                     "sandbox {name:?} (id {id}) restarted while stopping run {run_id:?}; refusing to follow run {:?}",
@@ -1548,6 +1551,76 @@ mod tests {
         let error = backend
             .wait_stop_complete(
                 "restarted",
+                id,
+                Some(run_id),
+                false,
+                None,
+                #[cfg(windows)]
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("refusing to follow run"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_wait_treats_a_vanished_run_as_removal_not_a_restart() {
+        let (_home, backend, id, run_id) = fixture("ephemeral-teardown").await;
+        // Teardown deleted the row after the sandbox read: its runs are already gone.
+        run::Entity::delete_by_id(run_id)
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        backend
+            .wait_stop_complete(
+                "ephemeral-teardown",
+                id,
+                Some(run_id),
+                true,
+                None,
+                #[cfg(windows)]
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_wait_still_rejects_a_new_run() {
+        let (_home, backend, id, run_id) = fixture("ephemeral-restarted").await;
+        run::Entity::insert(run::ActiveModel {
+            sandbox_id: Set(id),
+            status: Set(run::RunStatus::Terminated),
+            ..Default::default()
+        })
+        .exec(backend.db().await.unwrap().write())
+        .await
+        .unwrap();
+        let error = backend
+            .wait_stop_complete(
+                "ephemeral-restarted",
+                id,
+                Some(run_id),
+                true,
+                None,
+                #[cfg(windows)]
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("refusing to follow run"));
+    }
+
+    #[tokio::test]
+    async fn persisted_wait_still_rejects_a_vanished_run() {
+        let (_home, backend, id, run_id) = fixture("persisted-vanished").await;
+        run::Entity::delete_by_id(run_id)
+            .exec(backend.db().await.unwrap().write())
+            .await
+            .unwrap();
+        let error = backend
+            .wait_stop_complete(
+                "persisted-vanished",
                 id,
                 Some(run_id),
                 false,
