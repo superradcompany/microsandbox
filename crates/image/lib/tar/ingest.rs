@@ -754,12 +754,22 @@ fn handle_hardlink(
                 nlink: new_nlink,
             })
         }
-        Some(_) => {
+        Some(TreeNode::Directory(_)) => {
             return Err(IngestError::HardlinkTarget(format!(
-                "hardlink target is not a regular file: \"{}\"",
+                "hardlink target is a directory: \"{}\"",
                 String::from_utf8_lossy(target_path)
             )));
         }
+        // A whiteout marks a deleted file. A copy of it would delete a second one.
+        Some(TreeNode::CharDevice(dev))
+            if dev.major == WHITEOUT_MAJOR && dev.minor == WHITEOUT_MINOR =>
+        {
+            return Err(IngestError::HardlinkTarget(
+                String::from_utf8_lossy(target_path).into_owned(),
+            ));
+        }
+        // Layer tars also hard link symlinks and special files.
+        Some(node) => node.clone(),
         None => {
             return Err(IngestError::HardlinkTarget(
                 String::from_utf8_lossy(target_path).into_owned(),
@@ -1376,6 +1386,63 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
         assert_eq!(ids[0], ids[2]);
         assert_eq!(tree.total_data_size(), b"shared data".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn ingest_hardlink_to_symlink() {
+        let data = build_tar(|b| {
+            for (path, entry_type, link_name) in [
+                ("libfoo.so", sync_tar::EntryType::Symlink, "libfoo.so.1"),
+                ("copy/libfoo.so", sync_tar::EntryType::Link, "libfoo.so"),
+            ] {
+                let mut header = sync_tar::Header::new_gnu();
+                header.set_path(path).unwrap();
+                header.set_size(0);
+                header.set_entry_type(entry_type);
+                header.set_link_name(link_name).unwrap();
+                header.set_mode(0o777);
+                header.set_cksum();
+                b.append(&header, &[] as &[u8]).unwrap();
+            }
+        });
+
+        let limits = ResourceLimits::default();
+        let tree = ingest_tar(std::io::Cursor::new(data), &limits, None)
+            .await
+            .unwrap();
+
+        for path in ["libfoo.so", "copy/libfoo.so"] {
+            match tree.get(path.as_bytes()).unwrap() {
+                TreeNode::Symlink(s) => assert_eq!(s.target, b"libfoo.so.1"),
+                _ => panic!("expected symlink"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_hardlink_to_whiteout() {
+        // A whiteout deletes a file of a lower layer, so there is nothing to link to.
+        let data = build_tar(|b| {
+            for (path, entry_type, link_name) in [
+                (".wh.gone.txt", sync_tar::EntryType::Regular, None),
+                ("link.txt", sync_tar::EntryType::Link, Some("gone.txt")),
+            ] {
+                let mut header = sync_tar::Header::new_gnu();
+                header.set_path(path).unwrap();
+                header.set_size(0);
+                header.set_entry_type(entry_type);
+                if let Some(name) = link_name {
+                    header.set_link_name(name).unwrap();
+                }
+                header.set_mode(0o644);
+                header.set_cksum();
+                b.append(&header, &[] as &[u8]).unwrap();
+            }
+        });
+
+        let limits = ResourceLimits::default();
+        let result = ingest_tar(std::io::Cursor::new(data), &limits, None).await;
+        assert!(matches!(result, Err(IngestError::HardlinkTarget(_))));
     }
 
     #[tokio::test]
