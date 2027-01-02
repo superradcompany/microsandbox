@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 26th"
 description: "Reuse named sandboxes safely across every SDK."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 ## New features
 
 **Reuse named sandboxes**
@@ -18,7 +22,7 @@ sb = await Sandbox.connect_or_create(
 )
 ```
 
-Metadata handles also gain `connect_or_start` and its language-specific equivalents, along with methods for waiting on a state, restarting, and stopping and removing a sandbox. See [Reuse or create a named sandbox](/sandboxes/lifecycle#reuse-or-create-a-named-sandbox).
+Metadata handles also gain `connect_or_start` and its language-specific equivalents, along with methods for waiting on a state, restarting, and stopping and removing a sandbox. See [Reuse or create a named sandbox](/desktop/native/sandboxes/lifecycle#reuse-or-create-a-named-sandbox).
 
 The SDK references show the exact method names for Rust, TypeScript, Python, Go, and Ruby.
 
@@ -26,4 +30,4 @@ The SDK references show the exact method names for Rust, TypeScript, Python, Go,
 
 Live sandboxes and metadata handles now expose a stable ID. Lifecycle calls use that ID, so removing a sandbox and recreating its name cannot redirect an old handle to the replacement. Rust, TypeScript, Python, and Go return typed replacement errors; Ruby reports the same refusal through `Microsandbox::Error`.
 
-See [Names, handles, and concurrent callers](/sandboxes/lifecycle#names-handles-and-concurrent-callers) and [Error handling](/sdk/errors#when-a-sandbox-object-is-stale) for details.
+See [Names, handles, and concurrent callers](/desktop/native/sandboxes/lifecycle#names-handles-and-concurrent-callers) and [Error handling](/desktop/native/sdk/errors#when-a-sandbox-object-is-stale) for details.

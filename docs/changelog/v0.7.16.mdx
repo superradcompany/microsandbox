@@ -1,45 +1,39 @@
 ---
 title: "v0.7.16"
 sidebarTitle: "v0.7.16"
-description: "Services, network reliability, Cloud API fixes, and runtime updates."
+description: "Security and network fixes for Desktop, plus public HTTPS Services on Cloud."
 ---
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+  <span className="msb-pill msb-pill-cloud">Cloud</span>
+</div>
 
 November 18, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.16) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.15...v0.7.16)
 
-## Highlights
+## Desktop
 
-### Services
-
-Services expose a sandbox port through a stable public HTTPS URL. The feature is available in all five SDKs and the CLI. Select Cloud with `MSB_BACKEND=cloud` and your API key, then target a running sandbox.
-
-```typescript
-import { Service } from "microsandbox";
-
-const service = await Service.builder("my-app")
-  .target("my-sandbox", 8080)
-  .create();
-console.log(service.url);
-```
-
-See [Services](/sandboxes/services), the [CLI reference](/cli/service-commands), and the language-specific SDK references.
-
-## Security fixes
+### Security fixes
 
 - Host-managed files use owner-only permissions and clear inherited ACLs. Existing files can be tightened with [permission repair](/migrations/v0.7#repair-file-permissions).
 - Guest extended-attribute operations are limited to ordinary user attributes, excluding reserved Microsandbox and OverlayFS namespaces, host ACLs, and security labels.
 - The public network policy blocks access to host and local-network addresses over global IPv6.
 - DNS rebind protection checks local-discovery names, reverse lookups, and response metadata against the allowed network policy.
 
-## Fixes
+### Fixes
 
 - The network stack revalidates SNI DNS bindings when a connection reconnects.
-- SDKs decode every Cloud sandbox status, including newer service states.
-- Cloud modifications use canonical sandbox change endpoints.
 - Guest bulk-cleanup bursts no longer stop the guest.
 - libkrun and multigrain firmware were updated.
 - Rust 1.100 toolchain checks and the port test build were repaired.
 - Release builds can fall back to an Ubuntu package mirror when the primary mirror is unavailable.
 
+## Cloud
+
+### Services
+
+[Services](/cloud/sandboxes/services) give a running sandbox port a public HTTPS address. Update the target when a new sandbox replaces the old one. Disable the Service to take the URL offline without losing the slug.
+
 ## Upgrade notes
 
-Services are Cloud-only. Restart local sandboxes with the updated runtime to apply guest and network fixes. Updating binaries alone does not tighten permissions on existing files; follow [permission repair](/migrations/v0.7#repair-file-permissions). Keep the runtime and firmware from the same release bundle.
+Restart local sandboxes with the updated runtime to apply guest and network fixes. Updating binaries alone does not tighten permissions on existing files; follow [permission repair](/migrations/v0.7#repair-file-permissions). Keep the runtime and firmware from the same release bundle.

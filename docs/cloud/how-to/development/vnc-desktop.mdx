@@ -1,0 +1,216 @@
+---
+title: VNC desktop
+"og:title": Run a VNC desktop on Cloud - Microsandbox
+description: Open a modern CPU-only Linux desktop in the browser with LXQt, TigerVNC, and noVNC
+icon: "desktop"
+---
+
+VNC does not require a physical display or GPU. TigerVNC's X server draws into a virtual framebuffer in guest memory, encodes changed regions, and sends them to the client. noVNC provides the browser client over WebSockets.
+
+This guide runs the lightweight LXQt desktop with Breeze styling and opens QTerminal on Cloud. It is useful for GUI-only utilities, observing browser sessions, and testing desktop applications. It is not suited to graphics-performance workloads.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+## Run the desktop
+
+<Steps>
+<Step title="Set a VNC password and startup script">
+
+Set a VNC password in your local shell before starting the sandbox. Never expose `-SecurityTypes None` on a public Cloud Service. Standard VNC password authentication (`VncAuth`) uses up to 8 characters:
+
+<CodeGroup>
+```sh macOS & Linux
+export VNC_PASSWORD="$(openssl rand -base64 12 | tr -dc 'A-Za-z0-9' | head -c 8)"
+echo "VNC password: $VNC_PASSWORD"
+```
+
+```powershell Windows
+$chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+$bytes = New-Object byte[] 8
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:VNC_PASSWORD = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+Write-Output "VNC password: $env:VNC_PASSWORD"
+```
+</CodeGroup>
+
+Save the desktop setup and service lifecycle in a local script:
+
+<CodeGroup>
+```sh start-desktop.sh
+#!/bin/sh
+set -eu
+
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  breeze-icon-theme ca-certificates dbus-x11 lxqt-core novnc openbox \
+  qterminal tigervnc-standalone-server websockify
+rm -rf /var/lib/apt/lists/*
+
+mkdir -p /root/.vnc /root/.config/lxqt /root/.config/openbox /tmp/runtime-root
+chmod 700 /root/.vnc /tmp/runtime-root
+printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f > /root/.vnc/passwd
+chmod 600 /root/.vnc/passwd
+
+sed -e "s/,quicklaunch//" -e "/^\[quicklaunch\]/,/^$/d" \
+  /usr/share/lxqt/panel.conf > /root/.config/lxqt/panel.conf
+sed "s#<name>Clearlooks</name>#<name>Breeze-ob</name>#" \
+  /etc/xdg/openbox/rc.xml > /root/.config/openbox/rc.xml
+
+Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile /root/.vnc/passwd \
+  -geometry 1440x900 -depth 24 >/tmp/xvnc.log 2>&1 &
+vnc_pid=$!
+sleep 2
+if ! kill -0 "$vnc_pid"; then
+  cat /tmp/xvnc.log >&2
+  exit 1
+fi
+cat /tmp/xvnc.log
+
+DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/runtime-root \
+  dbus-launch --exit-with-session sh -c "
+    startlxqt &
+    session_pid=\$!
+    sleep 4
+    kill -0 \"\$session_pid\"
+    qterminal &
+    wait \"\$session_pid\"
+  " >/tmp/lxqt.log 2>&1 &
+desktop_pid=$!
+sleep 5
+if ! kill -0 "$desktop_pid"; then
+  cat /tmp/lxqt.log >&2
+  exit 1
+fi
+
+exec websockify --web=/usr/share/novnc 0.0.0.0:6080 localhost:5901
+```
+</CodeGroup>
+
+`--script-path` installs this file as the executable `start-desktop` command inside the guest.
+
+</Step>
+
+<Step title="Start the desktop">
+
+Create the sandbox and launch `start-desktop` in its own session:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name vnc-desktop \
+  --cpus 2 --memory 2G --root-disk 5G \
+  -e VNC_PASSWORD="$VNC_PASSWORD" \
+  --script-path start-desktop:./start-desktop.sh \
+  debian:bookworm-slim
+msb exec --remote --no-tty vnc-desktop -- \
+  sh -c 'setsid start-desktop >/tmp/desktop.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name vnc-desktop `
+  --cpus 2 --memory 2G --root-disk 5G `
+  -e "VNC_PASSWORD=$env:VNC_PASSWORD" `
+  --script-path start-desktop:./start-desktop.sh `
+  debian:bookworm-slim
+msb exec --remote --no-tty vnc-desktop -- `
+  sh -c 'setsid start-desktop >/tmp/desktop.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` returns immediately after starting `start-desktop` in the background, before the desktop packages are ready. The first install downloads about 183 MB, uses roughly 734 MB of guest disk, and can take a few minutes. Follow the live installation, TigerVNC startup, and websockify output:
+
+```sh
+msb exec --remote vnc-desktop -- tail -f /tmp/desktop.log
+```
+
+When websockify reports that it is listening, press `Ctrl+C` to stop following the log. The sandbox keeps running.
+
+</Step>
+
+<Step title="Connect to noVNC">
+
+Choose one of two access paths depending on whether you need private SSH-key access or a browser HTTPS URL:
+
+### Option A: Private access via Hosted SSH port forwarding (recommended)
+
+For private access without exposing a public URL, authorize your SSH public key for `vnc-desktop` in the dashboard (see [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)) and forward guest port `6080` to your local loopback interface. Replace `<slug>` with the sandbox slug from the dashboard:
+
+```sh
+ssh -N -L 6080:127.0.0.1:6080 <slug>@msb.run
+```
+
+Open `http://127.0.0.1:6080/vnc.html?resize=scale` in your browser and enter `VNC_PASSWORD` when prompted.
+
+### Option B: Public HTTPS URL via a Cloud Service
+
+To access noVNC directly over HTTPS without SSH, create a [Cloud Service](/cloud/sandboxes/services) targeting guest port `6080`. Choose another slug if `vnc-desktop` is already taken:
+
+```sh
+msb service create vnc-desktop --target vnc-desktop:6080
+```
+
+Open `<service-url>/vnc.html?resize=scale` in your browser (replacing `<service-url>` with the returned HTTPS URL) and enter `VNC_PASSWORD` when prompted.
+
+<Warning>
+  Cloud Service URLs are public, and standard VNC password authentication (`VncAuth`) is limited to 8 characters. Never disable VNC authentication (`-SecurityTypes None`) on a Cloud Service. For sensitive sessions or long-running desktops, prefer Hosted SSH port forwarding (`ssh -N -L 6080:127.0.0.1:6080 <slug>@msb.run`) and remove any public Service as soon as you finish.
+</Warning>
+
+</Step>
+
+<Step title="Verify the services">
+
+Check the noVNC endpoint (use `http://127.0.0.1:6080/vnc.html` for Hosted SSH forwarding, or `<service-url>/vnc.html` for a Cloud Service):
+
+<CodeGroup>
+```sh macOS & Linux
+curl -fsS http://127.0.0.1:6080/vnc.html | head
+```
+
+```powershell Windows
+curl.exe -fsS http://127.0.0.1:6080/vnc.html | Select-Object -First 10
+```
+</CodeGroup>
+
+Then inspect the VNC server log inside the guest:
+
+```sh
+msb exec --remote vnc-desktop -- sh -lc 'grep -E "Listening|created VNC server" /tmp/xvnc.log'
+```
+
+</Step>
+
+<Step title="Clean up">
+
+If you created a Cloud Service, remove it first, then stop and remove the sandbox:
+
+```sh
+msb service remove vnc-desktop
+msb stop --remote vnc-desktop
+msb rm --remote vnc-desktop
+```
+
+Remove the local script and clear the password from your shell:
+
+<CodeGroup>
+```sh macOS & Linux
+rm -f start-desktop.sh
+unset VNC_PASSWORD
+```
+
+```powershell Windows
+Remove-Item start-desktop.sh
+Remove-Item Env:VNC_PASSWORD
+```
+</CodeGroup>
+
+For repeated launches, stop the prepared sandbox, capture a [Cloud disk snapshot](/cloud/sandboxes/snapshots), and restore desktops from that snapshot instead of reinstalling the packages.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Cloud Services](/cloud/sandboxes/services)
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)
+- [Cloud snapshots](/cloud/sandboxes/snapshots)

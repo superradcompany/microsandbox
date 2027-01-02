@@ -1,10 +1,12 @@
 ---
-title: Services
-description: Request forwarding, supported protocols, and limits for public Service URLs
-icon: "globe"
+title: Service limits
+sidebarTitle: Service limits
+"og:title": "Cloud Services & Public URLs - Microsandbox"
+description: "Request forwarding, supported protocols, and plan limits for Services."
+icon: "gauge"
 ---
 
-For SDK and CLI examples, see [Create and manage a Service](/sandboxes/services).
+For SDK and CLI examples, see [Create and manage a Service](/cloud/sandboxes/services).
 
 ## Handle requests
 
@@ -22,7 +24,7 @@ On the Free plan, a browser's first visit shows a notice page before your applic
 <span id="error-responses" />
 <span id="gateway-errors" />
 
-If a public Service URL returns an `x-msb-error` header, look up the code and what to do in the [API reference](/api-reference/overview#service-gateway-errors).
+If a public Service URL returns an `x-msb-error` header, look up the code and what to do in the [API reference](/cloud/api-reference/overview#service-gateway-errors).
 
 ## Limits
 
@@ -30,11 +32,11 @@ If a public Service URL returns an `x-msb-error` header, look up the code and wh
 
 | Limit | Free plan | Paid plans |
 | --- | --- | --- |
-| Services per organization | 100 | 1,000 |
-| Services per sandbox | 20 | 20 |
+| Services per organization | 5 | 1,000 |
+| Services per sandbox | 5 | 20 |
 
 You can request a higher limit for your organization. If a limit drops below your current usage, existing Services keep working; creating a Service, or moving one to a sandbox at its limit, is refused until you are under it.
 
-Going over these limits fails with `service_quota_exceeded` or `sandbox_service_limit_exceeded` (see [Service changes](/sdk/errors#service-changes)). Disabled Services count toward both limits, and detached Services count toward the organization limit.
+Going over these limits fails with `service_quota_exceeded` or `sandbox_service_limit_exceeded` (see [Service changes](/cloud/sdk/errors#service-changes)). Disabled Services count toward both limits, and detached Services count toward the organization limit.
 
 </Accordion>

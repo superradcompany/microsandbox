@@ -1,0 +1,1000 @@
+---
+title: Networking
+"og:title": Go SDK Networking reference
+description: Configure sandbox network policies with the Go SDK.
+keywords: ["Go SDK", "Go networking", "microsandbox networking"]
+---
+
+See [Networking](/desktop/native/networking/overview) for network policies, DNS, TLS, and port publishing.
+
+## Functions
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">WithNetwork()</span>
+
+```go
+func WithNetwork(net *NetworkConfig) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("alpine"),
+    m.WithNetwork(m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic)),
+)
+```
+
+</Accordion>
+
+Set the network configuration for the sandbox. Pass a profile policy from the [`NetworkPolicy`](#networkpolicy) factory, or a custom [`NetworkConfig`](#networkconfig) value with your own rules, DNS, TLS, and port settings.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>net</code><a className="msb-type" href="#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Network stack configuration.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SandboxOption</span></div>
+    <div className="msb-param-desc">Option to pass to <a className="msb-type" href="/desktop/native/sdk/go/sandbox#m-createsandbox">CreateSandbox</a>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">WithPorts()</span>
+
+```go
+func WithPorts(ports map[uint16]uint16) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python:3.12"),
+    m.WithPorts(map[uint16]uint16{8080: 8080}),
+)
+```
+
+</Accordion>
+
+Make TCP services running in the sandbox reachable on localhost ports on the host. Each map entry exposes the guest port (value) on the host port (key), bound to `127.0.0.1`. Called multiple times, the maps merge.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">map[uint16]uint16</span></div>
+    <div className="msb-param-desc">Host port to guest port (TCP).</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SandboxOption</span></div>
+    <div className="msb-param-desc">Option to pass to <a className="msb-type" href="/desktop/native/sdk/go/sandbox#m-createsandbox">CreateSandbox</a>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">WithPortsUDP()</span>
+
+```go
+func WithPortsUDP(ports map[uint16]uint16) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "dns",
+    m.WithImage("alpine"),
+    m.WithPortsUDP(map[uint16]uint16{5353: 53}),
+)
+```
+
+</Accordion>
+
+Make UDP services running in the sandbox reachable on localhost ports on the host. Each map entry exposes the guest port (value) on the host port (key), bound to `127.0.0.1`. Called multiple times, the maps merge.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">map[uint16]uint16</span></div>
+    <div className="msb-param-desc">Host port to guest port (UDP).</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SandboxOption</span></div>
+    <div className="msb-param-desc">Option to pass to <a className="msb-type" href="/desktop/native/sdk/go/sandbox#m-createsandbox">CreateSandbox</a>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">WithPortBindings()</span>
+
+```go
+func WithPortBindings(bindings ...PortBinding) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python:3.12"),
+    m.WithPortBindings(
+        m.PortBinding{Bind: "0.0.0.0", HostPort: 8001, GuestPort: 8001},
+        m.PortBinding{Bind: "127.0.0.1", HostPort: 5353, GuestPort: 53, Protocol: m.PortProtocolUDP},
+    ),
+)
+```
+
+</Accordion>
+
+Make services running in the sandbox reachable on explicit host addresses and ports. Use this when the default `127.0.0.1` bind is too restrictive, for example to expose a port on `0.0.0.0`. Accepts one or more [`PortBinding`](#portbinding) values.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bindings</code><a className="msb-type" href="#portbinding">...PortBinding</a></div>
+    <div className="msb-param-desc">Explicit bind address, host port, guest port, and protocol.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SandboxOption</span></div>
+    <div className="msb-param-desc">Option to pass to <a className="msb-type" href="/desktop/native/sdk/go/sandbox#m-createsandbox">CreateSandbox</a>.</div>
+  </div>
+</div>
+
+## NetworkPolicy
+
+Factory namespace returning high-level [`*NetworkConfig`](#networkconfig) values. Access through the package-level `NetworkPolicy` value.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">FromProfiles()</span>
+
+```go
+func (networkPolicyFactory) FromProfiles(profiles ...NetworkProfile) *NetworkConfig
+```
+
+<Accordion title="Example">
+
+```go
+m.WithNetwork(m.NetworkPolicy.FromProfiles(
+    m.NetworkProfilePublic,
+    m.NetworkProfilePrivate,
+))
+```
+
+</Accordion>
+
+Build a deny-by-default policy from `NetworkProfilePublic`, `NetworkProfilePrivate`, and `NetworkProfileHost`. Duplicate profiles are ignored, rules use canonical order, and each non-empty set receives one gateway DNS rule. An empty profile set permits no egress and adds no DNS; ingress defaults to allow.
+
+`FromProfiles` panics if passed a value other than the three package-defined `NetworkProfile` constants.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Config containing canonical profile and DNS rules.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">FromProfilesChecked()</span>
+
+```go
+func (networkPolicyFactory) FromProfilesChecked(profiles ...NetworkProfile) (*NetworkConfig, error)
+```
+
+<Accordion title="Example">
+
+```go
+network, err := m.NetworkPolicy.FromProfilesChecked(profiles...)
+if err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Builds the same canonical deny-by-default policy as `FromProfiles`, but returns an error instead of panicking when a profile is unknown. Use this method for values derived from runtime input.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Config containing canonical profile and DNS rules.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">error</span></div>
+    <div className="msb-param-desc">Non-nil when any requested profile is unknown.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">None()</span>
+
+```go
+func (networkPolicyFactory) None() *NetworkConfig
+```
+
+<Accordion title="Example">
+
+```go
+m.WithNetwork(m.NetworkPolicy.None())
+```
+
+</Accordion>
+
+Block all network traffic in both directions. The network interface remains present; `Exec` and `FS` still work because they use the host-guest channel.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Config with deny defaults in both directions.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">AllowAll()</span>
+
+```go
+func (networkPolicyFactory) AllowAll() *NetworkConfig
+```
+
+<Accordion title="Example">
+
+```go
+m.WithNetwork(m.NetworkPolicy.AllowAll())
+```
+
+</Accordion>
+
+Permit all network traffic, including private addresses and the host machine.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Config with allow defaults in both directions.</div>
+  </div>
+</div>
+
+## Rule
+
+The package-level `Rule` factory provides semantic low-level rules. `Rule.AllowDNS()` returns a [`PolicyRule`](#policyrule) allowing gateway UDP/53 and TCP/53; `Rule.DenyDNS()` returns its deny counterpart. Put `Rule.DenyDNS()` before profile-generated rules when you need to override automatic DNS access.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">AllowDNS()</span>
+
+```go
+Rule.AllowDNS()
+```
+
+Allow gateway DNS over UDP and TCP port 53.
+
+<p className="msb-label">Returns</p>
+
+[`PolicyRule`](#policyrule)
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">DenyDNS()</span>
+
+```go
+Rule.DenyDNS()
+```
+
+Deny gateway DNS over UDP and TCP port 53.
+
+<p className="msb-label">Returns</p>
+
+[`PolicyRule`](#policyrule)
+
+<Accordion title="Example">
+
+```go
+network := m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic)
+network.Rules = append([]m.PolicyRule{m.Rule.DenyDNS()}, network.Rules...)
+```
+
+</Accordion>
+
+<p className="msb-member-group">Custom rules</p>
+
+Build a custom firewall by populating [`NetworkConfig.Rules`](#networkconfig). Rules are evaluated **first-match-wins** per direction; `DefaultEgress` and `DefaultIngress` set the fall-through action. A broad rule placed before a narrow one swallows it, so put specific rules first.
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "ci-runner",
+    m.WithImage("python:3.12"),
+    m.WithNetwork(&m.NetworkConfig{
+        DefaultEgress:  m.PolicyActionDeny,
+        DefaultIngress: m.PolicyActionAllow,
+        Rules: []m.PolicyRule{
+            {Action: m.PolicyActionDeny, Destination: "10.0.0.5"},      // specific first
+            {Action: m.PolicyActionAllow, Destination: "10.0.0.0/8"},   // broad fallthrough
+            {
+                Action:      m.PolicyActionAllow,
+                Direction:   m.PolicyDirectionEgress,
+                Destination: ".internal",
+                Protocols:   []m.PolicyProtocol{m.PolicyProtocolTCP},
+                Ports:       []string{"8000-9000"},
+            },
+        },
+    }),
+)
+```
+
+</Accordion>
+
+## Constants
+
+<p className="msb-member-group" id="destination-groups">Destination groups</p>
+
+The `Destination` field on [`PolicyRule`](#policyrule) accepts these well-known group names alongside literal CIDRs and domains. A domain prefixed with `.` becomes a suffix match: `.example.com` matches `api.example.com` but not `example.com`.
+
+| Value | Description |
+|-------|-------------|
+| `"public"` | Every address not in any other group |
+| `"private"` | Private/RFC 1918 addresses + ULA + CGN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) |
+| `"loopback"` | Loopback addresses (`127.0.0.0/8`, `::1`); the **guest's own** loopback, not the host. See [Reaching the host](/desktop/native/networking/overview#reaching-the-host) |
+| `"link-local"` | Link-local addresses (`169.254.0.0/16`, `fe80::/10`) excluding metadata |
+| `"metadata"` | Cloud metadata endpoints (`169.254.169.254`) |
+| `"multicast"` | Multicast addresses (`224.0.0.0/4`, `ff00::/8`) |
+| `"host"` | The host machine, reached via `host.microsandbox.internal`. The right group for "let the sandbox reach my host's localhost", not `"loopback"` |
+
+## Types
+
+### NetworkConfig
+
+```go
+type NetworkConfig struct {
+    Rules                   []PolicyRule
+    DefaultEgress           PolicyAction
+    DefaultIngress          PolicyAction
+    DenyDomains             []string
+    DenyDomainSuffixes       []string
+    DNS                     *DNSConfig
+    DNSRebindProtection     *bool
+    TLS                     *TLSConfig
+    DisableStrict           bool
+    Ports                   map[uint16]uint16
+    PortBindings            []PortBinding
+    TCPAcceptQueueSize        *uint32
+    MaxInboundTCPConnections  *uint
+    IPv4Pool                string
+    IPv6Pool                string
+    NAT64Prefixes           []string
+    MaxConnections          *uint
+    MaxTCPConnections       *uint
+    MaxUDPConnections       *uint
+    RateLimiter             *NetworkRateLimiterConfig
+    SecretViolationAction   ViolationAction
+    TrustHostCAs            *bool
+    HTTP                     *HTTPConfig
+}
+```
+
+The full network stack configuration passed via [`WithNetwork`](#m-withnetwork). Most callers use the `NetworkPolicy` factories; this struct is the literal shape accepted by `WithNetwork`.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Rules</code><a className="msb-type" href="#policyrule">[]PolicyRule</a></div>
+    <div className="msb-param-desc">Ordered custom rules (first match wins)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DefaultEgress</code><a className="msb-type" href="#policyaction">PolicyAction</a></div>
+    <div className="msb-param-desc">Fall-through action for outbound when no rule matches. Defaults to <code>"deny"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DefaultIngress</code><a className="msb-type" href="#policyaction">PolicyAction</a></div>
+    <div className="msb-param-desc">Fall-through action for inbound when no rule matches. Defaults to <code>"allow"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DenyDomains</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Exact domain names to refuse DNS resolution for</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DenyDomainSuffixes</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Domain suffixes (e.g. <code>.ads</code>) to block, including the apex and any subdomain</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DNS</code><a className="msb-type" href="#dnsconfig">*DNSConfig</a></div>
+    <div className="msb-param-desc">In-VM DNS proxy settings</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DNSRebindProtection</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Legacy convenience for <code>DNS.RebindProtection</code>. When <code>DNS</code> is also set, the nested value wins</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TLS</code><a className="msb-type" href="#tlsconfig">*TLSConfig</a></div>
+    <div className="msb-param-desc">Transparent TLS interception proxy settings</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DisableStrict</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Opt out of strict hostname policy enforcement. By default, hostname allows require inspectable request authority: plain HTTP exposes <code>Host</code>; HTTPS requires TLS interception that is not bypassed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Ports</code><span className="msb-type">map[uint16]uint16</span></div>
+    <div className="msb-param-desc">Host to guest TCP port mappings bound to <code>127.0.0.1</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>PortBindings</code><a className="msb-type" href="#portbinding">[]PortBinding</a></div>
+    <div className="msb-param-desc">Host to guest mappings with explicit bind addresses</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TCPAcceptQueueSize</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Accept-queue depth for published TCP port listeners, 1 to 2147483647. <code>nil</code> keeps the default, 1,024; the host kernel caps it at its own <code>somaxconn</code> (4,096 by default on Linux, 128 on macOS)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxInboundTCPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">Active inbound TCP connection cap across published ports; <code>nil</code> uses the runtime default. See <a href="#maxinboundtcpconnections">MaxInboundTCPConnections</a>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv4Pool</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Pool used to derive per-sandbox <code>/30</code> guest subnets. Defaults to <code>172.16.0.0/12</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv6Pool</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Pool used to derive per-sandbox <code>/64</code> guest prefixes. Defaults to <code>fd42:6d73:62::/48</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>NAT64Prefixes</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">NAT64 <code>/96</code> prefixes for policy classification. Defaults to <code>64:ff9b::/96</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxTCPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">TCP connection cap; defaults to unlimited for single-tenant and 1,024 for multi-tenant; zero means unlimited</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">Deprecated TCP alias; cannot be combined with MaxTCPConnections</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MaxUDPConnections</code><span className="msb-type">*uint</span></div>
+    <div className="msb-param-desc">UDP relay session cap; defaults to unlimited for single-tenant and 1,024 for multi-tenant; zero means unlimited. At capacity, the least recently active session is evicted.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RateLimiter</code><a className="msb-type" href="#networkratelimiterconfig">*NetworkRateLimiterConfig</a></div>
+    <div className="msb-param-desc">Rate limits grouped by direction. <code>nil</code> means unlimited</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SecretViolationAction</code><a className="msb-type" href="/desktop/native/sdk/go/secrets#violationactionstring-enum">ViolationAction</a></div>
+    <div className="msb-param-desc">Sandbox-wide action when a secret is sent to a disallowed host. Per-secret overrides via <code>SecretEntry.ViolationAction</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>TrustHostCAs</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Ship the host's extra CA bundles into the guest. Opt-in for corporate MITM proxies whose gateway CA is unknown to the guest's stock bundle</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HTTP</code><span className="msb-type">*HTTPConfig</span></div>
+    <div className="msb-param-desc">HTTP denial responses. See <a href="#http">HTTP</a>.</div>
+  </div>
+</div>
+
+Connection limits use pointers to distinguish an omitted value from explicit zero. `MaxConnections` and `MaxTCPConnections` cannot both be specified, even with the same value. Either TCP spelling can be combined with `MaxUDPConnections`.
+
+For dedicated snapshot restore, use `WithRestoreMaxTCPConnections` and `WithRestoreMaxUDPConnections`, or the corresponding fields in `RestoreConfig`.
+
+`WithRestoreMaxConnections` and `RestoreConfig.MaxConnections` remain deprecated TCP aliases with the same duplicate-alias restriction. These limits are destination resource overrides; `WithRestoreNetworkPolicy` accepts only policy rules and default actions.
+
+`WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
+
+`WithRestoreTCPAcceptQueueSize` (or `RestoreConfig.TCPAcceptQueueSize`) sets the accept-queue depth for the listeners a restored child publishes.
+
+Historical runtime launch contracts reject explicit UDP limits, including zero, with an upgrade-required error. See [deployment profiles](/desktop/native/networking/overview#connection-limits) for historical TCP limits and defaults.
+
+#### MaxInboundTCPConnections
+
+```go
+MaxInboundTCPConnections *uint
+```
+
+`NetworkConfig.MaxInboundTCPConnections` limits active inbound TCP connections across published ports; a pointer to zero means unlimited. `nil` uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Local; unsupported overrides fail with an upgrade-required error. For restore, use `WithRestoreMaxInboundTCPConnections`.
+
+#### HTTP
+
+```go
+HTTP *HTTPConfig
+```
+
+Omitting `HTTP` selects JSON denial responses on supporting local runtimes and the supported legacy behavior on older runtimes. When supplying `HTTPConfig`, set `DenyResponse: true` to keep responses enabled; `false` disables them. An empty format defaults to JSON, and explicit settings require runtime support. `NetworkDenyMessage` and `SecretDenyMessage` customize the respective messages. See [HTTP denial responses](/desktop/native/networking/overview#http-denial-responses).
+
+### PolicyRule
+
+```go
+type PolicyRule struct {
+    Action      PolicyAction
+    Direction   PolicyDirection
+    Destination string
+    Protocol    PolicyProtocol
+    Protocols   []PolicyProtocol
+    Port        string
+    Ports       []string
+}
+```
+
+A single firewall rule. Ingress rules carrying ICMP protocols are rejected at sandbox creation, since the host has no inbound ICMP path; use `PolicyDirectionEgress` for ICMP.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Action</code><a className="msb-type" href="#policyaction">PolicyAction</a></div>
+    <div className="msb-param-desc"><code>allow</code> or <code>deny</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Direction</code><a className="msb-type" href="#policydirection">PolicyDirection</a></div>
+    <div className="msb-param-desc">Direction this rule considers. <code>PolicyDirectionAny</code> matches in either</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Destination</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Target filter: a <a href="#destination-groups">destination group</a>, domain, domain suffix (prefixed with <code>.</code>), CIDR (<code>10.0.0.0/8</code>), exact IP, or <code>"*"</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Protocol</code><a className="msb-type" href="#policyprotocol">PolicyProtocol</a></div>
+    <div className="msb-param-desc">Legacy single-protocol field. The empty string means any. Prefer <code>Protocols</code> when matching multiple</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Protocols</code><a className="msb-type" href="#policyprotocol">[]PolicyProtocol</a></div>
+    <div className="msb-param-desc">Protocol set. Empty means any</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Port</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Single port (<code>"443"</code>) or range (<code>"8000-9000"</code>)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Ports</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Several port values at once</div>
+  </div>
+</div>
+
+### DNSConfig
+
+```go
+type DNSConfig struct {
+    RebindProtection *bool
+    Nameservers      []string
+    QueryTimeoutMs   *uint64
+}
+```
+
+In-VM DNS proxy configuration.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RebindProtection</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Block DNS responses resolving to private IPs. Defaults to <code>true</code> when unset</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nameservers</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Upstream resolvers (e.g. <code>"1.1.1.1:53"</code>). Replaces <code>/etc/resolv.conf</code> when non-empty</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>QueryTimeoutMs</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Per-DNS-query timeout in milliseconds</div>
+  </div>
+</div>
+
+### TLSConfig
+
+```go
+type TLSConfig struct {
+    Bypass                    []string
+    VerifyUpstream            *bool
+    InterceptedPorts          []uint16
+    BlockQUIC                 *bool
+    CACert                    string
+    CAKey                     string
+    UpstreamCACerts           []string
+    ScopedUpstreamCACerts     []ScopedUpstreamCACert
+    ScopedVerifyUpstream      []ScopedVerifyUpstream
+}
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "inspect",
+    m.WithImage("python:3.12"),
+    m.WithNetwork(&m.NetworkConfig{
+        TLS: &m.TLSConfig{
+            Bypass:           []string{"*.googleapis.com"},
+            InterceptedPorts: []uint16{443},
+        },
+    }),
+)
+```
+
+</Accordion>
+
+Transparent HTTPS inspection proxy configuration.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Bypass</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Domain patterns (supports <code>*.suffix</code>) to skip MITM. Use for domains with certificate pinning</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>VerifyUpstream</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Verify upstream server certificates. Defaults to <code>true</code>. Set <code>false</code> only for self-signed servers</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>InterceptedPorts</code><span className="msb-type">[]uint16</span></div>
+    <div className="msb-param-desc">TCP ports where TLS is intercepted. Defaults to <code>[443]</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>BlockQUIC</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Block QUIC on intercepted ports to force TLS fallback</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CACert</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path to a custom interception CA certificate PEM file</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CAKey</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path to a custom interception CA private key PEM file</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UpstreamCACerts</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Paths to additional CA bundles trusted for every upstream host</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ScopedUpstreamCACerts</code><a className="msb-type" href="#scopedupstreamcacert">[]ScopedUpstreamCACert</a></div>
+    <div className="msb-param-desc">Host-pattern-scoped CA bundles trusted only for matching upstream hosts</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ScopedVerifyUpstream</code><a className="msb-type" href="#scopedverifyupstream">[]ScopedVerifyUpstream</a></div>
+    <div className="msb-param-desc">Host-pattern-scoped upstream certificate verification overrides</div>
+  </div>
+</div>
+
+### ScopedUpstreamCACert
+
+```go
+type ScopedUpstreamCACert struct {
+    Pattern string
+    Path    string
+}
+```
+
+Host-scoped upstream CA bundle configuration.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Pattern</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Exact host or <code>*.suffix</code> wildcard</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">CA bundle path trusted for matching upstream hosts</div>
+  </div>
+</div>
+
+### ScopedVerifyUpstream
+
+```go
+type ScopedVerifyUpstream struct {
+    Pattern string
+    Verify  bool
+}
+```
+
+Host-scoped upstream certificate verification override.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Pattern</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Exact host or <code>*.suffix</code> wildcard</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Verify</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Whether to verify certificates for matching upstream hosts</div>
+  </div>
+</div>
+
+### NetworkRateLimiterConfig
+
+```go
+type NetworkRateLimiterConfig struct {
+    Egress  *RateLimiterConfig
+    Ingress *RateLimiterConfig
+}
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "throttled",
+    m.WithImage("python"),
+    m.WithNetwork(&m.NetworkConfig{
+        RateLimiter: &m.NetworkRateLimiterConfig{
+            Egress: &m.RateLimiterConfig{
+                Bandwidth: &m.TokenBucketConfig{Size: 1 << 20, RefillTime: time.Second, OneTimeBurst: 512 << 10},
+                Ops:       &m.TokenBucketConfig{Size: 1000, RefillTime: time.Second},
+            },
+        },
+    }),
+)
+```
+
+</Accordion>
+
+Network rate limits grouped by direction. An omitted direction is unlimited.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Egress</code><a className="msb-type" href="#ratelimiterconfig">*RateLimiterConfig</a></div>
+    <div className="msb-param-desc">Guest-to-runtime rate limiter</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Ingress</code><a className="msb-type" href="#ratelimiterconfig">*RateLimiterConfig</a></div>
+    <div className="msb-param-desc">Runtime-to-guest rate limiter</div>
+  </div>
+</div>
+
+### RateLimiterConfig
+
+```go
+type RateLimiterConfig struct {
+    Bandwidth *TokenBucketConfig
+    Ops       *TokenBucketConfig
+}
+```
+
+Rate limiter for one traffic direction. Caps bandwidth (bytes) and packet rate (frames) independently; a `nil` bucket leaves that dimension unlimited.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Bandwidth</code><a className="msb-type" href="#tokenbucketconfig">*TokenBucketConfig</a></div>
+    <div className="msb-param-desc">Byte budget; one token per byte of frame data</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Ops</code><a className="msb-type" href="#tokenbucketconfig">*TokenBucketConfig</a></div>
+    <div className="msb-param-desc">Packet budget; one token per network frame</div>
+  </div>
+</div>
+
+### TokenBucketConfig
+
+```go
+type TokenBucketConfig struct {
+    Size         uint64
+    RefillTime   time.Duration
+    OneTimeBurst uint64
+}
+```
+
+One token bucket of a rate limiter. The bucket starts full and refills continuously: `Size` tokens every `RefillTime`. The one-time burst is spent before the regular budget and never refills.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Size</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Bucket capacity in tokens: bytes for bandwidth buckets, frames for ops buckets. Must be greater than zero</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RefillTime</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Time to refill <code>Size</code> tokens. Must be at least one millisecond</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>OneTimeBurst</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Extra startup-only tokens. Optional</div>
+  </div>
+</div>
+
+### PortBinding
+
+```go
+type PortBinding struct {
+    Bind      string
+    HostPort  uint16
+    GuestPort uint16
+    Protocol  PortProtocol
+}
+```
+
+A host-to-guest port mapping with an explicit host bind address. `Protocol` defaults to TCP when empty. Use `Bind: "0.0.0.0"` to expose the published port on all IPv4 interfaces.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Bind</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host IP address to bind, such as <code>127.0.0.1</code>, <code>0.0.0.0</code>, or <code>::</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HostPort</code><span className="msb-type">uint16</span></div>
+    <div className="msb-param-desc">Port on the host</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GuestPort</code><span className="msb-type">uint16</span></div>
+    <div className="msb-param-desc">Port inside the sandbox</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Protocol</code><a className="msb-type" href="#portprotocol">PortProtocol</a></div>
+    <div className="msb-param-desc"><code>PortProtocolTCP</code> or <code>PortProtocolUDP</code>. Empty defaults to TCP</div>
+  </div>
+</div>
+
+### PortProtocol
+
+```go
+type PortProtocol string
+```
+
+Identifies the protocol for an exposed sandbox service.
+
+#### <span className="msb-hn">PortProtocolTCP</span>
+
+```go
+const PortProtocolTCP PortProtocol = "tcp"
+```
+
+TCP port mapping
+
+#### <span className="msb-hn">PortProtocolUDP</span>
+
+```go
+const PortProtocolUDP PortProtocol = "udp"
+```
+
+UDP port mapping
+
+### PolicyAction
+
+```go
+type PolicyAction string
+```
+
+The action half of a [`PolicyRule`](#policyrule).
+
+#### <span className="msb-hn">PolicyActionAllow</span>
+
+```go
+const PolicyActionAllow PolicyAction = "allow"
+```
+
+Permit the traffic
+
+#### <span className="msb-hn">PolicyActionDeny</span>
+
+```go
+const PolicyActionDeny PolicyAction = "deny"
+```
+
+Drop the traffic silently
+
+### PolicyDirection
+
+```go
+type PolicyDirection string
+```
+
+The direction half of a [`PolicyRule`](#policyrule). The Go SDK follows the Python naming (`egress`/`ingress`); the wire format carries these values.
+
+#### <span className="msb-hn">PolicyDirectionEgress</span>
+
+```go
+const PolicyDirectionEgress PolicyDirection = "egress"
+```
+
+Traffic leaving the sandbox
+
+#### <span className="msb-hn">PolicyDirectionIngress</span>
+
+```go
+const PolicyDirectionIngress PolicyDirection = "ingress"
+```
+
+Traffic entering the sandbox
+
+#### <span className="msb-hn">PolicyDirectionAny</span>
+
+```go
+const PolicyDirectionAny PolicyDirection = "any"
+```
+
+Rule applies in either direction
+
+### PolicyProtocol
+
+```go
+type PolicyProtocol string
+```
+
+The protocol half of a [`PolicyRule`](#policyrule).
+
+#### <span className="msb-hn">PolicyProtocolTCP</span>
+
+```go
+const PolicyProtocolTCP PolicyProtocol = "tcp"
+```
+
+TCP traffic
+
+#### <span className="msb-hn">PolicyProtocolUDP</span>
+
+```go
+const PolicyProtocolUDP PolicyProtocol = "udp"
+```
+
+UDP traffic
+
+#### <span className="msb-hn">PolicyProtocolICMPv4</span>
+
+```go
+const PolicyProtocolICMPv4 PolicyProtocol = "icmpv4"
+```
+
+ICMPv4 traffic (egress only)
+
+#### <span className="msb-hn">PolicyProtocolICMPv6</span>
+
+```go
+const PolicyProtocolICMPv6 PolicyProtocol = "icmpv6"
+```
+
+ICMPv6 traffic (egress only)
+
+### NetworkProfile
+
+```go
+type NetworkProfile string
+```
+
+Composable profile names accepted by [`NetworkPolicy.FromProfiles()`](#networkpolicy-fromprofiles).
+
+#### <span className="msb-hn">NetworkProfilePublic</span>
+
+```go
+const NetworkProfilePublic NetworkProfile = "public"
+```
+
+Public internet addresses
+
+#### <span className="msb-hn">NetworkProfilePrivate</span>
+
+```go
+const NetworkProfilePrivate NetworkProfile = "private"
+```
+
+Private/LAN ranges
+
+#### <span className="msb-hn">NetworkProfileHost</span>
+
+```go
+const NetworkProfileHost NetworkProfile = "host"
+```
+
+Sandbox host gateway addresses

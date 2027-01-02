@@ -1,0 +1,141 @@
+---
+title: PostgreSQL
+"og:title": Run PostgreSQL on Cloud - Microsandbox
+description: Run a persistent PostgreSQL database in a Cloud sandbox and connect over exec or SSH
+icon: "database"
+---
+
+This guide runs PostgreSQL 17 in a hosted Cloud microVM, stores the database on a sized root disk, and connects from inside the sandbox with `msb exec --remote` or from your local machine over a [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh) tunnel.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on each CLI command). Persistent named sandboxes and volumes require a [paid plan](/cloud/pricing).
+
+<Note>
+  The current `postgres:17-alpine` image contains tab characters in `DOCKER_PG_LLVM_DEPS`. Passing `-e DOCKER_PG_LLVM_DEPS=` is a temporary compatibility workaround for microsandbox's guest environment validation.
+</Note>
+
+## Run PostgreSQL
+
+<Steps>
+<Step title="Start PostgreSQL">
+
+Set a strong password in your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 24
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:POSTGRES_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create the sandbox and start PostgreSQL in the background:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name postgres-demo \
+  --cpus 1 --memory 1G --root-disk 6G \
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  -e POSTGRES_DB=examples \
+  -e DOCKER_PG_LLVM_DEPS= \
+  postgres:17-alpine
+
+msb exec --remote --no-tty postgres-demo -- \
+  sh -c 'setsid docker-entrypoint.sh postgres >/tmp/postgres.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name postgres-demo `
+  --cpus 1 --memory 1G --root-disk 6G `
+  -e "POSTGRES_PASSWORD=$env:POSTGRES_PASSWORD" `
+  -e POSTGRES_DB=examples `
+  -e DOCKER_PG_LLVM_DEPS= `
+  postgres:17-alpine
+
+msb exec --remote --no-tty postgres-demo -- `
+  sh -c 'setsid docker-entrypoint.sh postgres >/tmp/postgres.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts `docker-entrypoint.sh postgres` in its own session with output written to `/tmp/postgres.log`, so the database stays running after `msb exec --remote` exits. To keep database files independent of the sandbox lifecycle, pre-create a [Cloud named volume](/cloud/sandboxes/volumes) (`msb volume create --remote pg-data`) and mount it at `/var/lib/postgresql/data` with `-v pg-data:/var/lib/postgresql/data`.
+
+</Step>
+
+<Step title="Wait for readiness">
+
+```sh
+msb exec --remote postgres-demo -- sh -lc '
+  until pg_isready -h 127.0.0.1 -d examples -U postgres; do sleep 1; done
+'
+```
+
+</Step>
+
+<Step title="Run a query or tunnel from your machine">
+
+Run `psql` directly inside the sandbox:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -e PGPASSWORD="$POSTGRES_PASSWORD" postgres-demo -- \
+  psql -h 127.0.0.1 -U postgres -d examples \
+  -c "select current_database(), current_setting('server_version');"
+```
+
+```powershell Windows
+msb exec --remote -e "PGPASSWORD=$env:POSTGRES_PASSWORD" postgres-demo -- `
+  psql -h 127.0.0.1 -U postgres -d examples `
+  -c "select current_database(), current_setting('server_version');"
+```
+</CodeGroup>
+
+The tested image returned database `examples` and PostgreSQL `17.10`.
+
+Cloud Services forward HTTP, WebSocket, and SSE traffic, not raw PostgreSQL TCP. To connect from a local `psql` client or application on your machine, authorize your SSH public key for `postgres-demo` in the dashboard (see [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)) and forward port `5432` over SSH. Replace `<slug>` with the sandbox slug shown in the dashboard:
+
+```sh
+ssh -N -L 5432:127.0.0.1:5432 <slug>@msb.run
+```
+
+While the tunnel stays open, local clients can connect to `127.0.0.1:5432` with database `examples`, user `postgres`, and your `POSTGRES_PASSWORD`.
+
+<Warning>
+  Passing passwords in environment variables is appropriate for this demo, not for production secrets. Use [Cloud secrets](/cloud/sandboxes/secrets) for outbound API credentials and configure PostgreSQL access controls and TLS before connecting production clients.
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox and its database:
+
+```sh
+msb stop --remote postgres-demo
+msb rm --remote postgres-demo
+```
+
+Clear the password from your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset POSTGRES_PASSWORD
+```
+
+```powershell Windows
+Remove-Item Env:POSTGRES_PASSWORD
+```
+</CodeGroup>
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)
+- [Cloud volumes](/cloud/sandboxes/volumes)
+- [Cloud limitations](/cloud/limitations)

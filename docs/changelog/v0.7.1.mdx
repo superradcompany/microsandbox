@@ -4,6 +4,10 @@ sidebarTitle: "v0.7.1"
 description: "Choose how snapshots save pending disk writes, with fixes for upgrades and Node package installation."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 September 17, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.1) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.0...v0.7.1)
 
 ## Control snapshot disk writes
@@ -18,7 +22,7 @@ The new `--guest-flush` option controls whether pending filesystem writes reach 
 msb snapshot create full --from-sandbox worker --full --guest-flush required
 ```
 
-This covers root and captured owned disks. Applications must still save their own buffered data. See [Guest flushing](/sandboxes/snapshots#guest-flushing).
+This covers root and captured owned disks. Applications must still save their own buffered data. See [Guest flushing](/desktop/native/sandboxes/snapshots#guest-flushing).
 
 ## Fixes
 

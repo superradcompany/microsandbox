@@ -4,6 +4,10 @@ sidebarTitle: "v0.7.7"
 description: "Connect through HTTP proxies, inspect local storage, and control the clock in snapshot-based tests."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 October 5, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.7) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.6...v0.7.7)
 
 ## New features
@@ -14,11 +18,11 @@ October 5, 2026 · [GitHub release](https://github.com/superradcompany/microsand
 msb create alpine --name proxied --proxy http://127.0.0.1:3128
 ```
 
-See [proxy setup and limits](/networking/outbound-proxy#http-connect).
+See [proxy setup and limits](/desktop/native/networking/outbound-proxy#http-connect).
 
-**See what uses disk space.** `msb df` reports local storage usage; `msb prune --dry-run` previews unused runtime memory files that can be removed. Pruning preserves saved snapshots, sandbox disks, volumes, and images. The SDKs expose storage reporting and cleanup too. [Storage commands](/cli/storage-commands)
+**See what uses disk space.** `msb df` reports local storage usage; `msb prune --dry-run` previews unused runtime memory files that can be removed. Pruning preserves saved snapshots, sandbox disks, volumes, and images. The SDKs expose storage reporting and cleanup too. [Storage commands](/desktop/native/cli/storage-commands)
 
-**Keep a snapshot's starting time.** `--guest-clock off` stops host clock updates after boot, so full restores continue from saved time. The guest clock still advances. Available through the local CLI and Rust SDK. [Guest clock](/sandboxes/snapshots#keep-the-guest-clock)
+**Keep a snapshot's starting time.** `--guest-clock off` stops host clock updates after boot, so full restores continue from saved time. The guest clock still advances. Available through the local CLI and Rust SDK. [Guest clock](/desktop/native/sandboxes/snapshots#keep-the-guest-clock)
 
 The bundled guest kernel is updated to Linux 6.12.111. Other additions include command-tree display controls and direct file-memory mapping support (DAX) in Linux and Windows filesystem backends. macOS DAX is not included.
 

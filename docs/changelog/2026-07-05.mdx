@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 5th"
 description: "Modify existing sandboxes, inspect resize headroom, trust private TLS upstreams, load images faster, and pick up CLI, network, and SDK fixes."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.6.1](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.1) · [v0.6.2](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.2) · [v0.6.3](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.3) · [v0.6.4](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.4)
 </Tip>
@@ -14,12 +18,19 @@ description: "Modify existing sandboxes, inspect resize headroom, trust private 
 
 `msb modify` and the SDK modify APIs can update existing sandboxes without recreating them. Resize CPU and memory, update labels, set env vars or workdir for future execs, and preview the plan with `--dry-run`. Secret changes are available in the CLI and Rust SDK.
 
+Preview a CPU and memory change.
+
 ```bash
 msb modify worker --cpus 2 --memory 1G --dry-run
+```
+
+To add a secret, set `DB_URL` in the host environment first. This command changes the sandbox.
+
+```bash
 msb modify worker --secret DB_URL@db.internal.example.com
 ```
 
-See [Live Modify](/sandboxes/tuning). Also new: `msb restart`, `msb touch`, and `msb ping`.
+See [Live Modify](/desktop/native/sandboxes/tuning). Also new: `msb restart`, `msb touch`, and `msb ping`.
 
 **Inspect allocation and metrics**
 
@@ -43,7 +54,7 @@ msb create python --name agent \
   --tls-no-verify-upstream-for '*.preview.internal'
 ```
 
-See the [TLS networking guide](/networking/tls).
+See the [TLS networking guide](/desktop/native/networking/tls).
 
 **Faster `msb load` and `msb pull`**
 

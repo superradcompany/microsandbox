@@ -1,0 +1,189 @@
+---
+title: Quickstart
+sidebarTitle: Quickstart
+"og:title": "Quickstart: Run Your First microVM Sandbox - Microsandbox"
+description: "Install the microsandbox CLI and boot your first hardware-isolated microVM sandbox locally in minutes."
+icon: "rocket"
+---
+
+The native runtime uses your computer’s hypervisor. Check what your operating system needs before installing.
+
+- [Linux](/desktop/native/troubleshooting/linux): user access to KVM.
+- [macOS](/desktop/native/troubleshooting/macos): Mac with Apple silicon.
+- [Windows](/desktop/native/troubleshooting/windows): Windows Hypervisor Platform enabled.
+
+<span id="install-the-cli" />
+
+## Install the CLI
+
+Install the CLI to get the `msb` command and the local `libkrun` VM runtime.
+
+<CodeGroup>
+```bash macOS & Linux
+curl -fsSL https://install.microsandbox.dev | sh
+```
+
+```powershell Windows
+irm https://install.microsandbox.dev/windows | iex
+```
+</CodeGroup>
+
+Run `msb doctor` to check that the hardware VM runtime is ready. If `msb` is not on your PATH, see [CLI install](/desktop/native/cli/overview#install). See [runtime setup](/desktop/native/sdk/setup) to manage the runtime yourself, or [versions](/desktop/native/getting-started/versions) to pin a release.
+
+<span id="install-microsandbox" />
+
+## Install an SDK (optional)
+
+Add an SDK if you are calling Microsandbox from application code.
+
+<CodeGroup>
+```bash TypeScript
+npm install microsandbox
+```
+
+```bash Rust
+cargo add microsandbox
+cargo add tokio --features macros,rt-multi-thread
+```
+
+```bash Python
+pip install microsandbox
+```
+
+```bash Go
+go get github.com/superradcompany/microsandbox/sdk/go
+```
+
+```bash Ruby
+gem install microsandbox
+```
+</CodeGroup>
+
+<span id="run-your-first-sandbox" />
+
+## Run your first sandbox
+
+Boot an ephemeral Linux sandbox, run a command inside it, and remove it when finished. Use `MSB_BACKEND=local` if you have a Cloud profile configured as default.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.builder("hello")
+    .image("python")
+    .memory(512)
+    .ephemeral(true)
+    .create();
+
+try {
+    const output = await sb.exec("python", ["-c", "print('Hello from Linux!')"]);
+    console.log(output.stdout().trimEnd());
+} finally {
+    await sb.stop();
+}
+```
+
+```rust Rust
+use std::error::Error;
+
+use microsandbox::Sandbox;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let sb = Sandbox::builder("hello")
+        .image("python")
+        .memory(512)
+        .ephemeral(true)
+        .create()
+        .await?;
+
+    let output = sb.exec("python", ["-c", "print('Hello from Linux!')"]).await?;
+    print!("{}", output.stdout()?);
+
+    sb.stop().await?;
+    Ok(())
+}
+```
+
+```python Python
+import asyncio
+from microsandbox import Sandbox
+
+async def main():
+    sb = await Sandbox.create(
+        "hello",
+        image="python",
+        memory=512,
+        ephemeral=True,
+    )
+
+    try:
+        output = await sb.exec("python", ["-c", "print('Hello from Linux!')"])
+        print(output.stdout_text, end="")
+    finally:
+        await sb.stop()
+
+asyncio.run(main())
+```
+
+```go Go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+func main() {
+    if err := run(context.Background()); err != nil {
+        log.Fatal(err)
+    }
+}
+
+func run(ctx context.Context) error {
+    sb, err := m.CreateSandbox(ctx, "hello",
+        m.WithImage("python"),
+        m.WithMemory(512),
+        m.WithEphemeral(true),
+    )
+    if err != nil {
+        return err
+    }
+    defer func() {
+        _ = sb.Stop(ctx)
+    }()
+
+    output, err := sb.Exec(ctx, "python", []string{"-c", "print('Hello from Linux!')"})
+    if err != nil {
+        return err
+    }
+    fmt.Print(output.Stdout())
+    return nil
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+Microsandbox::Sandbox.with("hello", image: "python", memory: 512, ephemeral: true) do |sandbox|
+  output = sandbox.exec("python", ["-c", "print('Hello from Linux!')"])
+  puts output.stdout
+end
+```
+
+```bash CLI
+msb run --local python -- python3 -c "print('Hello from Linux!')"
+```
+</CodeGroup>
+
+The first run downloads the image. The command executes inside the isolated Linux VM and prints `Hello from Linux!`, even on macOS or Windows. Because the sandbox is ephemeral, stopping it also removes its disk.
+
+## Next steps
+
+- [Commands](/desktop/native/sandboxes/commands): run commands, stream output, and attach terminals.
+- [Filesystem](/desktop/native/sandboxes/filesystem): read, write, and copy files.
+- [Snapshots](/desktop/native/sandboxes/snapshots): save and restore disk or full checkpoints.
+- [SDK reference](/desktop/native/sdk/overview#reference): look up methods for your language.

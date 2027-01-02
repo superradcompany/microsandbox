@@ -1,0 +1,544 @@
+---
+title: Global configuration
+"og:title": Global configuration reference - Microsandbox
+description: Configure shared CLI and SDK defaults in config.json.
+icon: "gear"
+---
+
+For choosing between global configuration, Sandboxfile YAML, CLI flags, and SDK options, see [Configuration](/desktop/native/operations/configuration).
+
+Microsandbox reads user configuration from `~/.microsandbox/config.json` (or `MSB_CONFIG_PATH`). Every field is optional; a missing file or `{}` adds no user overrides.
+
+## Reference example
+
+Set only what you want to override. For example, default new sandboxes to 2 vCPUs and 1 GiB of memory:
+
+<CodeGroup>
+```json JSON
+{
+  "sandbox_defaults": {
+    "cpus": 2,
+    "memory_mib": 1024
+  }
+}
+```
+</CodeGroup>
+
+<Accordion title="Relative path resolution">
+
+Relative host paths in this file (`home`, `paths.*`, `registries.ca_certs`) resolve against the config file's directory, not your current working directory. Guest paths like `sandbox_defaults.workdir` are unaffected.
+
+</Accordion>
+
+<Accordion title="Full example">
+<CodeGroup>
+```json JSON
+{
+  "home": "/custom/path/.microsandbox",
+  "log_level": "info",
+  "deployment_profile": "multi-tenant",
+  "database": {
+    "url": "sqlite:///tmp/msb.db",
+    "max_connections": 10,
+    "connect_timeout_secs": 30,
+    "busy_timeout_secs": 30
+  },
+  "paths": {
+    "msb": "/usr/local/bin/msb",
+    "libkrunfw": "/usr/local/lib/libkrunfw.so",
+    "agentd": "/usr/local/libexec/microsandbox/agentd",
+    "cache": "/mnt/fast/msb-cache",
+    "sandboxes": null,
+    "volumes": null,
+    "snapshots": null,
+    "logs": null,
+    "secrets": null
+  },
+  "sandbox_defaults": {
+    "cpus": 2,
+    "memory_mib": 1024,
+    "cpu_placement": "auto",
+    "placement_profile": "latency",
+    "thp": "madvise",
+    "oci": {
+      "root_disk": {
+        "kind": "flat",
+        "size_mib": 8192,
+        "clone": "auto"
+      }
+    },
+    "shell": "/bin/bash",
+    "workdir": "/app"
+  },
+  "runtime": {
+    "placement_profiles": {
+      "latency": {
+        "numa": { "mode": "prefer_single" },
+        "memory": { "mode": "follow_cpu" }
+      }
+    },
+    "block_writeback": {
+      "mode": "auto"
+    }
+  },
+  "registries": {
+    "ca_certs": "/path/to/corporate-ca.pem",
+    "hosts": {
+      "ghcr.io": {
+        "auth": {
+          "username": "octocat",
+          "store": "keyring"
+        }
+      },
+      "registry.example.com": {
+        "insecure": true,
+        "auth": {
+          "username": "deploy",
+          "password_env": "REGISTRY_TOKEN"
+        }
+      },
+      "docker.io": {
+        "auth": {
+          "username": "user",
+          "secret_name": "dockerhub-token"
+        }
+      }
+    }
+  },
+  "ssh": {
+    "inactivity_timeout_secs": 600
+  },
+  "metrics": {
+    "capacity": 4096
+  },
+  "snapshots": {
+    "max_filesystem_state_mib": 4
+  },
+  "active_profile": "local",
+  "profiles": {
+    "local": {
+      "kind": "local"
+    }
+  }
+}
+```
+</CodeGroup>
+</Accordion>
+
+<Accordion title="Schema version">
+
+Newly saved files include `"version": 1`. An omitted version defaults to `1`; unsupported versions are rejected. See [GlobalConfigPatch](/desktop/native/sdk/rust/configuration#globalconfigpatch) for programmatic updates.
+
+</Accordion>
+
+## Managed configuration
+
+Administrators can enforce these same fields via a protected `managed.json` file (`{ "version": 1, "overrides": { ... } }`). Managed values override user settings and CLI/SDK flags. See [Managed deployment](/enterprise/managed-configuration).
+
+## Top-level fields
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `home` | `~/.microsandbox` | Root directory for all microsandbox data |
+| `log_level` | `null` (silent) | Sandbox process log level: `error`, `warn`, `info`, `debug`, `trace` |
+| `deployment_profile` | `null` | Host isolation floor: `single-tenant` or `multi-tenant` |
+| `database` | [reference](#database) | Database connection settings |
+| `paths` | [reference](#paths) | Path overrides for binaries and data directories |
+| `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes |
+| `runtime` | [reference](#runtime) | Host runtime safety, staging, placement, and writeback policies |
+| `supervisor` | [reference](#supervisor) | Local supervisor and Linux jailer settings in `v0.9.0-rc.2` |
+| `registries` | [reference](#registries) | Container registry auth and CA certificates |
+| `ssh` | [reference](#ssh) | Host-side SSH session defaults |
+| `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
+| `events` | [reference](#events) | Local sandbox event journal retention |
+| `snapshots` | [reference](#snapshots) | Snapshot state limits and copy behavior |
+| `dns` | [reference](#dns) | Multi-tenant DNS resolvers |
+| `network` | [reference](#network) | Host-owned TCP relay settings |
+| `secrets` | [reference](#secrets) | Host-owned secret-store settings |
+| `active_profile` | `null` | Default [profile](#profiles) name |
+| `allowed_backends` | `null` | Permitted backends (e.g. `["local"]`); `null` allows any, `[]` is invalid |
+| `profiles` | [reference](#profiles) | Named [profiles](#profiles) |
+
+## `deployment_profile`
+
+Enforce one isolation policy across every sandbox on this host:
+
+<CodeGroup>
+```json JSON
+{
+  "deployment_profile": "multi-tenant"
+}
+```
+</CodeGroup>
+
+- `single-tenant` (default when omitted) preserves each sandbox's requested network settings.
+- `multi-tenant` enforces host-runtime isolation defaults (strict host files, patch staging, copied snapshot files, and operator DNS) on create and restart; per-sandbox flags cannot weaken it.
+- Programmatic [backend overrides](/desktop/native/sdk/rust/configuration#deployment_profile) take precedence over the user file.
+
+## `database`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `url` | `null` | Database URL; defaults to SQLite under `home` |
+| `max_connections` | `5` | Maximum size of the database read pool. Must be at least `1`. |
+| `connect_timeout_secs` | `30` | Connection acquisition timeout |
+| `busy_timeout_secs` | `5` | SQLite write-lock wait timeout |
+
+## `paths`
+
+All path fields are optional and resolve relative to `home` when unset. Runtime pairs resolve in order: environment overrides, SDK-provided paths, this file, then under `home` (never `PATH`). On Windows, `home` defaults to `%USERPROFILE%\.microsandbox` and JSON paths accept forward slashes or escaped backslashes.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `msb` | `{home}/bin/msb` | `msb` binary (pair with matching `libkrunfw`; incomplete pairs fail closed) |
+| `libkrunfw` | `{home}/lib/libkrunfw` | Matching `libkrunfw` shared library (`.so`, `.dylib`, `.dll`) |
+| `agentd` | embedded | Guest agent binary; required only for custom builds without `embed-binaries` (`MSB_AGENTD_PATH` takes precedence) |
+| `cache` | `{home}/cache` | Image layer cache |
+| `sandboxes` | `{home}/sandboxes` | Per-sandbox state |
+| `volumes` | `{home}/volumes` | Named volumes |
+| `snapshots` | `{home}/snapshots` | Snapshot artifacts |
+| `logs` | `{home}/logs` | Sandbox logs |
+| `secrets` | `{home}/secrets` | Secrets (`secrets/registries/` for registry tokens) |
+
+<span id="rust-sdk-path-helpers" />
+
+Path settings are captured when constructing a local backend. For programmatic access, see [Runtime paths](/desktop/native/sdk/rust/configuration#runtime-paths).
+
+## `ssh`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `inactivity_timeout_secs` | `600` | Disconnect idle host-side SSH sessions after N seconds (`0` disables) |
+
+Applies to `msb ssh`, `msb ssh serve`, and SDK SSH sessions. Separate from sandbox `idle_timeout` (disconnecting SSH does not stop the sandbox). Explicit CLI/SDK flags override this file; managed values override both.
+
+## `sandbox_defaults`
+
+Defaults applied to new sandboxes unless overridden per sandbox. See [Performance](/desktop/native/sandboxes/optimization) for tuning guidance.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `cpus` | `1` | Default vCPUs |
+| `memory_mib` | `512` | Default guest memory in MiB |
+| `cpu_placement` | `"inherit"` | Host vCPU placement: `inherit`, `auto`, `spread`, or `compact` |
+| `placement_profile` | `null` | Named entry in `runtime.placement_profiles` |
+| `nested_virt` | `false` | Enable nested virtualization (requires host support and guest KVM) |
+| `thp` | `"madvise"` | Guest transparent huge-page policy: `always`, `madvise`, or `never` |
+| `oci` | [reference](#sandbox_defaults-oci) | Root disk defaults for OCI images |
+| `shell` | `"/bin/sh"` | Default shell for `shell()` and scripts |
+| `workdir` | `null` | Default working directory inside the guest |
+| `outbound_proxy` | `null` | Default outbound HTTP CONNECT, SOCKS4, or SOCKS5 proxy |
+| `metrics_sample_interval_ms` | `1000` | Metrics sampling interval in ms (`0` disables) |
+| `disable_metrics_sample` | `false` | Force-disable metrics sampling |
+
+<Accordion title="Precedence and explicit clears">
+
+Resolution order: built-in defaults < image defaults < `config.json` < CLI/SDK flags < managed overrides. Changes apply to new CLI invocations or new backend handles and never rewrite existing sandboxes.
+
+For `workdir`, omitting inherits the lower layer while explicit `null` clears it (including image `WORKDIR`).
+
+</Accordion>
+
+<Accordion title="Default outbound proxy example">
+
+`outbound_proxy` accepts `protocol` (`http_connect`, `socks4`, `socks5`), `address` (`IP:port`), and optional `credentials` (env-var password only) or `user_id` (SOCKS4):
+
+```json
+{
+  "sandbox_defaults": {
+    "outbound_proxy": {
+      "protocol": "http_connect",
+      "address": "127.0.0.1:3128",
+      "credentials": {
+        "username": "sandbox",
+        "password": { "kind": "env", "var": "PROXY_PASSWORD" }
+      }
+    }
+  }
+}
+```
+
+A managed `outbound_proxy` replaces per-sandbox proxy flags; managed `null` clears them. Proxy defaults do not enable disabled networking or route host image downloads.
+
+</Accordion>
+
+### `sandbox_defaults.oci`
+
+Root-disk defaults for OCI-backed sandboxes.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `root_disk` | `null` | Default OCI root layout: `managed`, `tmpfs`, or `flat` (`null` keeps managed layered root) |
+| `upper_size_mib` | `null` | Deprecated shorthand for managed root size (defaults to `4096` MiB when both are unset) |
+
+- `root_disk` and `upper_size_mib` are mutually exclusive; `disk-image` defaults are rejected so sandboxes cannot share one writable disk.
+- For `flat`, use `clone: "auto"` to attempt a reflink and fall back to a sparse copy (or `"reflink"` to fail when unsupported). `msb pull` and `msb load` materialize the configured layout unless overridden with `--materialize layered|flat|all`.
+
+## `runtime`
+
+Host-side file safety, patch staging, CPU/NUMA topology, and buffered disk writeback policies.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `strict_host_files` | `false` | Reject symlinks and `..` when opening sandbox logs and disk-image locks (Unix only; auto-enabled in `multi-tenant`) |
+| `patches` | `{ "stage": false }` | Stage host-copy patches before applying, rejecting symlinks/special files and enforcing size/entry caps (Unix only; auto-enabled in `multi-tenant`) |
+| `placement_profiles` | `{}` | Named host CPU and NUMA placement profiles selectable by sandboxes |
+| `block_writeback` | `{ "mode": "auto" }` | Linux host writeback bounds and fair-share dirty-credit pooling (no-op on other hosts when `auto`) |
+
+### `runtime.strict_host_files`
+
+When enabled on Unix, the SDK rejects symlinks and `..` when opening sandbox logs (`exec.log`, `runtime.log`, `kernel.log`) and launch locks on disk images, writable OCI roots, disk mounts, and disk volumes. Paths under `home` are anchored at `home` so OS symlinks above it (such as `/var` on macOS) stay valid.
+
+### `runtime.patches`
+
+When `stage` is `true`, host-copy patches are copied into a staging area before applying, rejecting special files and any symlink in a source path (including `/tmp`, `/var`, `/etc` on macOS).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `stage` | `false` | Enable patch staging and source validation |
+| `max_bytes` | `67108864` (64 MiB) | Maximum total staged bytes per batch (`null` disables) |
+| `max_entries` | `4096` | Maximum staged entries per batch (`null` disables) |
+| `max_depth` | `32` | Maximum directory nesting depth (`null` disables) |
+| `max_concurrent_batches` | `2` | Maximum concurrent staging batches per backend (`null` disables) |
+
+### `runtime.placement_profiles`
+
+Define reusable host topology policies once and select them by name via `placement_profile`.
+
+- `numa.mode`: `prefer_single` (falls back to inherited NUMA if one node cannot fit), `strict_single` (fails if one node cannot fit), or `inherit`.
+- `memory.mode`: `follow_cpu` (requires [managed CPU placement](/desktop/native/sandboxes/optimization#policies)) or `inherit`.
+
+<Accordion title="OS behavior and fallbacks">
+
+- **Linux:** `prefer_single` prefers the selected node and allows spill under pressure; `strict_single` requires node binding.
+- **Windows:** Non-strict profiles keep inherited memory placement; `strict_single` requests preferred-node allocation based on boot-time availability.
+- **macOS:** Non-strict profiles inherit OS scheduling because macOS has no equivalent hard-affinity API.
+
+</Accordion>
+
+### `runtime.block_writeback`
+
+Controls Linux buffered writeback limits and cross-sandbox pressure sharing.
+
+| Field | Modes | Default | Description |
+|-------|-------|---------|-------------|
+| `mode` | all | `"auto"` | `auto` caps each disk at 1536 MiB and shares the pool under pressure; `fixed` uses an explicit cap; `off` disables bounds |
+| `per_disk_mib` | `fixed` | required | Per-disk writeback cap in MiB (minimum `128`; rejected in `auto`/`off`) |
+| `pool_mib` | `auto`, `fixed` | `null` | Aggregate dirty-credit pool override (`null` derives from physical RAM and Linux dirty-background threshold; rejected in `off`) |
+
+<CodeGroup>
+```json JSON
+{
+  "runtime": {
+    "block_writeback": {
+      "mode": "fixed",
+      "per_disk_mib": 2048,
+      "pool_mib": 12288
+    }
+  }
+}
+```
+</CodeGroup>
+
+`pool_mib` is a live fair-share budget (not eagerly allocated RAM) and never rejects new sandbox creation. See [Performance](/desktop/native/sandboxes/optimization) for measurement guidance.
+
+## `supervisor`
+
+These settings apply to the local backend in Microsandbox `v0.9.0-rc.2`. See [Supervisor](/desktop/native/operations/supervisor).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Enable or disable local supervision for newly constructed CLI/SDK backends |
+| `jailer` | `null` | Optional Linux host confinement policy (`linux-jail-v1`). See [`supervisor.jailer`](#supervisor-jailer) |
+
+Set `"supervisor": {"enabled": false}` to disable local supervision for newly constructed CLI/SDK backends. `MSB_SUPERVISOR_ENABLED=true|false` overrides the user file and programmatic defaults, while administrator-managed `supervisor.enabled` takes precedence over the environment. Existing supervised sandbox ownership is preserved; see [Disable supervision globally](/desktop/native/operations/supervisor#disable-supervision-globally).
+
+### `supervisor.jailer`
+
+Configures host prerequisites and resource guardrails for `--isolation-profile linux-jail-v1` on Linux. Omitting this object keeps ordinary supervised mode (`none`) working while refusing `linux-jail-v1` requests. See the [Jailer guide](/desktop/native/operations/jailer).
+
+<CodeGroup>
+```json JSON
+{
+  "supervisor": {
+    "enabled": true,
+    "jailer": {
+      "cgroup_parent": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/msb-supervisor.service/jails",
+      "bundle_directory": "/home/ubuntu/.microsandbox/verity-bundles",
+      "memory_overhead_mib": 768,
+      "limits": {
+        "runtime_scratch_mib": { "min": 16, "default": 96, "max": 256 },
+        "max_tasks": { "min": 32, "default": 256, "max": 512 },
+        "max_open_files": { "min": 1024, "default": 4096, "max": 8192 }
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `cgroup_parent` | Yes | Owner-controlled, delegated cgroup v2 directory with `memory` and `pids` enabled in `cgroup.subtree_control` (plus `cpu`/`io` if those limits are configured) |
+| `bundle_directory` | No | Directory on an `fs-verity`-capable filesystem for immutable launcher bundles. Defaults to `{home}/bundles/jailer` |
+| `executable` | No | Explicit path to the matching `msb-jailer` executable (`msb-jail-runtime` must live beside it). Defaults to the sibling of `paths.msb` |
+| `memory_overhead_mib` | Yes | Host memory allowance (MiB) added above each sandbox's `max_memory_mib` to compute its cgroup `memory.max` |
+| `limits.runtime_scratch_mib` | Yes | `{ min?, default, max }` capacity in MiB for each jailed runtime's private writable `/tmp` mount (floor `1`) |
+| `limits.max_tasks` | Yes | `{ min?, default, max }` process/thread limit inside each run's cgroup (`pids.max`, floor `1`) |
+| `limits.max_open_files` | Yes | `{ min?, default, max }` per-process `RLIMIT_NOFILE` limit (floor `1024`; `max` cannot exceed the supervisor's inherited `RLIMIT_NOFILE`) |
+| `limits.cpu_quota_millicores` | No | Optional `{ min?, default, max }` host CPU quota in thousandths of a CPU (`1000` = 1 core) |
+| `limits.cpu_weight` | No | Optional `{ min?, default, max }` relative cgroup v2 CPU weight (`1..=10000`) |
+| `limits.disk_read_bytes_per_sec` | No | Optional `{ min?, default?, max }` cgroup v2 disk read bandwidth cap in bytes/sec |
+| `limits.disk_read_iops` | No | Optional `{ min?, default?, max }` cgroup v2 disk read IOPS cap |
+
+## `registries`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `ca_certs` | `null` | PEM file of additional CA roots trusted for registry pulls |
+| `hosts` | `{}` | Per-registry TLS and auth settings keyed by hostname |
+
+### `registries.hosts`
+
+Each host entry accepts `insecure` (`true` for plain HTTP) and an optional `auth` object (`username` plus **one** of `store: "keyring"`, `password_env`, or `secret_name`).
+
+<CodeGroup>
+```json JSON
+{
+  "registries": {
+    "hosts": {
+      "ghcr.io": {
+        "auth": { "username": "octocat", "store": "keyring" }
+      },
+      "localhost:5050": {
+        "insecure": true,
+        "auth": { "username": "dev", "password_env": "LOCAL_REGISTRY_TOKEN" }
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Auth field | Required | Description |
+|------------|----------|-------------|
+| `username` | Yes | Registry username |
+| `store` | One of 3 | OS credential store (`"keyring"`) |
+| `password_env` | One of 3 | Host environment variable holding the password/token |
+| `secret_name` | One of 3 | Single owner-private filename (no path separators or symlinks, mode `0600` on Unix) under `{home}/secrets/registries/` |
+
+### Auth resolution order
+
+Without a managed `auth` override, local pulls check credentials in this order:
+
+1. Explicit SDK auth on the sandbox builder
+2. OS keyring (`msb registry login`)
+3. `registries.hosts.<host>.auth` in `config.json`
+4. `~/.docker/config.json` credential helpers
+5. Anonymous
+
+<Accordion title="Managed registry overrides">
+
+Managed host entries merge per field: `insecure: false` enforces TLS while keeping user credentials; omitted `auth` keeps normal lookup; `auth: null` forces anonymous access; a managed `auth` replaces all other credentials. Managed `ca_certs` replaces user/call certificates (`null` clears them).
+
+</Accordion>
+
+## `metrics`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `capacity` | `0` | Shared-memory metrics registry slots (`0` uses built-in default; stop all sandboxes for this home before changing) |
+
+## `events`
+
+These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS. Set `sandbox_defaults.events.record` to choose which events to record; see [Network policy events](/desktop/native/sandboxes/events#network-policy-events).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `max_age` | `"7d"` | Maximum age of the newest entry in a closed file. Accepts duration strings such as `"12h"`. |
+| `max_bytes` | `1073741824` (1 GiB) | Total budget in bytes for retained files, metadata, and the space reserved for open files. Minimum `131072` (128 KiB). |
+
+```json
+{
+  "events": {
+    "max_age": "7d",
+    "max_bytes": 1073741824
+  }
+}
+```
+
+Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-journal-retention) to enforce either setting.
+
+## `snapshots`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `max_filesystem_state_mib` | `4` | Max saved filesystem state per device in a full snapshot (`1` to `4095` MiB) |
+| `copy_files` | `false` | Copy snapshot/restored files onto separate inodes instead of hardlinking (auto-enabled in `multi-tenant`) |
+
+- Changing `max_filesystem_state_mib` takes effect on host admission immediately; restart running sandboxes to update their capture budget. Only raise it for snapshots you trust.
+- `copy_files` increases storage use and copy time in exchange for inode isolation (copies preserve sparse extents and may use reflinks; existing artifacts keep their hardlinks).
+
+## `dns`
+
+Operator DNS resolvers used in `multi-tenant` mode (queried on port 53; ignored in `single-tenant` mode):
+
+```json
+{
+  "deployment_profile": "multi-tenant",
+  "dns": {
+    "nameservers": ["9.9.9.9", "149.112.112.112"]
+  }
+}
+```
+
+Choose resolvers that cannot answer private infrastructure names. Omitting `dns.nameservers` defaults to `1.1.1.1` and `1.0.0.1`. Restart multi-tenant sandboxes after changing the list.
+
+## `network`
+
+By default, guest-facing TCP relays send short segments without waiting for an ACK of earlier data when the TCP window permits, avoiding delayed-ACK stalls. To re-enable Nagle batching for new sandbox starts, set `network.tcp.nagle` in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+```json
+{
+  "network": {
+    "tcp": {
+      "nagle": true
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime supporting `tcp_nagle` when set to `true`. |
+
+Restart running sandboxes after changing this setting so new networks pick it up.
+
+## `secrets`
+
+By default, microsandbox stores host secrets in the OS credential store (`keyring`). On headless Linux or CI hosts without a keyring daemon, configure the owner-private file backend in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+```json
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `store` | `null` (`"keyring"`) | Default host secret-store backend: `"keyring"` (OS credential store) or `"file"` (owner-private files under `<home>/secrets/` with `0700` directories, `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal) |
+
+Precedence from highest to lowest: `managed.json` overrides, `MSB_SECRET_STORE`, programmatic backend overrides, `config.json`, and the built-in `keyring` default. Inspect the active store with `msb secret status` or `msb doctor`; see [Secret commands](/desktop/native/cli/secret-commands).
+
+## `profiles`
+
+Select a named local profile with `active_profile`:
+
+```json
+{
+  "active_profile": "work",
+  "profiles": { "work": { "kind": "local" } }
+}
+```

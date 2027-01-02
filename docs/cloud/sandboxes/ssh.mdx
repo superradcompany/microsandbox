@@ -1,0 +1,121 @@
+---
+title: SSH
+sidebarTitle: SSH
+"og:title": SSH into Cloud sandboxes - Microsandbox
+description: "Connect to running Cloud sandboxes from the CLI, SDKs, or OpenSSH."
+icon: "computer"
+---
+
+Use [a named sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) and [select Cloud](/cloud/overview#switch-to-cloud) in your terminal.
+
+```bash
+msb ssh workshop
+```
+
+Type `exit` to close the session. The sandbox keeps running.
+
+## Run a command over native SSH
+
+You can run commands over an in-process native SSH session without opening a TCP listener or requiring a local `ssh` binary.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().get("workshop");
+const client = await sb.ssh().openClient();
+try {
+  const out = await client.exec("uname -a");
+  console.log(out.stdout.toString("utf8").trimEnd());
+} finally {
+  await client.close();
+}
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::remote()?.get("workshop").await?;
+let client = sb.ssh().connect().await?;
+let out = client.exec("uname -a").await?;
+print!("{}", String::from_utf8_lossy(&out.stdout));
+client.close().await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sb = await Sandbox.remote().get("workshop")
+client = await sb.ssh().open_client()
+try:
+    out = await client.exec("uname -a")
+    print(out.stdout_text, end="")
+finally:
+    await client.close()
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Get(ctx, "workshop")
+if err != nil {
+    return err
+}
+client, err := sb.SSH().OpenClient(ctx)
+if err != nil {
+    return err
+}
+defer client.Close(ctx)
+
+out, err := client.Exec(ctx, "uname -a")
+if err != nil {
+    return err
+}
+fmt.Print(string(out.Stdout))
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.get("workshop")
+out = sb.ssh_exec("uname -a")
+puts out["stdout"]
+```
+
+```bash CLI
+msb ssh --remote workshop -- uname -a
+```
+</CodeGroup>
+
+Stop the sandbox with `msb stop --remote workshop` when you finish.
+
+## Hosted SSH
+
+Use the SSH gateway at `msb.run` to connect with OpenSSH.
+
+1. Start the sandbox in the dashboard.
+2. Open its **SSH Keys** tab and add your public key, such as the contents of `~/.ssh/id_ed25519.pub`. Keep the private key on your machine.
+3. Copy the SSH command from the sandbox's details and run it. Use the sandbox slug shown in the command.
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with your sandbox slug. The session uses the image's configured user by default. To select a user, append it to the slug, for example `devbox+app@msb.run`.
+
+Use a sandbox key for access to just that sandbox. Admins and owners can add keys for the whole organization in [SSH Keys](https://dashboard.microsandbox.dev/ssh-keys). Remove a key from the place it was added to revoke future sign-ins with it.
+
+## Inactivity timeout
+
+Native SSH sessions disconnect after 10 minutes without traffic by default. Input or output resets that timer. To set a different timeout for one session, use `msb ssh workshop --inactivity-timeout 30m`. Closing the SSH connection leaves the sandbox running.
+
+## Reference
+
+- **SSH SDKs**: [TypeScript](/cloud/sdk/typescript/ssh) · [Rust](/cloud/sdk/rust/ssh) · [Python](/cloud/sdk/python/ssh) · [Go](/cloud/sdk/go/ssh) · [Ruby](/cloud/sdk/ruby/ssh)

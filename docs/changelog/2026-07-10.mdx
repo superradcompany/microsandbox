@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 10th"
 description: "Structured root disk for OCI sandboxes, default symlink protection on mount roots, secret modify across every SDK, offline OCI upper growth, cleaner guest shutdown, and a batch of snapshot, filesystem, and lifecycle fixes."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.6.6](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.6)
 </Tip>
@@ -25,7 +29,7 @@ msb run python --root-disk tmpfs:2G
 msb run python --root-disk ./scratch.qcow2:format=qcow2,fstype=ext4
 ```
 
-`msb modify --root-disk` keeps grow-only semantics for managed disks, allows any direction for tmpfs, and rejects sizing on user disk images. All four SDKs expose the new surface with builders and deprecated aliases mapping to the managed kind. See the [Live Modify guide](/sandboxes/tuning).
+`msb modify --root-disk` keeps grow-only semantics for managed disks, allows any direction for tmpfs, and rejects sizing on user disk images. All four SDKs expose the new surface with builders and deprecated aliases mapping to the managed kind. See the [Live Modify guide](/desktop/native/sandboxes/tuning).
 
 **Default symlink protection on mount roots**
 
@@ -39,11 +43,11 @@ msb run alpine -v /vol/tenant-a/work:/mnt -- ls /mnt
 msb run alpine -v /vol/tenant-a/link:/mnt:follow-root-symlinks -- ls /mnt
 ```
 
-Relative bind paths keep working. A one-time migration rewrites persisted bind rootfs configs to the new object shape. See the [volumes guide](/sandboxes/volumes).
+Relative bind paths keep working. A one-time migration rewrites persisted bind rootfs configs to the new object shape. See the [volumes guide](/desktop/native/sandboxes/volumes).
 
 **Secret modify parity across every SDK**
 
-Rotating and removing secrets on a live sandbox is now available in the TypeScript, Python, and Go SDKs, matching what the Rust SDK and `msb modify --secret` already offered. Each SDK's modify options accept a declarative `secrets` map with `env` / `value` / `store` sources, an optional placeholder, and allowed hosts, plus `secretsRemove` for removals. Raw secret values never appear in plans, errors, or test output. See [Secrets](/sandboxes/secrets).
+Rotating and removing secrets on a live sandbox is now available in the TypeScript, Python, and Go SDKs, matching what the Rust SDK and `msb modify --secret` already offered. Each SDK's modify options accept a declarative `secrets` map with `env` / `value` / `store` sources, an optional placeholder, and allowed hosts, plus `secretsRemove` for removals. Raw secret values never appear in plans, errors, or test output. See [Secrets](/desktop/native/sandboxes/secrets).
 
 **Offline OCI upper growth**
 
@@ -55,12 +59,12 @@ Rotating and removing secrets on a live sandbox is now available in the TypeScri
 
 **`update`, `upgrade`, and `downgrade` at the top level**
 
-`msb update`, `msb upgrade`, and `msb downgrade` are now top-level aliases for the existing `msb self update` and `msb self downgrade` flows. They match the shorter commands you already reach for from other package managers. See the [CLI overview](/cli/overview).
+`msb update`, `msb upgrade`, and `msb downgrade` are now top-level aliases for the existing `msb self update` and `msb self downgrade` flows. They match the shorter commands you already reach for from other package managers. See the [CLI overview](/desktop/native/cli/overview).
 
 **Other features**
 
 - **Live control over a named pipe on Windows.** The host runtime now serves its live control channel through a Windows named pipe on Windows hosts, so live-attach, `msb exec`, and lifecycle calls work on Windows the same way they do on Unix sockets elsewhere.
-- **Sparse tar entries for snapshot exports.** `msb snapshot save` now stores files that contain runs of zeros as GNU sparse tar entries, so exported archives of sandboxes with large sparse files are meaningfully smaller and faster to write. Standard `tar` reads them back transparently. See [Snapshots](/sandboxes/snapshots).
+- **Sparse tar entries for snapshot exports.** `msb snapshot save` now stores files that contain runs of zeros as GNU sparse tar entries, so exported archives of sandboxes with large sparse files are meaningfully smaller and faster to write. Standard `tar` reads them back transparently. See [Snapshots](/desktop/native/sandboxes/snapshots).
 
 ## Bug fixes
 

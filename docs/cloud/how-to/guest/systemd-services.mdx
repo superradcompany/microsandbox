@@ -1,0 +1,106 @@
+---
+title: Run services with systemd
+sidebarTitle: systemd
+"og:title": Run services with systemd on Cloud - Microsandbox
+description: Start Debian with systemd as PID 1 on Cloud, check system units, and run Nginx.
+icon: "gear"
+---
+
+Use this setup when your application manages services with `systemctl`. The `--init auto` flag starts the image's init system as PID 1 instead of running the microsandbox agent as PID 1.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on each CLI command).
+
+## Use systemd
+
+<Steps>
+<Step title="Start Debian">
+
+Run a temporary Cloud sandbox with `systemd` enabled and open an interactive shell:
+
+<CodeGroup>
+```bash macOS & Linux
+msb run --remote ghcr.io/superradcompany/debian-systemd:12 \
+  --cpus 2 --memory 2G \
+  --init auto \
+  -- bash
+```
+
+```powershell Windows
+msb run --remote ghcr.io/superradcompany/debian-systemd:12 `
+  --cpus 2 --memory 2G `
+  --init auto `
+  -- bash
+```
+</CodeGroup>
+
+This [Debian image](https://github.com/superradcompany/guest-images) includes systemd.
+
+</Step>
+
+<Step title="Check systemd in the sandbox">
+
+In the sandbox shell, check which process has PID 1:
+
+```bash
+cat /proc/1/comm
+```
+
+If it prints `systemd`, the handoff worked. Check the system state next:
+
+```bash
+systemctl --no-pager status
+```
+
+Look for `State: running`. During boot, you may see `State: starting` or `Failed to connect to bus`. Wait a few seconds and try again. If the state is `degraded`, run `systemctl --failed` to see which units failed.
+
+<Accordion title="Example output">
+
+Your hostname and unit count may differ.
+
+```text
+● msb-654ae61e
+    State: running
+    Units: 156 loaded (incl. loaded aliases)
+     Jobs: 0 queued
+   Failed: 0 units
+```
+
+</Accordion>
+
+</Step>
+
+<Step title="Check the journal service">
+
+```bash
+systemctl --no-pager status systemd-journald
+```
+
+Look for `Active: active (running)`. The rest of that line tells you when the service started.
+
+</Step>
+
+<Step title="Start Nginx">
+
+Install Nginx and `curl`, then start and enable the Nginx unit:
+
+```bash
+apt-get update && apt-get install -y nginx curl
+systemctl enable --now nginx
+```
+
+Request the default page from inside the sandbox:
+
+```bash
+curl -fsS http://127.0.0.1/ | head -n 1
+```
+
+The first line of the default Debian Nginx page is `<!DOCTYPE html>`. To keep the sandbox running across sessions and expose Nginx over a public HTTPS URL, create a persistent named sandbox (`msb create --remote --name systemd-web --cpus 2 --memory 2G --init auto ghcr.io/superradcompany/debian-systemd:12`) and publish port `80` with a [Cloud Service](/cloud/sandboxes/services).
+
+</Step>
+</Steps>
+
+## Notes
+
+- **Image choice:** Check that the image includes the init system you want to run. Minimal images such as `alpine` and `python:3.13-slim` do not include systemd.
+- **Compute sizing:** Cloud pairs 2 vCPUs with at least 2 GiB of memory. Increase `--memory` if your services need more headroom.
+- **Other init systems:** Pass an absolute path to `--init` to select a specific init binary.

@@ -13,9 +13,9 @@ With a [working local installation](/enterprise/prepare-environment), connect a 
 </Frame>
 
 <Note>
-  Managed configuration can enforce registry settings and the outbound proxy. DNS, network rules, certificate trust for guests, and published ports are currently [per-sandbox settings](/cli/configuration#network), also available through the SDKs.
+  Managed configuration can enforce registry settings and the outbound proxy. DNS, network rules, certificate trust for guests, and published ports are currently [per-sandbox settings](/desktop/native/cli/configuration#network), also available through the SDKs.
 
-  An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-profiles) removes custom DNS, blocks private-network access, and disables host CA import and published ports.
+  An enforced `multi-tenant` [deployment profile](/desktop/native/networking/overview#deployment-profiles) removes custom DNS, blocks private-network access, and disables host CA import and published ports.
 </Note>
 
 ## Route sandbox traffic
@@ -46,14 +46,14 @@ For an HTTP CONNECT proxy, add this to `managed.json`, using your listener's rea
 ```
 </CodeGroup>
 
-A managed proxy replaces per-sandbox proxy settings, including SOCKS and HTTP CONNECT credentials; `null` clears them. It does not enable disabled networking or route DNS and host image downloads. Cloud creation fails while a proxy is enforced because cloud does not support outbound proxies. HTTP CONNECT and SOCKS4 carry TCP only; SOCKS5 also supports non-DNS UDP. See [proxy authentication and limits](/networking/outbound-proxy).
+A managed proxy replaces per-sandbox proxy settings, including SOCKS and HTTP CONNECT credentials; `null` clears them. It does not enable disabled networking or route DNS and host image downloads. HTTP CONNECT and SOCKS4 carry TCP only; SOCKS5 also supports non-DNS UDP. See [proxy authentication and limits](/desktop/native/networking/outbound-proxy).
 
 Use CLI and SDK releases that support the selected proxy protocol. Older releases reject the HTTP CONNECT protocol as unknown.
 
 <Accordion title="Examples: host VPNs and traffic steering">
   - **Cloudflare WARP:** enroll the host client with the administrator's **Traffic and DNS** profile. Check that [split tunnels and private DNS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/private-net/cloudflared/private-dns/) cover the required services.
   - **GlobalProtect:** with [application-based split tunneling](https://docs.paloaltonetworks.com/globalprotect/administration/globalprotect-gateways/split-tunnel-traffic-on-globalprotect-gateways/configure-a-split-tunnel-based-on-the-domain-and-application), check the host runtime executable in traffic logs. A guest command such as `curl` is not the host process opening the connection. SDK image pulls may use a different process; test TCP and UDP separately when needed.
-  - **Netskope:** confirm the client's [steering configuration](https://docs.netskope.com/en/steering-configuration). Cloud Apps, Web Traffic, and All Traffic cover different traffic; DNS inspection has separate requirements.
+  - **Netskope:** confirm the client's [steering configuration](https://docs.netskope.com/en/steering-configuration).
   - **Tailscale:** permit the service in the tailnet access policy. Routing public Internet traffic through the tailnet also requires a configured [exit node](https://tailscale.com/docs/features/exit-nodes).
 </Accordion>
 
@@ -62,7 +62,7 @@ Use CLI and SDK releases that support the selected proxy protocol. Older release
 
   **Cloudflare WARP:** for **Local proxy** mode, use `socks5` with `127.0.0.1:40000`, or the configured listener port. This mode requires MASQUE, provides HTTP filtering, and has a ten-second request limit. It does not provide the full tunnel's DNS or network filtering. See [client modes](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/modes/).
 
-  **HTTP proxies:** [Prisma Access Explicit Proxy](https://docs.paloaltonetworks.com/prisma-access/administration/prisma-access-mobile-users/mobile-users-explicit-proxy/explicit-proxy-guidelines) and [Netskope Cloud Explicit Proxy](https://docs.netskope.com/en/explicit-proxy) use HTTP(S) proxy configuration and their own authentication requirements. Their URLs cannot be used as managed SOCKS endpoints. A PAC file or browser sign-in does not automatically configure guest applications.
+Their URLs cannot be used as managed SOCKS endpoints. A PAC file or browser sign-in does not automatically configure guest applications.
 </Accordion>
 
 ## Configure corporate DNS
@@ -71,8 +71,7 @@ The sandbox's DNS forwarder runs on the host. By default, it uses host DNS. Set 
 
 Replace the two resolver addresses, service IP, and hostname below with your company's values. Cache the Alpine image first:
 
-<CodeGroup>
-```bash Shell
+```bash
 msb run alpine --pull never \
   --dns-nameserver 10.20.0.53 \
   --dns-nameserver 10.20.0.54 \
@@ -81,13 +80,12 @@ msb run alpine --pull never \
   --net-rule "allow@dns,allow@10.20.30.40" \
   -- nslookup service.corp.example
 ```
-</CodeGroup>
 
 - **Resolver failover:** servers are tried in order after a timeout or connection failure. A DNS response such as `REFUSED` or `SERVFAIL` does not trigger failover.
 - **Split DNS:** macOS supplies its primary resolver list, not per-domain VPN resolver selection. An explicit nameserver handles sandbox lookups; it does not recreate the host's split-DNS rules. Use an approved resolver that can answer the names the workload needs.
 - **DNS access:** `allow@dns` permits queries through the gateway. The service address rule permits its private DNS answer, as explained below.
 
-Nameserver settings select the default upstreams. Applications can request another resolver if network policy allows it, and DNS over HTTPS looks like ordinary HTTPS. Pair corporate DNS with destination restrictions when all lookups must follow company policy. See [DNS configuration](/networking/dns) for SDK examples and transport behavior.
+Nameserver settings select the default upstreams. Applications can request another resolver if network policy allows it, and DNS over HTTPS looks like ordinary HTTPS. Pair corporate DNS with destination restrictions when all lookups must follow company policy. See [DNS configuration](/desktop/native/networking/dns) for SDK examples and transport behavior.
 
 <Accordion title="Example: Tailscale MagicDNS">
   Use the service's full [MagicDNS name](https://tailscale.com/docs/features/magicdns). A reachable host [Quad100 resolver](https://tailscale.com/docs/reference/quad100) can be an explicit upstream; validate it for the installed client mode.
@@ -99,7 +97,7 @@ Nameserver settings select the default upstreams. Applications can request anoth
 
 Private addresses are blocked by default, including VPN ranges and synthetic addresses returned by private-access clients. Allow the approved service's actual A and AAAA addresses or required CIDRs.
 
-The example's `allow@10.20.30.40` allows that IP **on all ports** and permits its private DNS answers through rebinding protection. A domain or port-scoped rule alone does not permit private DNS answers. Keep rebinding protection enabled and use narrow address exceptions; see [network defenses](/security/network#dns-rebinding) for rule ordering.
+The example's `allow@10.20.30.40` allows that IP **on all ports** and permits its private DNS answers through rebinding protection. A domain or port-scoped rule alone does not permit private DNS answers. Keep rebinding protection enabled and use narrow address exceptions; see [network defenses](/desktop/native/security/network#dns-rebinding) for rule ordering.
 
 <Accordion title="Examples: private-access address ranges">
   - **Tailscale:** the default sandbox policy blocks tailnet addresses in `100.64.0.0/10` and IPv6 ULA space.
@@ -122,11 +120,11 @@ Deploy the company's CA through your device manager, then configure trust for th
 | --- | --- |
 | Host image pulls | Managed `registries.ca_certs`, shown below |
 | Guest HTTPS and other TLS clients | `--trust-host-cas`, which copies trusted host roots into the guest |
-| microsandbox's own TLS interception | [Upstream CA settings](/networking/tls#upstream-ca-trust) for the host-side connection |
+| microsandbox's own TLS interception | [Upstream CA settings](/desktop/native/networking/tls#upstream-ca-trust) for the host-side connection |
 
 Host CA import gives the guest **all trusted host roots**. Applications with their own trust store may need separate configuration. Keep certificate verification enabled.
 
-Enable microsandbox [TLS interception](/networking/tls) when you need HTTP inspection or [host-bound credential injection](/security/secrets). It is separate from the company's network inspection. Guest mTLS and certificate-pinned services need appropriate bypass rules; bypassed connections remain encrypted and cannot use content inspection or secret injection.
+Enable microsandbox [TLS interception](/desktop/native/networking/tls) when you need HTTP inspection or [host-bound credential injection](/desktop/native/security/secrets). It is separate from the company's network inspection. Guest mTLS and certificate-pinned services need appropriate bypass rules; bypassed connections remain encrypted and cannot use content inspection or secret injection.
 
 <Accordion title="Example: Netskope certificate inspection">
   Deploy the corporate CA to the host and enable guest trust as described above. Check the certificate issuer and [Netskope traffic events](https://docs.netskope.com/en/netskope-client-troubleshooting-guide) for an approved request to confirm inspection.
@@ -162,20 +160,19 @@ Configure image pulls separately from guest traffic. Add your registry, corporat
 
 Replace the sample host and CA path. Make the PEM bundle administrator-owned and employee-readable, and provision the token separately in the CLI or SDK process's environment.
 
-Managed host entries override only the fields they supply. Use `insecure: false` to require TLS while keeping employee credentials. Supply `auth` to enforce credentials, or `auth: null` to require anonymous access. Managed `ca_certs` replaces user and per-call custom registry certificates. See [registry configuration](/configuration#registries).
+Managed host entries override only the fields they supply. Use `insecure: false` to require TLS while keeping employee credentials. Supply `auth` to enforce credentials, or `auth: null` to require anonymous access. Managed `ca_certs` replaces user and per-call custom registry certificates. See [registry configuration](/desktop/native/configuration#registries).
 
 ## Keep development services private
 
-Published ports bind to loopback by default. Use an explicit mapping such as `-p 127.0.0.1:8080:8000` to expose guest port `8000` only on the employee device. A LAN address or `0.0.0.0` exposes a host listener beyond the device, subject to the host firewall and company policy. See [port mapping](/networking/overview#port-mapping).
+Published ports bind to loopback by default. Use an explicit mapping such as `-p 127.0.0.1:8080:8000` to expose guest port `8000` only on the employee device. A LAN address or `0.0.0.0` exposes a host listener beyond the device, subject to the host firewall and company policy. See [port mapping](/desktop/native/networking/overview#port-mapping).
 
-For a guest connection back to a host service, use [`host.microsandbox.internal`](/networking/overview#reaching-the-host) with an explicit allow rule. Guest `localhost` stays inside the VM. Host-alias connections bypass the sandbox SOCKS proxy.
+For a guest connection back to a host service, use [`host.microsandbox.internal`](/desktop/native/networking/overview#reaching-the-host) with an explicit allow rule. Guest `localhost` stays inside the VM. Host-alias connections bypass the sandbox SOCKS proxy.
 
 ## Verify private services
 
 Use the same company values from the DNS check to test an approved HTTPS endpoint:
 
-<CodeGroup>
-```bash Shell
+```bash
 msb run alpine --pull never \
   --dns-nameserver 10.20.0.53 \
   --dns-nameserver 10.20.0.54 \
@@ -183,7 +180,6 @@ msb run alpine --pull never \
   --net-rule "allow@dns,allow@10.20.30.40" \
   --trust-host-cas -- wget -qO- https://service.corp.example/health
 ```
-</CodeGroup>
 
 Provider examples assume an enrolled host client and are not validated integrations. Before rollout, check each path in a pilot environment:
 

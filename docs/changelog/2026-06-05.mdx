@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 5th"
 description: "OTLP sandbox metrics, SSH TCP forwarding, image archive commands, pruning, Python image management, Homebrew install, and smoother host upgrades."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.5.3](https://github.com/superradcompany/microsandbox/releases/tag/v0.5.3) · [v0.5.4](https://github.com/superradcompany/microsandbox/releases/tag/v0.5.4) · [v0.5.5](https://github.com/superradcompany/microsandbox/releases/tag/v0.5.5)
 </Tip>
@@ -22,7 +26,7 @@ msb ls --label team=ml
 msb-metrics otel --endpoint https://otlp.example.com/v1/metrics
 ```
 
-See the [`msb-metrics` overview](/observability/msb-metrics).
+See the [`msb-metrics` overview](/desktop/native/observability/msb-metrics).
 
 **SSH TCP forwarding**
 
@@ -34,7 +38,7 @@ ssh -p 2222 -L 8080:127.0.0.1:80 root@127.0.0.1
 ssh -p 2222 -D 1080 root@127.0.0.1
 ```
 
-See the [SSH overview](/sandboxes/ssh).
+See the [SSH overview](/desktop/native/sandboxes/ssh).
 
 **Image archive load and save**
 
@@ -46,7 +50,7 @@ msb image save alpine:3.20 --output alpine.tar
 msb image save alpine:3.20 --format oci --output alpine-oci.tar
 ```
 
-See the [image commands reference](/cli/image-commands).
+See the [image commands reference](/desktop/native/cli/image-commands).
 
 **Image prune**
 
@@ -56,7 +60,7 @@ See the [image commands reference](/cli/image-commands).
 msb image prune --yes --format json
 ```
 
-See the [images overview](/images/overview).
+See the [images overview](/desktop/native/images/overview).
 
 **Python image management API**
 
@@ -70,7 +74,7 @@ detail = await Image.inspect("python:3.12")
 await Image.remove("old:tag")
 ```
 
-See the [Python SDK reference](/sdk/python/sandbox).
+See the [Python SDK reference](/desktop/native/sdk/python/sandbox).
 
 **Homebrew install on macOS**
 
@@ -80,7 +84,7 @@ microsandbox is now installable from the Homebrew tap, with formula updates publ
 brew install superradcompany/tap/microsandbox
 ```
 
-See the [quickstart](/getting-started/quickstart).
+See the [quickstart](/desktop/native/quickstart).
 
 **Agent protocol versioning**
 

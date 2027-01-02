@@ -4,6 +4,10 @@ sidebarTitle: "v0.7.8"
 description: "Keep commands running after disconnecting, narrow secret substitution, and restore snapshots with explicit storage bindings."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 October 9, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.8) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.7...v0.7.8)
 
 ## New features
@@ -17,15 +21,15 @@ msb logs worker --job "$job" --follow
 msb wait worker --job "$job"
 ```
 
-Stopping the sandbox still stops its jobs. A restart does not rerun them. [Managed jobs](/sandboxes/commands#managed-jobs)
+Stopping the sandbox still stops its jobs. A restart does not rerun them. [Managed jobs](/desktop/native/sandboxes/jobs)
 
-**Send secrets only in intended headers.** Restrict substitution with `headers=[authorization]` on the CLI or `substitution.header_fields` in configuration. This reduces the risk of an allowed endpoint echoing a credential from an unrelated header. Existing policies still substitute in all headers unless narrowed. [Secret policies](/sandboxes/secrets)
+**Send secrets only in intended headers.** Restrict substitution with `headers=[authorization]` on the CLI or `substitution.header_fields` in configuration. This reduces the risk of an allowed endpoint echoing a credential from an unrelated header. Existing policies still substitute in all headers unless narrowed. [Secret policies](/desktop/native/sandboxes/secrets)
 
-**Configure application certificate trust.** The optional `msb-trust.sh` helper configures supported applications to trust the sandbox's TLS interception CA. Run it explicitly after boot. [Application trust](/networking/tls#application-trust)
+**Configure application certificate trust.** The optional `msb-trust.sh` helper configures supported applications to trust the sandbox's TLS interception CA. Run it explicitly after boot. [Application trust](/desktop/native/networking/tls#application-trust)
 
-**Publish port ranges and rebind disks.** Equal-length ranges such as `-p 8000-8002:80-82` expand into individual listeners. Restore and fork accept `--mount-disk` to rebind captured disks. Full restores and forks cannot add a new disk device. [Ports](/cli/sandbox-commands#published-ports) · [Snapshot mounts](/sandboxes/snapshots#external-mounts)
+**Publish port ranges and rebind disks.** Equal-length ranges such as `-p 8000-8002:80-82` expand into individual listeners. Restore and fork accept `--mount-disk` to rebind captured disks. Full restores and forks cannot add a new disk device. [Ports](/desktop/native/cli/sandbox-commands#published-ports) · [Snapshot mounts](/desktop/native/sandboxes/snapshots#external-mounts)
 
-**Capture larger filesystem state.** `snapshots.max_filesystem_state_mib` sets the per-device budget for full snapshots and forks, defaulting to 4 MiB. [Configuration](/configuration#snapshots)
+**Capture larger filesystem state.** `snapshots.max_filesystem_state_mib` sets the per-device budget for full snapshots and forks, defaulting to 4 MiB. [Configuration](/desktop/native/configuration#snapshots)
 
 ## Before upgrading
 

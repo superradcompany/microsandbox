@@ -1,0 +1,77 @@
+---
+title: Platform support
+sidebarTitle: Platform support
+description: Compare what Microsandbox supports across Desktop and Cloud.
+icon: "table-cells"
+mode: wide
+---
+
+Microsandbox exposes a consistent sandbox model on Desktop and Cloud, while each environment enforces its own host boundary. Hover or focus any icon to see exact details.
+
+<div className="msb-cap-legend not-prose">
+  <span><Icon icon="circle-check" color="#16a34a" size={14} /> Supported</span>
+  <span><Icon icon="circle-half-stroke" color="#d97706" size={14} /> Partial / conditional</span>
+  <span><Icon icon="circle-xmark" color="#dc2626" size={14} /> Unavailable</span>
+  <span><Icon icon="circle-minus" color="#71717a" size={14} /> Out of scope / managed</span>
+</div>
+
+## Execution and lifecycle
+
+<div className="msb-cap-table">
+
+| Capability | Desktop | Cloud |
+| --- | :---: | :---: |
+| **Commands & streaming** | <Tooltip tip="Supported via CLI and all Desktop SDKs."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Supported via CLI, Cloud SDKs, and direct REST API (including SSE /exec/stream)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Interactive PTY** | <Tooltip tip="Full terminal attach and PTY streaming."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Interactive PTY over remote session or Hosted SSH."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Pause & resume** | <Tooltip tip="Pause and resume in memory on the host."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Not supported on Cloud; stop and restart persistent sandboxes instead."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-xmark" color="#dc2626" size={16} /></span></Tooltip> |
+| **Snapshots** | <Tooltip tip="Disk snapshots, snapshot groups, full memory checkpoints, and live forks."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Live disk snapshots (running persistent and flat ephemeral sandboxes), stopped snapshots, incremental snapshots, and snapshot groups (memory checkpoints and live forks are Desktop-only)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **CPU, memory & disk resize** | <Tooltip tip="Live CPU and memory resize within configured bounds."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Edit CPU and memory for the next start (dashboard or PATCH /resources) and grow root disks on eligible OCI sandboxes (live in-place resize is Desktop-only)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Nested virtualization** | <Tooltip tip="Supported on x86-64 Linux/Windows and Apple Silicon macOS (not Linux/Windows ARM64)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-half-stroke" color="#d97706" size={16} /></span></Tooltip> | <Tooltip tip="Explicitly rejected at validation."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-xmark" color="#dc2626" size={16} /></span></Tooltip> |
+
+</div>
+
+## Storage and mounts
+
+<div className="msb-cap-table">
+
+| Capability | Desktop | Cloud |
+| --- | :---: | :---: |
+| **Guest filesystem API** | <Tooltip tip="Read, write, list, and stream over the agent channel."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Read, write, list, and stream over the remote channel or direct REST file endpoints."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Host directory mounts** | <Tooltip tip="Bind-mount local host directories via virtiofs."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Bind-mount subpaths from your organization's Cloud host volume (default org volume)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Named volumes** | <Tooltip tip="Persistent local named directory and disk volumes."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Pre-created managed directory volumes with whole GiB quotas."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+
+</div>
+
+## Networking and secrets
+
+<div className="msb-cap-table">
+
+| Capability | Desktop | Cloud |
+| --- | :---: | :---: |
+| **Default outbound access** | <Tooltip tip="Public internet allowed; private and metadata ranges blocked."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Public internet allowed; private and metadata ranges blocked (Free plans require a payment method on file)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Network policies** | <Tooltip tip="Full egress and ingress policy rules enforced by the local runtime."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Enforced by the hosted Cloud runtime (requires outbound internet access on Free plans)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Inline TLS inspection** | <Tooltip tip="Ephemeral per-sandbox CA with full TLS inspection options."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Managed automatically by Cloud for secret substitution; custom host CA trust and custom TLS settings rejected."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-half-stroke" color="#d97706" size={16} /></span></Tooltip> |
+| **Custom DNS & proxies** | <Tooltip tip="Custom DNS resolvers, rebind protection, HTTP CONNECT, SOCKS4, and SOCKS5."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Custom DNS resolvers and outbound proxies are rejected on Cloud."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-xmark" color="#dc2626" size={16} /></span></Tooltip> |
+| **Secret substitution** | <Tooltip tip="Host-scoped placeholder substitution and live rotation."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Host-scoped placeholder substitution with live and next-start updates via SDKs and /secrets API."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Published ports / URLs** | <Tooltip tip="Publish TCP/UDP ports on local host interfaces."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Expose guest ports on public HTTPS URLs via Cloud Services (up to 5 on Free, 1,000 per org / 20 per sandbox on paid plans); direct host port mappings rejected."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Host Unix / vsock sockets** | <Tooltip tip="Full host Unix socket and vsock routing."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Local host IPC is out of scope on Cloud."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-minus" color="#71717a" size={16} /></span></Tooltip> |
+
+</div>
+
+## Observability and host controls
+
+<div className="msb-cap-table">
+
+| Capability | Desktop | Cloud |
+| --- | :---: | :---: |
+| **Logs & streaming** | <Tooltip tip="Persisted to disk with bounded history and live follow."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Live SSE log streaming with ?tail= up to 10,000 entries on the REST API and dashboard (forward streams for post-stop retention)."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Metrics & OTel export** | <Tooltip tip="Per-sandbox SDK/CLI metrics plus msb-metrics export to OpenTelemetry, Prometheus, Grafana, and Datadog."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Dashboard, REST API metrics, and organization-level OpenTelemetry metrics export."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> |
+| **Network policy events** | <Tooltip tip="Record and stream network policy events via SDKs and CLI."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Local-only; use Cloud webhooks and audit logs for control-plane lifecycle events."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-xmark" color="#dc2626" size={16} /></span></Tooltip> |
+| **vCPU affinity & NUMA** | <Tooltip tip="Enforced on Linux and Windows hypervisor hosts."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-check" color="#16a34a" size={16} /></span></Tooltip> | <Tooltip tip="Managed by Cloud; physical CPU placement is out of scope."><span className="msb-cap-icon" tabIndex={0}><Icon icon="circle-minus" color="#71717a" size={16} /></span></Tooltip> |
+
+</div>
+
+## Jump to a platform
+
+- **Desktop:** [Desktop quickstart](/desktop/native/quickstart) · [Sandbox overview](/desktop/native/sandboxes/overview)
+- **Cloud:** [Cloud quickstart](/cloud/quickstart) · [Cloud limitations](/cloud/limitations)

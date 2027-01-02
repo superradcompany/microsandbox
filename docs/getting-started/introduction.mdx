@@ -1,14 +1,18 @@
 ---
-title: "Introduction"
-description: "Easy, fast microVMs for untrusted workloads"
+title: Introduction
+"og:title": "Microsandbox Docs: Cloud & Local MicroVMs for AI Agents"
+sidebarTitle: Introduction
+description: "Run hardware-isolated microVMs for AI agents locally (Apache-2.0) or on Managed Cloud from $0.035/hr with host-side secrets, snapshots, and 5 SDKs."
 icon: "house"
 ---
 
-microsandbox is a local-first microVM runtime for untrusted workloads: AI agents, user code, plugins, package installs, CI jobs, dev environments, scrapers, and automation.
+[Microsandbox](https://microsandbox.dev) runs isolated Linux sandboxes for AI agents, untrusted code, builds, and development environments on your machine’s hypervisor or on [Managed Cloud](https://microsandbox.dev/platform/cloud) (from [\$0.035/hr Shared](https://microsandbox.dev/pricing) with \$10 free credit).
 
-Each sandbox is a lightweight VM with its own Linux kernel, filesystem, and network boundary. Run it on your machine without a cloud account. When you need more compute, [connect to our managed cloud](/cloud/overview) and keep the same sandbox workflow. You can switch back whenever you want.
+Each sandbox boots its own Linux kernel, filesystem, and host-enforced network boundary, moving risky work out of your host process without needing a daemon or cloud account. When you need more compute, [connect to our cloud](/cloud/overview) and keep the same sandbox workflow.
 
-It keeps the familiar workflow of OCI images and command execution, while moving risky work out of the host process.
+## Try it now
+
+Start a disposable Linux sandbox from your terminal in one command.
 
 <CodeGroup>
 ```bash npx
@@ -28,49 +32,27 @@ msb run debian
 
 ## Why microsandbox
 
-- **Hardware isolation.** Each sandbox is a VM, not a container namespace on the host kernel.
-- **Local runtime.** The SDK starts the sandbox process directly. No daemon, remote service, or infrastructure setup.
-- **Local to cloud and back.** Run locally by default, or switch connections to run on [our managed cloud](/cloud/overview). Keep the same SDK and sandbox code, and switch back whenever you need to.
-- **Fast startup.** Sandboxes are lightweight enough to create from application code.
-- **Docker-like inputs.** Use familiar OCI images from Docker Hub, GHCR, ECR, GCR, or another registry.
-- **Programmable controls.** Configure resources, volumes, secrets, networking, and lifecycle from the CLI or SDK.
-- **Multi-language SDKs.** TypeScript, Rust, Python, Go, and Ruby expose the same core model.
+- **True kernel isolation.** Every sandbox runs its own Linux kernel, not a shared host namespace.
+- **Local and cloud.** Start locally on your machine’s hypervisor, or connect to [our cloud](/cloud/overview) with the same workflow.
+- **Familiar OCI images.** Boot standard images from Docker Hub, GHCR, ECR, GCR, or private registries.
+- **Host-enforced controls.** Configure network policies, TLS inspection, secret substitution, volumes, and snapshots from code or CLI.
+- **Multi-language SDKs.** Consistent APIs across TypeScript, Rust, Python, Go, and Ruby.
 
-## Example use cases
-
-- **AI agents.** Give coding agents and tool-using assistants a dedicated machine for commands, files, package installs, and generated code.
-- **User code execution.** Run submitted scripts, notebooks, plugins, and extensions away from the host.
-- **CI/CD and builds.** Isolate test jobs, compilers, package managers, and build tools.
-- **Dev environments.** Create disposable Linux machines without touching your laptop or host Docker daemon.
-- **Scrapers and automation.** Allow internet access while blocking private networks and metadata services.
-- **Secure tool execution.** Run CLIs and dependencies that should not see host secrets or ambient credentials.
-
-<a className="msb-examples-cta" href="/how-to/overview">
-  <span className="msb-examples-cta-icon"><Icon icon="book-open" size={18} /></span>
-  <span className="msb-examples-cta-copy">
-    <span className="msb-examples-cta-label">Guides</span>
-    <span className="msb-examples-cta-title">Put microsandbox to work</span>
-    <span>Tested workflows for agents, CI/CD, Docker, automation, and more.</span>
-  </span>
-  <span className="msb-examples-cta-action">Browse all <Icon icon="arrow-right" size={12} /></span>
-</a>
-
-## Minimal example
+## Minimal SDK example
 
 <CodeGroup>
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
 const sb = await Sandbox.builder("hello")
-    .image("python")
-    .create();
+  .image("python")
+  .create();
 
 try {
-    const output = await sb.exec("python", ["-c", "print('Hello from a microVM!')"]);
-    console.log(output.stdout());
+  const output = await sb.exec("python", ["-c", "print('Hello from microsandbox!')"]);
+  console.log(output.stdout());
 } finally {
-    await sb.stop();
-    await Sandbox.remove("hello");
+  await sb.stop();
 }
 ```
 
@@ -82,23 +64,21 @@ let sb = Sandbox::builder("hello")
     .create()
     .await?;
 
-let output = sb.exec("python", ["-c", "print('Hello from a microVM!')"]).await?;
+let output = sb.exec("python", ["-c", "print('Hello from microsandbox!')"]).await?;
 println!("{}", output.stdout()?);
 
 sb.stop().await?;
-Sandbox::remove("hello").await?;
 ```
 
 ```python Python
 from microsandbox import Sandbox
 
 sb = await Sandbox.create("hello", image="python")
-
-output = await sb.exec("python", ["-c", "print('Hello from a microVM!')"])
-print(output.stdout_text)
-
-await sb.stop()
-await Sandbox.remove("hello")
+try:
+    output = await sb.exec("python", ["-c", "print('Hello from microsandbox!')"])
+    print(output.stdout_text)
+finally:
+    await sb.stop()
 ```
 
 ```go Go
@@ -106,12 +86,9 @@ sb, err := m.CreateSandbox(ctx, "hello", m.WithImage("python"))
 if err != nil {
     return err
 }
-defer func() {
-    _ = sb.Stop(ctx)
-    _ = m.RemoveSandbox(ctx, "hello")
-}()
+defer sb.Stop(ctx)
 
-out, err := sb.Exec(ctx, "python", []string{"-c", "print('Hello from a microVM!')"})
+out, err := sb.Exec(ctx, "python", []string{"-c", "print('Hello from microsandbox!')"})
 if err != nil {
     return err
 }
@@ -122,29 +99,25 @@ fmt.Println(out.Stdout())
 require "microsandbox"
 
 Microsandbox::Sandbox.with("hello", image: "python") do |sb|
-  output = sb.exec("python", ["-c", "print('Hello from a microVM!')"])
+  output = sb.exec("python", ["-c", "print('Hello from microsandbox!')"])
   puts output.stdout
 end
-Microsandbox::Sandbox.remove("hello")
 ```
 </CodeGroup>
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Quickstart" icon="bolt" href="/getting-started/quickstart">
-    Install microsandbox and run your first sandbox.
+  <Card title="Choose a platform" icon="compass" href="/getting-started/choose-a-platform">
+    Pick Desktop or Cloud to run your first Linux sandbox.
   </Card>
-
-  <Card title="Managed Cloud" icon="cloud" href="/cloud/overview">
-    Explore cloud compute, pricing, and local-to-cloud workflows.
+  <Card title="Platform support" icon="table-cells" href="/getting-started/capabilities">
+    Compare what is supported on Desktop and Cloud.
   </Card>
-
-  <Card title="CLI overview" icon="terminal" href="/cli/overview">
-    Manage sandboxes from the terminal.
+  <Card title="Desktop quickstart" icon="laptop" href="/desktop/native/quickstart">
+    Install the CLI and boot your first local Linux microVM.
   </Card>
-
-  <Card title="SDK reference" icon="code" href="/sdk/overview">
-    Choose a language and look up the API surface.
+  <Card title="Examples" icon="book-open" href="/guide">
+    Browse runnable guides for AI agents, CI/CD, browsers, databases, and automation.
   </Card>
 </CardGroup>

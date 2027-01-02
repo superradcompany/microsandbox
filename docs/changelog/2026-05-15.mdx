@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 15th"
 description: "Go SDK, file-first disk snapshots, guest init handoff, exec and boot logs, and DNS egress policy."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.4.4](https://github.com/superradcompany/microsandbox/releases/tag/v0.4.4) · [v0.4.5](https://github.com/superradcompany/microsandbox/releases/tag/v0.4.5) · [v0.4.6](https://github.com/superradcompany/microsandbox/releases/tag/v0.4.6)
 </Tip>
@@ -26,7 +30,7 @@ if err != nil {
 defer sb.Close()
 ```
 
-See the [Go SDK reference](/sdk/go/sandbox).
+See the [Go SDK reference](/desktop/native/sdk/go/sandbox).
 
 **File-first disk snapshots**
 
@@ -37,7 +41,7 @@ msb snapshot create baseline --from-sandbox my-sandbox
 msb run --from-snapshot baseline --name fork
 ```
 
-See [Sandbox snapshots](/sandboxes/snapshots).
+See [Sandbox snapshots](/desktop/native/sandboxes/snapshots).
 
 **Guest init handoff**
 
@@ -50,26 +54,26 @@ msb run debian:12 \
   --init-env container=microsandbox
 ```
 
-See the [systemd services example](/how-to/guest/systemd-services).
+See the [systemd services example](/desktop/native/how-to/guest/systemd-services).
 
 **Exec logs and structured boot errors**
 
 Each sandbox now writes a per-session `exec.log` (JSON Lines) capturing stdout, stderr, and PTY output, readable via the new `msb logs` command and `logs()` SDK methods. Sandboxes that fail before the agent is ready now emit a structured `boot-error.json` that the CLI renders as a typed error block instead of a generic "process exited" message. Spawn-time exec failures are now reported through a typed `ExecFailed` message with kinds such as `NotFound`, `PermissionDenied`, `NotExecutable`, and `OutOfMemory`. The CLI exits 127, 126, or 1 per POSIX convention.
 
-See [Sandbox logs](/sandboxes/logs).
+See [Sandbox logs](/desktop/native/sandboxes/logs).
 
 **DNS queries are subject to egress policy**
 
 DNS lookups are now treated as a regular egress action rather than an exception. Under a deny-by-default policy with no rules, DNS is blocked; `allow DomainSuffix(".good.com")` only permits lookups for `*.good.com`; `allow host udp/53 + tcp/53` grants resolution wholesale. The `public_only` and `non_local` presets prepend a DNS-allow rule so default sandboxes still resolve names, and `Rule.allowDns()` / `Rule.allow_dns()` is available across SDKs.
 
-See [Networking DNS](/networking/dns).
+See [Networking DNS](/desktop/native/networking/dns).
 
 **Other features**
 
-- **Ingress policy gate on published ports.** Inbound TCP connections on published ports are now evaluated against the network policy before the listener accepts them; denied peers receive a TCP RST instead of a graceful close. See the [networking overview](/networking/overview).
+- **Ingress policy gate on published ports.** Inbound TCP connections on published ports are now evaluated against the network policy before the listener accepts them; denied peers receive a TCP RST instead of a graceful close. See the [networking overview](/desktop/native/networking/overview).
 - **`MSB_HOME` env override.** Point a sandbox at an isolated state directory without touching `$HOME`, useful for CI jobs that share a runner. The build script honors the same variable, so build-time and runtime paths agree.
 - **Secret injection for Basic auth.** Placeholders inside `Authorization: Basic <base64>` headers are now decoded, substituted, and re-encoded. The proxy also detects bypass attempts via URL percent-encoding, JSON unicode escapes, and placeholders split across TCP writes. The Python SDK gained the same `SecretInjection` options (`headers`, `basic_auth`, `query_params`, `body`) as the Node SDK.
-- **`createWithPullProgress` in the Node TS SDK.** Stream image pull events (layer downloads, extraction) while creating a sandbox; the returned `PullProgressCreate` resolves to the live sandbox. See the [TypeScript SDK reference](/sdk/typescript/sandbox).
+- **`createWithPullProgress` in the Node TS SDK.** Stream image pull events (layer downloads, extraction) while creating a sandbox; the returned `PullProgressCreate` resolves to the live sandbox. See the [TypeScript SDK reference](/desktop/native/sdk/typescript/sandbox).
 - **`--replace-grace` flag.** Configure how long `replace()` waits for the previous sandbox to shut down before escalating, exposed in the CLI and all SDKs.
 
 ## Bug fixes

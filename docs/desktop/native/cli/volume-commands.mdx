@@ -1,0 +1,95 @@
+---
+title: Volume commands
+"og:title": Microsandbox CLI persistent volume commands
+sidebarTitle: "Volumes"
+description: Create, mount, and manage persistent sandbox volumes with the microsandbox CLI.
+icon: "hard-drive"
+---
+
+Pass `--local` to run the command on your machine.
+
+Named volumes persist independently of sandboxes. Local volumes default to `~/.microsandbox/volumes/`.
+
+## msb volume create
+
+```bash
+msb volume create my-data
+msb volume create --name my-data
+msb volume create docker-data --kind disk --size 10G
+```
+
+| Flag | Description |
+|------|-------------|
+| `-n`, `--name` | Volume name, as an alternative to the positional name |
+| `--kind` | Volume kind (`dir` or `disk`; default `dir`) |
+| `--size` | Disk capacity for `--kind disk` (e.g. `100M`, `1G`, `10G`) |
+| `-q`, `--quiet` | Suppress output (only print the volume name) |
+
+## msb volumes
+
+```bash
+msb volumes
+msb volumes --format json
+msb volumes -q               # Names only
+```
+
+Expanded form: `msb volume ls`. The shorter plural alias `msb vols` is also available.
+
+You can use `msb volumes --local` or `msb vols --local`.
+
+| Flag | Description |
+|------|-------------|
+| `--format` | Output format (`json`) |
+| `-q`, `--quiet` | Show only volume names |
+
+## msb volume inspect
+
+```bash
+msb volume inspect my-data
+```
+
+## msb volume rm
+
+<CodeGroup>
+```bash One volume
+msb volume rm my-data
+```
+
+```bash Several volumes
+msb volume rm cache-1 cache-2
+```
+</CodeGroup>
+
+| Flag | Description |
+|------|-------------|
+| `-q`, `--quiet` | Suppress output |
+
+## Using volumes with sandboxes
+
+Use `NAME:GUEST_PATH` with `-v` or `--mount-named` to mount a volume. Missing named volumes are created with default settings and existing volumes are reused.
+
+<Accordion title="Examples">
+
+```bash
+# Create or reuse a directory-backed named volume, then mount it
+msb run --name worker -v app-data:/data python
+
+# Create or reuse a disk-backed named volume, then mount it
+msb run --name docker-demo \
+  --mount-named docker-data:/var/lib/docker:kind=disk,size=20G \
+  docker:dind
+
+# Share between sandboxes
+msb run --name writer -v shared:/data alpine -- sh -c "echo hello > /data/msg.txt"
+msb run --name reader -v shared:/data alpine -- cat /data/msg.txt
+```
+
+</Accordion>
+
+Locally, `--mount-named` also accepts a `kind` from [volume creation](#msb-volume-create), disk `size`, and directory `quota`. Disk mounts require a size. Conflicting settings on an existing volume fail.
+
+Directory and bind mounts accept paired `uid` and `gid` guest-owner fallbacks. These do not change host ownership and cannot combine with `stat-virt=off` or disk mounts.
+
+<Tip>
+  The CLI distinguishes bind mounts from named volumes by looking for a `/` or `.` prefix. `./src:/app` is a bind mount (host path). `myvolume:/data` is a named volume. This matches Docker's convention.
+</Tip>

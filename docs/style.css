@@ -1,58 +1,46 @@
-body {
-  font-size: 12px;
-}
-
-/* ----------------------------------------------------------------------------
- * Agent example sidebar icons: Mintlify renders custom page icons as images,
- * which bypasses the gray idle / violet selected colors used by built-in icon
- * masks. Reuse each official brand mark as a mask so it follows the same
- * interaction states as the rest of the sidebar.
- * -------------------------------------------------------------------------- */
-nav[aria-label="Pages"] a > div:has(> img[src*="/images/recipes/agents/"]) {
-  width: 1rem;
-  background-color: #9ca3af;
-  -webkit-mask-image: var(--msb-agent-icon);
-  -webkit-mask-position: center;
-  -webkit-mask-repeat: no-repeat;
-  -webkit-mask-size: 1rem 1rem;
-  mask-image: var(--msb-agent-icon);
-  mask-position: center;
-  mask-repeat: no-repeat;
-  mask-size: 1rem 1rem;
-}
-
-.dark nav[aria-label="Pages"] a > div:has(> img[src*="/images/recipes/agents/"]) {
-  background-color: #6b7280;
-}
-
-nav[aria-label="Pages"] a[aria-current="page"] > div:has(> img[src*="/images/recipes/agents/"]) {
-  background-color: #bf84fe;
-}
-
-nav[aria-label="Pages"] img[src*="/images/recipes/agents/"] {
+/* Hide the icon slot on generic leaf page links (e.g. generated release notes),
+   while keeping custom recipe marks visible inside the Examples sidebar. */
+#navigation-items a > div:first-child:has(> :is(svg, img)[aria-hidden="true"]) {
   display: none;
 }
+#navigation-items:has(a[href="/guide"]) a > div:first-child:has(> img[src^="/images/recipes/"]) {
+  display: flex;
+}
 
-nav[aria-label="Pages"] a > div:has(> img[src*="/claude-code.svg"]) { --msb-agent-icon: url("/images/recipes/agents/claude-code.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/codex.svg"]) { --msb-agent-icon: url("/images/recipes/agents/codex.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/opencode.svg"]) { --msb-agent-icon: url("/images/recipes/agents/opencode.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/openclaw.svg"]) { --msb-agent-icon: url("/images/recipes/agents/openclaw.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/goose.svg"]) { --msb-agent-icon: url("/images/recipes/agents/goose.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/gemini-cli.svg"]) { --msb-agent-icon: url("/images/recipes/agents/gemini-cli.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/hermes-agent.svg"]) { --msb-agent-icon: url("/images/recipes/agents/hermes-agent.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: url("/images/recipes/agents/pi.svg"); }
+/* Match custom monochrome SDK SVGs to Mintlify's sidebar icon tone in dark mode. */
+#navigation-items img[src^="/images/icons/"] {
+  width: 1rem;
+  height: 1rem;
+  object-fit: contain;
+}
+.dark #navigation-items img[src^="/images/icons/"] {
+  filter: brightness(1.45);
+}
 
-/* ----------------------------------------------------------------------------
- * Content width: Mintlify caps #content-area at max-w-xl (36rem) and sets its
- * width to `calc(100% - 28rem)`, centered with mx-auto, so on wide screens the
- * content is a narrow column with large dead zones. The TOC column to its right
- * is only 19rem wide (#table-of-contents-layout, with its own pl-10 gap), so
- * that 28rem reserve leaves ~9rem unused. Restore the wider-but-bounded 72rem
- * content max and reserve only 20rem on the right, so tables and code get room
- * without prose stretching indefinitely on very wide screens.
- * -------------------------------------------------------------------------- */
-@media (min-width: 1280px) {
-  #content-area { max-width: 72rem !important; width: calc(100% - 20rem) !important; }
+/* Keep short pages aligned with long ones on systems with a scrollbar gutter. */
+html {
+  scrollbar-gutter: stable;
+}
+
+@media (min-width: 1024px) {
+  /* Keep quickstart titles on one line as the outline appears at 1280px. */
+  #header #page-title {
+    font-size: clamp(2rem, 2.5vw, 2.25rem);
+    line-height: 2.5rem;
+  }
+
+  /* Don't anchor the new menu to an item from the previous section. */
+  #sidebar-content > div {
+    overflow-anchor: none;
+    scroll-behavior: auto;
+  }
+}
+
+/* Empty legacy anchor spans at the top of a page shouldn't trigger prose's
+   non-first-child paragraph margin and leave a double gap below the header. */
+#content-area .mdx-content.prose > span[id]:empty:first-child + span[data-as="p"],
+#content-area .mdx-content.prose > span[id]:empty:first-child + p {
+  margin-top: 0;
 }
 
 /*
@@ -98,220 +86,20 @@ nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: u
   --msb-code-fade-45: rgba(11, 12, 14, 0.34);
 }
 
-/* Compact platform preflight: one grouped strip keeps host requirements
- * visible without giving short facts the visual weight of full cards or a
- * page-width comparison table. */
-.msb-platform-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  margin: 0.75rem 0 1.5rem;
-  border: 1px solid rgba(109, 75, 196, 0.16);
-  border-radius: 0.75rem;
-  background: rgba(109, 75, 196, 0.16);
+/* Mintlify reformats multiline MDX and converts punctuation in prose.
+ * Keep each output line literal so indentation, JSON quotes and flags survive. */
+.msb-output {
+  display: block;
+  margin: 1rem 0;
+  padding: 0.125rem 0 0.125rem 1rem;
+  border-inline-start: 2px solid var(--msb-code-border);
+  font: 0.875rem/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-.msb-platform-strip-three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.msb-platform-item {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 0.625rem;
-  padding: 0.7rem 0.8rem;
-  color: inherit;
-  background: #fff;
-  text-decoration: none;
-}
-
-.msb-platform-icon {
-  display: grid;
-  flex: 0 0 1.25rem;
-  width: 1.25rem;
-  place-items: center;
-  color: #a770ef;
-}
-
-.msb-platform-copy {
-  display: grid;
-  min-width: 0;
-  line-height: 1.2;
-}
-
-.msb-platform-copy strong {
-  font-size: 0.84rem;
-  font-weight: 650;
-}
-
-.msb-platform-copy > span {
-  overflow: hidden;
-  margin-top: 0.18rem;
-  font-size: 0.72rem;
-  opacity: 0.65;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.msb-platform-link:hover {
-  background: #faf5ff;
-}
-
-.msb-platform-link {
-  border-bottom: 0 !important;
-}
-
-.msb-platform-link:focus-visible {
-  outline: 2px solid #a770ef;
-  outline-offset: -2px;
-}
-
-.dark .msb-platform-strip {
-  border-color: rgba(191, 132, 254, 0.2);
-  background: rgba(191, 132, 254, 0.2);
-}
-
-.dark .msb-platform-item {
-  background: #111014;
-}
-
-.dark .msb-platform-link:hover {
-  background: #1b1428;
-}
-
-@media (max-width: 760px) {
-  .msb-platform-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 420px) {
-  .msb-platform-strip { grid-template-columns: 1fr; }
-}
-
-/* Introduction handoff to the task-guide library. */
-.msb-examples-cta {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 0.9rem;
-  margin: 1.25rem 0 2rem;
-  padding: 0.9rem 1rem;
-  border: 1px solid var(--msb-code-border) !important;
-  border-radius: 0.9rem;
-  color: inherit;
-  background: linear-gradient(135deg, rgba(167, 112, 239, 0.09), rgba(167, 112, 239, 0.025) 62%, transparent);
-  box-shadow: 0 1px 2px rgba(49, 31, 83, 0.04);
-  font-weight: 400;
-  text-decoration: none;
-  transition: border-color 90ms ease-out, box-shadow 90ms ease-out;
-}
-
-.msb-examples-cta:hover {
-  border-color: var(--msb-interactive-accent) !important;
-  box-shadow: 0 3px 10px rgba(78, 45, 132, 0.07);
-}
-
-.msb-examples-cta:focus-visible {
-  outline: 2px solid #a770ef;
-  outline-offset: 3px;
-}
-
-.msb-examples-cta-icon {
-  display: grid;
-  width: 2.35rem;
-  height: 2.35rem;
-  place-items: center;
-  border: 1px solid rgba(109, 75, 196, 0.18);
-  border-radius: 0.7rem;
-  color: #8f5cda;
-  background: rgba(255, 255, 255, 0.72);
-}
-
-.msb-examples-cta-copy {
-  display: grid;
-  min-width: 0;
-  line-height: 1.25;
-}
-
-.msb-examples-cta-label {
-  margin-bottom: 0.15rem;
-  color: #8f5cda;
-  font-size: 0.65rem;
-  font-weight: 650;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-}
-
-.msb-examples-cta-title {
-  font-size: 0.93rem;
-  font-weight: 500;
-}
-
-.msb-examples-cta-copy > span:last-child {
-  overflow: hidden;
-  margin-top: 0.2rem;
-  font-size: 0.78rem;
-  font-weight: 400;
-  opacity: 0.68;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.msb-examples-cta-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  color: #7b4bc2;
-  font-size: 0.78rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.msb-examples-cta:hover .msb-examples-cta-action {
-  color: #62349f;
-}
-
-.dark .msb-examples-cta {
-  background: linear-gradient(135deg, rgba(191, 132, 254, 0.12), rgba(191, 132, 254, 0.035) 62%, transparent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-}
-
-.dark .msb-examples-cta:hover {
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
-}
-
-.dark .msb-examples-cta-icon {
-  border-color: rgba(191, 132, 254, 0.24);
-  color: #c9a4ff;
-  background: rgba(27, 20, 40, 0.82);
-}
-
-.dark .msb-examples-cta-label,
-.dark .msb-examples-cta-action {
-  color: #c9a4ff;
-}
-
-.dark .msb-examples-cta:hover .msb-examples-cta-action {
-  color: #dfc9ff;
-}
-
-@media (max-width: 640px) {
-  .msb-examples-cta {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .msb-examples-cta-copy > span:last-child {
-    white-space: normal;
-  }
-
-  .msb-examples-cta-action {
-    grid-column: 2;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .msb-examples-cta { transition: none; }
+.msb-output > span {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* our links shouldn't get Mintlify's prose underline-border */
@@ -428,16 +216,12 @@ h2 + .msb-member-group { margin-top: 1.5rem; }
 .msb-backref a { font-family: var(--font-mono, monospace); font-size: 12.5px; text-decoration: none; }
 
 /* ----------------------------------------------------------------------------
- * Tables: prose cells wrap, capped at a readable width, while code spans stay
- * on one line so tokens like Vec<(String, String)> never break mid-token. The
- * element directly wrapping each table is still a scroll boundary, so a table
- * that is genuinely wider than the prose column (several code-heavy columns)
- * scrolls instead of being crammed.
+ * Tables: let Mintlify's ScrollArea handle horizontal overflow cleanly (one
+ * scrollbar, no clipping). Keep cells top-aligned and inline code tokens
+ * unbroken.
  * -------------------------------------------------------------------------- */
-:has(> table) { overflow-x: auto; max-width: 100%; }
-table { table-layout: auto; }
 table th, table td { vertical-align: top; }
-table td { max-width: 48ch; }
+table th { white-space: nowrap; }
 table th code, table td code { white-space: nowrap; }
 
 /* ----------------------------------------------------------------------------
@@ -498,12 +282,59 @@ html.dark body .code-block-background[data-component-part="code-block-root"] {
   color: var(--msb-code-header-text) !important;
 }
 
+/* The Mint theme puts the chevrons inside the links. Keep the empty half
+ * of the first and last page transparent, and make the entire link tappable. */
 #pagination {
-  background-color: var(--msb-code-surface-strong) !important;
+  gap: .75rem;
+  align-items: stretch;
+  padding: 0;
 }
 
-#pagination a:hover > div:first-child {
-  box-shadow: 0 0 0 1px var(--msb-interactive-accent) !important;
+#pagination > a {
+  flex: 1 1 0;
+  min-height: 3rem;
+  padding: .8rem 1rem;
+  border: 1px solid var(--msb-code-border);
+  border-radius: .65rem;
+}
+
+/* The directory has no single next platform. At a section boundary keep
+   the remaining link on its usual side, as on the last page of a tab. */
+#content-area:has(.msb-examples .msb-versions) #pagination,
+#pagination > a[data-msb-other-platform] { display: none; }
+#pagination > a:only-child, #pagination:has([data-msb-other-platform]) > a {
+  max-width: calc(50% - .375rem);
+}
+
+#pagination > a[rel="next"] {
+  margin-left: auto;
+  justify-content: flex-end;
+  text-align: right;
+}
+
+#pagination > a > div {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#pagination > a > div::before {
+  display: block;
+  font-size: .75rem;
+  font-weight: 400;
+  color: var(--msb-code-header-text);
+}
+
+#pagination [rel="prev"] > div::before { content: "Previous"; }
+#pagination [rel="next"] > div::before { content: "Next"; }
+
+#pagination > a:is(:hover, :focus-visible) {
+  background: var(--msb-code-surface-strong);
+  border-color: var(--msb-interactive-accent);
+}
+
+@media (max-width: 480px) {
+  #pagination > a { padding: .65rem; gap: .5rem; }
+  #pagination > a:only-child, #pagination:has([data-msb-other-platform]) > a { max-width: 100%; }
 }
 
 /* Groups share the same surface, border, and divider color as their rows. */
@@ -722,6 +553,103 @@ span:has(> .msb-badge-cloud) {
   text-decoration: none !important;
 }
 
+/* ----------------------------------------------------------------------------
+ * Platform availability pill strip (Option A): positive platform pills under
+ * page titles and section headings, with amber tooltip pills for caveats.
+ * Features supported identically everywhere omit pills.
+ * -------------------------------------------------------------------------- */
+.msb-platforms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  margin: -0.25rem 0 0.9rem;
+}
+
+.msb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.14rem 0.55rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.msb-pill svg,
+.msb-pill [class*="mask"] {
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: currentColor !important;
+}
+
+span:has(> .msb-pill) {
+  text-decoration: none !important;
+}
+
+.msb-pill-desktop {
+  color: #5f3caf;
+  background: #f6efff;
+  border: 1px solid rgba(109, 75, 196, 0.25);
+}
+
+.dark .msb-pill-desktop {
+  color: #c9b1ff;
+  background: rgba(191, 132, 254, 0.12);
+  border-color: rgba(191, 132, 254, 0.3);
+}
+
+.msb-pill-cloud {
+  color: #0b6bcb;
+  background: #eef6ff;
+  border: 1px solid rgba(11, 107, 203, 0.25);
+}
+
+.dark .msb-pill-cloud {
+  color: #8ec2f2;
+  background: rgba(142, 194, 242, 0.1);
+  border-color: rgba(142, 194, 242, 0.28);
+}
+
+.msb-pill-browser {
+  color: #0f766e;
+  background: #ecfdf8;
+  border: 1px solid rgba(15, 118, 110, 0.24);
+}
+
+.dark .msb-pill-browser {
+  color: #5eead4;
+  background: rgba(94, 234, 212, 0.1);
+  border-color: rgba(94, 234, 212, 0.28);
+}
+
+.msb-pill-mobile {
+  color: #4338ca;
+  background: #eef2ff;
+  border: 1px solid rgba(67, 56, 202, 0.24);
+}
+
+.dark .msb-pill-mobile {
+  color: #a5b4fc;
+  background: rgba(165, 180, 252, 0.11);
+  border-color: rgba(165, 180, 252, 0.28);
+}
+
+.msb-pill-note {
+  color: #8a5a00;
+  background: #fdf6e7;
+  border: 1px solid rgba(180, 120, 0, 0.28);
+}
+
+.dark .msb-pill-note {
+  color: #e8c37a;
+  background: rgba(232, 195, 122, 0.1);
+  border-color: rgba(232, 195, 122, 0.28);
+}
+
 /* Tally's embedded form has its own light theme. Keep this text-only form
    readable in both documentation themes without reloading entered answers. */
 .enterprise-contact-form {
@@ -739,106 +667,6 @@ span:has(> .msb-badge-cloud) {
 .dark .enterprise-contact-surface {
   background: rgb(var(--background-dark));
   isolation: isolate;
-}
-
-/* Compact grouped links for the guide overview. */
-.msb-guides-grid {
-  column-count: 2;
-  column-gap: 2.5rem;
-  margin: 1.5rem 0 2rem;
-}
-
-/* Keep each topic together while columns fill independently, top to bottom. */
-.msb-guide-group {
-  break-inside: avoid;
-  margin-bottom: 2rem;
-}
-
-.msb-guide-group h2 {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin: 0 0 0.65rem !important;
-  padding: 0 0 0.7rem;
-  border-bottom: 1px solid var(--msb-code-border);
-  font-size: 0.95rem;
-  font-weight: 600;
-  line-height: 1.5;
-}
-
-.msb-guide-heading {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.msb-guide-heading > *:first-child {
-  flex-shrink: 0;
-}
-
-.msb-guides-overview .msb-guide-group ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.msb-guides-overview .msb-guide-group li {
-  margin: 0;
-  padding: 0;
-}
-
-.msb-guide-group li::before {
-  display: none;
-}
-
-.msb-guide-group li a {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.45rem 0;
-  border-bottom: 0 !important;
-  color: inherit;
-  font-size: 0.875rem;
-  font-weight: 400;
-  line-height: 1.5;
-  text-decoration: none;
-}
-
-.msb-guide-group li a > :last-child {
-  flex-shrink: 0;
-  opacity: 0.55;
-}
-
-.msb-guide-group li a:hover {
-  color: var(--msb-code-header-text);
-}
-
-.msb-guide-group a:focus-visible {
-  outline: 2px solid var(--msb-code-header-text);
-  outline-offset: 3px;
-  border-radius: 0.25rem;
-}
-
-/* Give the overview the space otherwise reserved for a TOC. */
-body:has(.msb-guides-overview) #table-of-contents-layout {
-  display: none;
-}
-
-@media (min-width: 1280px) {
-  .msb-guides-grid {
-    column-count: 3;
-    column-gap: 1.75rem;
-  }
-
-  #content-area:has(.msb-guides-overview) {
-    width: 100% !important;
-    max-width: 72rem !important;
-  }
-}
-
-@media (max-width: 760px) {
-  .msb-guides-grid { column-count: 1; }
 }
 
 /* Show moved-command links only to readers following an old bookmark. */
@@ -872,4 +700,179 @@ body:has(.msb-guides-overview) #table-of-contents-layout {
   height: 2rem;
   margin: 0;
   border-radius: 50%;
+}
+
+/* Keep the top bar text-only. Mintlify still owns the Desktop menu,
+   its focus ring, keyboard controls and expanded state. */
+#navbar button.nav-tabs-item[aria-haspopup="menu"] > div > svg:has(use[href$="-ChevronRight"]) {
+  display: none;
+}
+
+/* Persistent Desktop Native VM | Wasm VM runtime switch at the top of the left sidebar. */
+#msb-desktop-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0 0 1.25rem 0;
+}
+#msb-desktop-switch .msb-runtime-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--msb-code-border);
+  background: var(--msb-code-surface-strong);
+}
+#msb-desktop-switch .msb-runtime-pills a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.38rem;
+  padding: 0.34rem 0.5rem;
+  border-radius: 0.44rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  color: #5c5968;
+  text-decoration: none;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a {
+  color: #a9a6b8;
+}
+#msb-desktop-switch .msb-runtime-pills a:hover {
+  color: #211e29;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a:hover {
+  color: #f4f2f7;
+}
+#msb-desktop-switch .msb-runtime-pills a[aria-current="page"] {
+  background: #ffffff;
+  color: var(--msb-code-header-text);
+  border-color: var(--msb-code-border);
+  box-shadow: 0 1px 2px rgb(20 14 35 / 0.06);
+  font-weight: 600;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a[aria-current="page"] {
+  background: #24222f;
+  color: var(--msb-code-header-text);
+  border-color: rgba(191, 132, 254, 0.28);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+}
+#msb-desktop-switch .msb-runtime-pills img {
+  width: 0.9rem;
+  height: 0.9rem;
+  margin: 0;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+#msb-desktop-switch .msb-runtime-note {
+  font-size: 0.74rem;
+  padding-left: 0.25rem;
+  color: #716d7e;
+}
+.dark #msb-desktop-switch .msb-runtime-note {
+  color: #9e9aad;
+}
+
+/* The two Desktop runtimes need room for the one-line descriptions. */
+[role="menu"]:has(> .nav-dropdown-item[href^="/desktop/"]) {
+  width: min(20rem, calc(100vw - 1.5rem));
+  padding: .375rem;
+  border-radius: .875rem;
+  box-shadow: 0 8px 28px rgb(20 14 35 / .1), 0 2px 6px rgb(20 14 35 / .04);
+}
+.nav-dropdown-item[href^="/desktop/"] {
+  gap: .875rem;
+  padding: .75rem;
+  border-radius: .5rem;
+}
+.nav-dropdown-item[href^="/desktop/"] > img {
+  width: 2rem;
+  height: 2rem;
+  image-rendering: pixelated;
+}
+.nav-dropdown-item[href^="/desktop/"] > div {
+  gap: .1rem;
+}
+.nav-dropdown-item[href^="/desktop/"] > div > span:first-child {
+  color: #211e29;
+  font-weight: 600;
+}
+.dark .nav-dropdown-item[href^="/desktop/"] > div > span:first-child {
+  color: #f4f2f7;
+}
+.nav-dropdown-item[href^="/desktop/"][aria-current] {
+  background: rgb(136 81 201 / .085);
+}
+.nav-dropdown-item[href^="/desktop/"][aria-current]::after {
+  content: "";
+  width: .75rem;
+  height: .4rem;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-2px) rotate(-45deg);
+}
+
+/* Capabilities matrix: centered icon cells with tooltip affordances and zero overflow. */
+.msb-cap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.4rem;
+  margin: 0.25rem 0 1.25rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+.msb-cap-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.msb-cap-table table {
+  width: 100%;
+  table-layout: fixed;
+}
+.msb-cap-table th:first-child,
+.msb-cap-table td:first-child {
+  width: 30%;
+  min-width: 0;
+  max-width: none;
+}
+.msb-cap-table th:not(:first-child),
+.msb-cap-table td:not(:first-child) {
+  width: 14%;
+  min-width: 0;
+  max-width: none;
+  text-align: center;
+  white-space: nowrap;
+}
+.msb-cap-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.2rem;
+  border-radius: 9999px;
+  cursor: help;
+}
+.msb-cap-icon:focus-visible {
+  outline: 2px solid var(--msb-code-header-text);
+  outline-offset: 2px;
+}
+span:has(> .msb-cap-icon) {
+  text-decoration: none !important;
+  border-bottom: 0 !important;
+}
+
+/* Separate platform docs from Examples, Changelog, Enterprise and Playground. */
+#navbar .nav-tabs-item[href="/guide"] { margin-left: 1rem; }
+#navbar .nav-tabs-item[href="/guide"]::before {
+  content: "";
+  position: absolute;
+  left: -1.25rem;
+  height: 1rem;
+  border-left: 1px solid currentColor;
+  opacity: .3;
 }

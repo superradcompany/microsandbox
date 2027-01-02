@@ -4,6 +4,10 @@ sidebarTitle: "Week of the 4th"
 description: "Outbound SOCKS proxies for sandbox traffic, SOCKS5 UDP relay and proxy authentication, and a fix for upgrades from earlier releases."
 ---
 
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
 <Tip>
   **Released this week:** [v0.6.17](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.17)
 </Tip>
@@ -18,13 +22,13 @@ Sandboxes can now route their outbound TCP traffic through an external SOCKS4 or
 msb run python --proxy socks5://127.0.0.1:1080
 ```
 
-See [Proxy](/networking/outbound-proxy).
+See [Proxy](/desktop/native/networking/outbound-proxy).
 
 **SOCKS5 UDP relay and proxy authentication**
 
 SOCKS5 proxies now carry non-DNS UDP traffic in addition to TCP. Both proxy types also support authentication. SOCKS4 accepts an optional user ID, and SOCKS5 accepts a username and a password read from a host environment variable. The password stays out of your code and shell history.
 
-See [SOCKS4 user ID](/networking/outbound-proxy#socks4-user-id) and [SOCKS5 credentials](/networking/outbound-proxy#socks5-credentials).
+See [SOCKS4 user ID](/desktop/native/networking/outbound-proxy#socks4-user-id) and [SOCKS5 credentials](/desktop/native/networking/outbound-proxy#socks5-credentials).
 
 ## Bug fixes
 

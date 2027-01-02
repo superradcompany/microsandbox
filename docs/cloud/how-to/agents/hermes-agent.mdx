@@ -1,0 +1,202 @@
+---
+title: Hermes Agent
+sidebarTitle: Hermes Agent
+"og:title": Run Hermes Agent on Cloud - Microsandbox
+description: Set up Hermes Agent from its official image and persist its state on Microsandbox Cloud
+icon: "/images/recipes/agents/hermes-agent.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+Hermes Agent's source installer brings in a large Python, Node.js, browser, and media toolchain. Use the official image instead: it contains the complete application and stores mutable state under `/opt/data`.
+
+<Note>
+  The official image uses s6-overlay. `--init auto` is required so its `/init` entrypoint becomes guest PID 1 rather than running as an ordinary child process. The image is approximately 900 MB compressed, so the first Cloud pull may take a couple of minutes.
+</Note>
+
+## Set up Hermes Agent
+
+<Steps>
+<Step title="Create the state volume">
+
+Pre-create the named volume before mounting it (Cloud rejects inline volume creation):
+
+```sh
+msb volume create --remote hermes-data
+```
+
+</Step>
+
+<Step title="Run setup">
+
+Start an interactive setup sandbox with the volume mounted at `/opt/data`:
+
+<CodeGroup>
+```sh macOS & Linux
+msb run --remote -t --name hermes-setup \
+  --cpus 2 --memory 4G --root-disk 2G \
+  -v hermes-data:/opt/data \
+  --init auto \
+  nousresearch/hermes-agent:v2026.7.20 -- setup
+```
+
+```powershell Windows
+msb run --remote -t --name hermes-setup `
+  --cpus 2 --memory 4G --root-disk 2G `
+  -v hermes-data:/opt/data `
+  --init auto `
+  nousresearch/hermes-agent:v2026.7.20 -- setup
+```
+</CodeGroup>
+
+Follow the setup wizard to configure a model provider and any messaging integrations. Everything written to `/opt/data` survives sandbox replacement in the `hermes-data` volume.
+
+</Step>
+
+<Step title="Verify the installation">
+
+After setup exits, inspect the pinned image in a temporary Cloud sandbox:
+
+<CodeGroup>
+```sh macOS & Linux
+msb run --remote \
+  --entrypoint hermes \
+  nousresearch/hermes-agent:v2026.7.20 -- --version
+```
+
+```powershell Windows
+msb run --remote `
+  --entrypoint hermes `
+  nousresearch/hermes-agent:v2026.7.20 -- --version
+```
+</CodeGroup>
+
+The tested image reports Hermes Agent `v0.19.0 (2026.7.20)`, and the unnamed temporary sandbox is removed automatically when it stops.
+
+</Step>
+
+<Step title="Run the gateway API">
+
+Generate a strong API key in your host shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export HERMES_API_KEY="$(openssl rand -hex 32)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:HERMES_API_KEY = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create a persistent gateway sandbox using the `hermes-data` volume and launch the gateway in its own session (Cloud rejects local `-p` port publishing):
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name hermes-gateway \
+  --cpus 2 --memory 4G --root-disk 2G \
+  -e API_SERVER_ENABLED=true \
+  -e API_SERVER_HOST=0.0.0.0 \
+  -e API_SERVER_KEY="$HERMES_API_KEY" \
+  -v hermes-data:/opt/data \
+  --init auto \
+  nousresearch/hermes-agent:v2026.7.20
+msb exec --remote --no-tty hermes-gateway -- \
+  sh -c 'setsid hermes gateway run >/tmp/hermes.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name hermes-gateway `
+  --cpus 2 --memory 4G --root-disk 2G `
+  -e API_SERVER_ENABLED=true `
+  -e API_SERVER_HOST=0.0.0.0 `
+  -e "API_SERVER_KEY=$env:HERMES_API_KEY" `
+  -v hermes-data:/opt/data `
+  --init auto `
+  nousresearch/hermes-agent:v2026.7.20
+msb exec --remote --no-tty hermes-gateway -- `
+  sh -c 'setsid hermes gateway run >/tmp/hermes.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+Watch the gateway start with:
+
+```sh
+msb exec --remote hermes-gateway -- tail -f /tmp/hermes.log
+```
+
+</Step>
+
+<Step title="Access the gateway API">
+
+Choose either a public HTTPS URL or private SSH port forwarding:
+
+- **Public HTTPS URL (Service):** Expose port `8642` with a [Cloud Service](/cloud/sandboxes/services) (requires `MSB_BACKEND=remote` or a Cloud profile):
+
+  ```sh
+  msb service create hermes-gw --target hermes-gateway:8642
+  ```
+
+  Service URLs are public and TLS-terminated by Microsandbox Cloud. Keep `API_SERVER_KEY` set to a strong random key before creating the Service.
+
+- **Private access (Hosted SSH):** Keep the gateway off the public internet and forward port `8642` over [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh). Add your public key in the sandbox's **SSH Keys** tab, then replace `<slug>` with the sandbox slug shown in the dashboard:
+
+  ```sh
+  ssh -i ~/.ssh/id_ed25519 -L 8642:127.0.0.1:8642 <slug>@msb.run
+  ```
+
+  While the SSH session stays open, reach the gateway API locally at `http://127.0.0.1:8642`.
+
+<Warning>
+  Do not expose the API or dashboard on a public Service URL without authentication. For outbound model-provider credentials, consider injecting keys with the Cloud [secrets workflow](/cloud/sandboxes/secrets) (`--secret 'ENV_VAR@host'`).
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+If you created a Service, remove it first:
+
+```sh
+msb service rm hermes-gw
+```
+
+Stop and remove the setup and gateway sandboxes:
+
+```sh
+msb stop --remote hermes-setup hermes-gateway
+msb rm --remote hermes-setup hermes-gateway
+```
+
+Remove persisted Hermes state only when you no longer need it:
+
+```sh
+msb volume rm --remote hermes-data
+```
+
+Clear the API key from your host shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset HERMES_API_KEY
+```
+
+```powershell Windows
+Remove-Item Env:HERMES_API_KEY
+```
+</CodeGroup>
+
+Keep `hermes-data` to preserve configuration, sessions, memories, skills, and credentials.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Hermes Agent Docker image guide](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/docker.md)
+- [Cloud Services](/cloud/sandboxes/services)
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)
