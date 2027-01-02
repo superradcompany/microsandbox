@@ -808,6 +808,10 @@ msb copy ./local.txt devbox:/tmp/local.txt
 msb copy devbox:/tmp/out.txt ./out.txt
 msb copy devbox:/tmp/a devbox:/tmp/b
 msb copy devbox:/tmp/a otherbox:/tmp/a
+
+# Skip node_modules at any depth, and only the root-level web/dist directory
+msb copy --exclude node_modules --exclude 'web/dist' ./project devbox:/project
+msb copy --exclude 'node_modules,*.log' devbox:/project ./project
 ```
 </CodeGroup>
 
@@ -815,9 +819,12 @@ Supports host-to-sandbox, sandbox-to-host, and copies within or between sandboxe
 
 Stopped sandboxes start temporarily, as with [`msb exec`](#msb-exec). Alias: `msb cp`.
 
+`--exclude` skips matching entries inside the copied directory; patterns apply to a host-to-sandbox, sandbox-to-host, sandbox-to-sandbox, or same-sandbox copy alike. A pattern without `/` matches an entry name at any depth (`node_modules` skips every file or directory named `node_modules`). A pattern containing `/` matches the source-relative path (`web/dist` skips only the top-level `web/dist`; `/secrets` or `./secrets` pins a name to the source root). A matching directory is skipped whole. Repeat `--exclude` or separate patterns with commas; commas inside a glob character class such as `file[,_].txt` are not separators. The source path itself and the destination path are never filtered.
+
 | Flag | Description |
 |------|-------------|
 | `-q`, `--quiet` | Suppress progress output |
+| `--exclude <PATTERN>` | Glob pattern of source-relative paths or names to skip; repeatable or comma-separated |
 
 <span id="msb-sandbox-logs" />
 

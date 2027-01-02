@@ -53,6 +53,7 @@ console.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures.workspace = true
+glob = "0.3"
 indicatif.workspace = true
 ipnetwork = { workspace = true, optional = true }
 libc.workspace = true

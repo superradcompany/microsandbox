@@ -17,7 +17,7 @@ use microsandbox_protocol::{
 };
 use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 
-use super::copy_sandbox_to_local;
+use super::{CopyFilter, copy_sandbox_to_local};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -226,7 +226,12 @@ async fn copy_destination_child() {
     let backend = Arc::new(CopyBackend(local));
     let fs = SandboxFsOps::with_backend(backend, "copy-fixture");
 
-    copy_sandbox_to_local(&fs, &source, Path::new(&destination))
-        .await
-        .unwrap();
+    copy_sandbox_to_local(
+        &fs,
+        &source,
+        Path::new(&destination),
+        &CopyFilter::default(),
+    )
+    .await
+    .unwrap();
 }

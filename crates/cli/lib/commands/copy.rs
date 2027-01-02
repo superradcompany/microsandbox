@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use clap::Args;
 use futures::future::BoxFuture;
+use glob::{MatchOptions, Pattern};
 use microsandbox::sandbox::{FsEntryKind, FsMetadata, FsSetAttrs, SandboxFsOps};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -47,6 +48,13 @@ pub struct CopyArgs {
     /// Suppress progress output.
     #[arg(short, long)]
     pub quiet: bool,
+
+    /// Glob patterns of entries inside the copied directory to skip. Repeat
+    /// or separate with commas. A pattern without `/` matches an entry name at
+    /// any depth; a pattern with `/` matches the path relative to the source
+    /// root. Matching directories are skipped whole.
+    #[arg(long = "exclude", value_name = "PATTERN", action = clap::ArgAction::Append)]
+    pub exclude: Vec<String>,
 }
 
 /// A parsed copy endpoint.
@@ -54,6 +62,21 @@ pub struct CopyArgs {
 enum Endpoint {
     Local(PathBuf),
     Sandbox { name: String, path: String },
+}
+
+/// One validated `--exclude` pattern.
+#[derive(Debug, Clone)]
+struct ExcludePattern {
+    pattern: Pattern,
+    /// Whether the pattern contains `/` and therefore matches the path
+    /// relative to the copy root instead of a single entry name.
+    anchored: bool,
+}
+
+/// Validated `--exclude` patterns applied while walking a copied tree.
+#[derive(Debug, Clone, Default)]
+struct CopyFilter {
+    patterns: Vec<ExcludePattern>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -85,12 +108,49 @@ impl Endpoint {
     }
 }
 
+impl CopyFilter {
+    /// Compile the user's `--exclude` values, rejecting empty or malformed patterns.
+    fn new(raw_patterns: &[String]) -> anyhow::Result<Self> {
+        let mut compiled = Vec::new();
+        for raw in raw_patterns {
+            for pattern in split_exclude_list(raw) {
+                let without_slashes = pattern.trim_end_matches('/');
+                if without_slashes.trim().is_empty() {
+                    anyhow::bail!("--exclude pattern must not be empty");
+                }
+                let anchored = without_slashes.contains('/');
+                let text = without_slashes.strip_prefix('/').unwrap_or(without_slashes);
+                let text = text.strip_prefix("./").unwrap_or(text);
+                let pattern = Pattern::new(text).map_err(|error| {
+                    anyhow::anyhow!("invalid --exclude pattern {pattern:?}: {error}")
+                })?;
+                compiled.push(ExcludePattern { pattern, anchored });
+            }
+        }
+        Ok(Self { patterns: compiled })
+    }
+
+    /// Whether an entry with the given source-relative path and name is excluded.
+    fn excludes(&self, relative: &str, name: &str) -> bool {
+        let options = MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        self.patterns.iter().any(|exclude| {
+            let subject = if exclude.anchored { relative } else { name };
+            exclude.pattern.matches_with(subject, options)
+        })
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
 /// Execute the `msb copy` command.
 pub async fn run(args: CopyArgs) -> anyhow::Result<()> {
+    let filter = CopyFilter::new(&args.exclude)?;
     let source = Endpoint::parse(&args.source)?;
     let destination = Endpoint::parse(&args.destination)?;
 
@@ -98,14 +158,14 @@ pub async fn run(args: CopyArgs) -> anyhow::Result<()> {
         (Endpoint::Local(src), Endpoint::Sandbox { name, path }) => {
             let sandbox = super::resolve_and_start(&name, args.quiet).await?;
             let fs = sandbox.fs();
-            let result = copy_local_to_sandbox(&fs, &src, &path).await;
+            let result = copy_local_to_sandbox(&fs, &src, &path, &filter).await;
             super::maybe_stop(&sandbox).await;
             result
         }
         (Endpoint::Sandbox { name, path }, Endpoint::Local(dst)) => {
             let sandbox = super::resolve_and_start(&name, args.quiet).await?;
             let fs = sandbox.fs();
-            let result = copy_sandbox_to_local(&fs, &path, &dst).await;
+            let result = copy_sandbox_to_local(&fs, &path, &dst, &filter).await;
             super::maybe_stop(&sandbox).await;
             result
         }
@@ -122,7 +182,7 @@ pub async fn run(args: CopyArgs) -> anyhow::Result<()> {
             if src_name == dst_name {
                 let sandbox = super::resolve_and_start(&src_name, args.quiet).await?;
                 let fs = sandbox.fs();
-                let result = copy_sandbox_to_sandbox(&fs, &src_path, &dst_path).await;
+                let result = copy_sandbox_to_sandbox(&fs, &src_path, &dst_path, &filter).await;
                 super::maybe_stop(&sandbox).await;
                 return result;
             }
@@ -138,7 +198,8 @@ pub async fn run(args: CopyArgs) -> anyhow::Result<()> {
             let src_fs = src_sandbox.fs();
             let dst_fs = dst_sandbox.fs();
             let result =
-                copy_sandbox_to_other_sandbox(&src_fs, &src_path, &dst_fs, &dst_path).await;
+                copy_sandbox_to_other_sandbox(&src_fs, &src_path, &dst_fs, &dst_path, &filter)
+                    .await;
             super::maybe_stop(&dst_sandbox).await;
             super::maybe_stop(&src_sandbox).await;
             result
@@ -150,17 +211,27 @@ pub async fn run(args: CopyArgs) -> anyhow::Result<()> {
 }
 
 /// Copy a host path into a sandbox.
-async fn copy_local_to_sandbox(fs: &SandboxFsOps, src: &Path, dst: &str) -> anyhow::Result<()> {
+async fn copy_local_to_sandbox(
+    fs: &SandboxFsOps,
+    src: &Path,
+    dst: &str,
+    filter: &CopyFilter,
+) -> anyhow::Result<()> {
     let metadata = tokio::fs::symlink_metadata(src)
         .await
         .with_context(|| format!("stat {}", src.display()))?;
     let basename = local_basename(src)?;
     let dst = sandbox_destination(fs, dst, basename).await?;
-    copy_local_entry_to_sandbox(fs, src.to_path_buf(), dst, metadata).await
+    copy_local_entry_to_sandbox(fs, src.to_path_buf(), dst, metadata, filter, String::new()).await
 }
 
 /// Copy a sandbox path to the host.
-async fn copy_sandbox_to_local(fs: &SandboxFsOps, src: &str, dst: &Path) -> anyhow::Result<()> {
+async fn copy_sandbox_to_local(
+    fs: &SandboxFsOps,
+    src: &str,
+    dst: &Path,
+    filter: &CopyFilter,
+) -> anyhow::Result<()> {
     let metadata = fs
         .stat_with_follow(src, false)
         .await
@@ -170,11 +241,11 @@ async fn copy_sandbox_to_local(fs: &SandboxFsOps, src: &str, dst: &Path) -> anyh
 
     #[cfg(unix)]
     {
-        copy_sandbox_to_local_unix(fs, src, &dst, metadata).await
+        copy_sandbox_to_local_unix(fs, src, &dst, metadata, filter).await
     }
     #[cfg(windows)]
     {
-        copy_sandbox_to_local_windows(fs, src, &dst, metadata).await
+        copy_sandbox_to_local_windows(fs, src, &dst, metadata, filter).await
     }
 }
 
@@ -185,6 +256,7 @@ async fn copy_sandbox_to_local_unix(
     src: &str,
     dst: &Path,
     metadata: FsMetadata,
+    filter: &CopyFilter,
 ) -> anyhow::Result<()> {
     let parent = dst
         .parent()
@@ -214,6 +286,8 @@ async fn copy_sandbox_to_local_unix(
             PathBuf::new(),
             &copied_tree,
             metadata,
+            filter,
+            String::new(),
         )
         .await;
     }
@@ -224,6 +298,8 @@ async fn copy_sandbox_to_local_unix(
         destination_path,
         &destination_root,
         metadata,
+        filter,
+        String::new(),
     )
     .await
 }
@@ -235,6 +311,7 @@ async fn copy_sandbox_to_local_windows(
     src: &str,
     dst: &Path,
     metadata: FsMetadata,
+    filter: &CopyFilter,
 ) -> anyhow::Result<()> {
     let parent = dst
         .parent()
@@ -264,6 +341,8 @@ async fn copy_sandbox_to_local_windows(
             PathBuf::new(),
             &copied_tree,
             metadata,
+            filter,
+            String::new(),
         )
         .await;
     }
@@ -274,19 +353,26 @@ async fn copy_sandbox_to_local_windows(
         destination_path,
         &destination_root,
         metadata,
+        filter,
+        String::new(),
     )
     .await
 }
 
 /// Copy a sandbox path within the same sandbox.
-async fn copy_sandbox_to_sandbox(fs: &SandboxFsOps, src: &str, dst: &str) -> anyhow::Result<()> {
+async fn copy_sandbox_to_sandbox(
+    fs: &SandboxFsOps,
+    src: &str,
+    dst: &str,
+    filter: &CopyFilter,
+) -> anyhow::Result<()> {
     let metadata = fs
         .stat_with_follow(src, false)
         .await
         .with_context(|| format!("stat {src}"))?;
     let basename = guest_basename(src)?;
     let dst = sandbox_destination(fs, dst, basename).await?;
-    copy_sandbox_entry_to_sandbox(fs, src.to_string(), dst, metadata).await
+    copy_sandbox_entry_to_sandbox(fs, src.to_string(), dst, metadata, filter, String::new()).await
 }
 
 /// Copy a sandbox path into another sandbox.
@@ -295,6 +381,7 @@ async fn copy_sandbox_to_other_sandbox(
     src: &str,
     dst_fs: &SandboxFsOps,
     dst: &str,
+    filter: &CopyFilter,
 ) -> anyhow::Result<()> {
     let metadata = src_fs
         .stat_with_follow(src, false)
@@ -302,7 +389,16 @@ async fn copy_sandbox_to_other_sandbox(
         .with_context(|| format!("stat {src}"))?;
     let basename = guest_basename(src)?;
     let dst = sandbox_destination(dst_fs, dst, basename).await?;
-    copy_sandbox_entry_to_other_sandbox(src_fs, src.to_string(), dst_fs, dst, metadata).await
+    copy_sandbox_entry_to_other_sandbox(
+        src_fs,
+        src.to_string(),
+        dst_fs,
+        dst,
+        metadata,
+        filter,
+        String::new(),
+    )
+    .await
 }
 
 /// Recursively copy a host entry into a sandbox.
@@ -311,6 +407,8 @@ fn copy_local_entry_to_sandbox<'a>(
     src: PathBuf,
     dst: String,
     metadata: std::fs::Metadata,
+    filter: &'a CopyFilter,
+    relative: String,
 ) -> BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
         if metadata.is_dir() {
@@ -321,14 +419,26 @@ fn copy_local_entry_to_sandbox<'a>(
                 .await
                 .with_context(|| format!("read directory {}", src.display()))?;
             while let Some(entry) = entries.next_entry().await? {
+                let child_name = entry.file_name();
+                let child_name = child_name.to_string_lossy();
+                let child_relative = join_relative(&relative, &child_name);
+                if filter.excludes(&child_relative, &child_name) {
+                    continue;
+                }
                 let child_src = entry.path();
                 let child_metadata = tokio::fs::symlink_metadata(&child_src)
                     .await
                     .with_context(|| format!("stat {}", child_src.display()))?;
-                let child_name = entry.file_name();
-                let child_name = child_name.to_string_lossy();
                 let child_dst = guest_join(&dst, &child_name);
-                copy_local_entry_to_sandbox(fs, child_src, child_dst, child_metadata).await?;
+                copy_local_entry_to_sandbox(
+                    fs,
+                    child_src,
+                    child_dst,
+                    child_metadata,
+                    filter,
+                    child_relative,
+                )
+                .await?;
             }
             return Ok(());
         }
@@ -359,6 +469,8 @@ fn copy_sandbox_entry_to_local_unix<'a>(
     dst: PathBuf,
     root: &'a host::CopyRoot,
     metadata: FsMetadata,
+    filter: &'a CopyFilter,
+    relative: String,
 ) -> BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
         match metadata.kind {
@@ -367,6 +479,10 @@ fn copy_sandbox_entry_to_local_unix<'a>(
 
                 for entry in fs.list(&src).await? {
                     let child_name = guest_basename(&entry.path)?;
+                    let child_relative = join_relative(&relative, child_name);
+                    if filter.excludes(&child_relative, child_name) {
+                        continue;
+                    }
                     let child_src = guest_join(&src, child_name);
                     let child_dst = dst.join(child_name);
                     let child_metadata = fs.stat_with_follow(&child_src, false).await?;
@@ -376,6 +492,8 @@ fn copy_sandbox_entry_to_local_unix<'a>(
                         child_dst,
                         root,
                         child_metadata,
+                        filter,
+                        child_relative,
                     )
                     .await?;
                 }
@@ -409,6 +527,8 @@ fn copy_sandbox_entry_to_local_windows<'a>(
     dst: PathBuf,
     root: &'a host::CopyRoot,
     metadata: FsMetadata,
+    filter: &'a CopyFilter,
+    relative: String,
 ) -> BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
         match metadata.kind {
@@ -417,6 +537,10 @@ fn copy_sandbox_entry_to_local_windows<'a>(
 
                 for entry in fs.list(&src).await? {
                     let child_name = guest_basename(&entry.path)?;
+                    let child_relative = join_relative(&relative, child_name);
+                    if filter.excludes(&child_relative, child_name) {
+                        continue;
+                    }
                     let child_src = guest_join(&src, child_name);
                     let child_dst = dst.join(child_name);
                     let child_metadata = fs.stat_with_follow(&child_src, false).await?;
@@ -426,6 +550,8 @@ fn copy_sandbox_entry_to_local_windows<'a>(
                         child_dst,
                         root,
                         child_metadata,
+                        filter,
+                        child_relative,
                     )
                     .await?;
                 }
@@ -534,6 +660,8 @@ fn copy_sandbox_entry_to_sandbox<'a>(
     src: String,
     dst: String,
     metadata: FsMetadata,
+    filter: &'a CopyFilter,
+    relative: String,
 ) -> BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
         match metadata.kind {
@@ -543,10 +671,22 @@ fn copy_sandbox_entry_to_sandbox<'a>(
 
                 for entry in fs.list(&src).await? {
                     let child_name = guest_basename(&entry.path)?;
+                    let child_relative = join_relative(&relative, child_name);
+                    if filter.excludes(&child_relative, child_name) {
+                        continue;
+                    }
                     let child_src = guest_join(&src, child_name);
                     let child_dst = guest_join(&dst, child_name);
                     let child_metadata = fs.stat_with_follow(&child_src, false).await?;
-                    copy_sandbox_entry_to_sandbox(fs, child_src, child_dst, child_metadata).await?;
+                    copy_sandbox_entry_to_sandbox(
+                        fs,
+                        child_src,
+                        child_dst,
+                        child_metadata,
+                        filter,
+                        child_relative,
+                    )
+                    .await?;
                 }
             }
             FsEntryKind::Symlink => {
@@ -573,6 +713,8 @@ fn copy_sandbox_entry_to_other_sandbox<'a>(
     dst_fs: &'a SandboxFsOps,
     dst: String,
     metadata: FsMetadata,
+    filter: &'a CopyFilter,
+    relative: String,
 ) -> BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
         match metadata.kind {
@@ -582,6 +724,10 @@ fn copy_sandbox_entry_to_other_sandbox<'a>(
 
                 for entry in src_fs.list(&src).await? {
                     let child_name = guest_basename(&entry.path)?;
+                    let child_relative = join_relative(&relative, child_name);
+                    if filter.excludes(&child_relative, child_name) {
+                        continue;
+                    }
                     let child_src = guest_join(&src, child_name);
                     let child_dst = guest_join(&dst, child_name);
                     let child_metadata = src_fs.stat_with_follow(&child_src, false).await?;
@@ -591,6 +737,8 @@ fn copy_sandbox_entry_to_other_sandbox<'a>(
                         dst_fs,
                         child_dst,
                         child_metadata,
+                        filter,
+                        child_relative,
                     )
                     .await?;
                 }
@@ -851,6 +999,36 @@ fn guest_join(parent: &str, child: &str) -> String {
     }
 }
 
+/// Split a comma-separated `--exclude` value without splitting commas inside
+/// a glob character class such as `file[,_].txt`.
+fn split_exclude_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_class = false;
+    for (index, ch) in raw.char_indices() {
+        match ch {
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            ',' if !in_class => {
+                parts.push(&raw[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+/// Join an entry name onto a `/`-separated source-relative path.
+fn join_relative(relative: &str, name: &str) -> String {
+    if relative.is_empty() {
+        name.to_string()
+    } else {
+        format!("{relative}/{name}")
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -974,5 +1152,109 @@ mod tests {
         assert!(!is_valid_windows_file_name("CON.txt"));
         assert!(!is_valid_windows_file_name("LPT¹.log"));
         assert!(!is_valid_windows_file_name("trailing."));
+    }
+
+    #[test]
+    fn exclude_rejects_empty_and_malformed_patterns() {
+        for patterns in [
+            vec!["".to_string()],
+            vec!["  ".to_string()],
+            vec!["/".to_string()],
+            vec!["[".to_string()],
+            vec!["a**b".to_string()],
+        ] {
+            assert!(
+                CopyFilter::new(&patterns).is_err(),
+                "pattern {patterns:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_without_slash_matches_an_entry_name_at_any_depth() {
+        let filter = CopyFilter::new(&[
+            "node_modules".to_string(),
+            ".git".to_string(),
+            "*.log".to_string(),
+        ])
+        .unwrap();
+
+        assert!(filter.excludes("node_modules", "node_modules"));
+        assert!(filter.excludes("web/node_modules", "node_modules"));
+        assert!(filter.excludes(".git", ".git"));
+        assert!(filter.excludes("vendor/x/.git", ".git"));
+        assert!(filter.excludes("build/out.log", "out.log"));
+        assert!(filter.excludes("out.log", "out.log"));
+        assert!(!filter.excludes("src/main.rs", "main.rs"));
+        assert!(!filter.excludes("src/logger.rs", "logger.rs"));
+        assert!(!filter.excludes("node_modules_cache", "node_modules_cache"));
+    }
+
+    #[test]
+    fn exclude_with_slash_matches_the_source_relative_path() {
+        let filter = CopyFilter::new(&[
+            "build/*.o".to_string(),
+            "docs/drafts/**".to_string(),
+            "./web/dist".to_string(),
+            "/secrets".to_string(),
+        ])
+        .unwrap();
+
+        assert!(filter.excludes("build/a.o", "a.o"));
+        assert!(!filter.excludes("nested/build/a.o", "a.o"));
+        // A trailing `/**` skips everything beneath the directory, leaving
+        // the directory itself, like a gitignore pattern.
+        assert!(!filter.excludes("docs/drafts", "drafts"));
+        assert!(filter.excludes("docs/drafts/a", "a"));
+        assert!(filter.excludes("docs/drafts/a/b.md", "b.md"));
+        // A matching directory prunes its subtree in the walker; the filter
+        // itself only sees paths relative to the source root.
+        assert!(filter.excludes("web/dist", "dist"));
+        assert!(!filter.excludes("web/dist/app.js", "app.js"));
+        assert!(!filter.excludes("other/web/dist", "dist"));
+        assert!(filter.excludes("secrets", "secrets"));
+        assert!(!filter.excludes("secrets/key.txt", "key.txt"));
+    }
+
+    #[test]
+    fn exclude_trailing_slash_is_ignored_for_directory_patterns() {
+        let filter = CopyFilter::new(&["node_modules/".to_string(), "tmp/".to_string()]).unwrap();
+        assert!(filter.excludes("node_modules", "node_modules"));
+        assert!(filter.excludes("tmp", "tmp"));
+        assert!(filter.excludes("a/tmp", "tmp"));
+    }
+
+    #[test]
+    fn exclude_leading_dot_slash_anchors_to_the_source_root() {
+        let filter = CopyFilter::new(&["./node_modules".to_string()]).unwrap();
+        assert!(filter.excludes("node_modules", "node_modules"));
+        assert!(!filter.excludes("a/node_modules", "node_modules"));
+    }
+
+    #[test]
+    fn exclude_preserves_trailing_spaces_in_patterns() {
+        let filter = CopyFilter::new(&["report ".to_string()]).unwrap();
+        assert!(filter.excludes("report ", "report "));
+        assert!(!filter.excludes("report", "report"));
+    }
+
+    #[test]
+    fn exclude_comma_splits_only_outside_character_classes() {
+        let filter =
+            CopyFilter::new(&["node_modules,*.log,file[,_].txt,src/*.rs".to_string()]).unwrap();
+        assert!(filter.excludes("node_modules", "node_modules"));
+        assert!(filter.excludes("out.log", "out.log"));
+        assert!(filter.excludes("file,.txt", "file,.txt"));
+        assert!(filter.excludes("file_.txt", "file_.txt"));
+        assert!(filter.excludes("src/main.rs", "main.rs"));
+        assert!(!filter.excludes("src/Cargo.toml", "Cargo.toml"));
+        assert!(!filter.excludes("out.log2", "out.log2"));
+    }
+
+    #[test]
+    fn join_relative_separates_components_with_slash() {
+        assert_eq!(join_relative("", "a"), "a");
+        assert_eq!(join_relative("a", "b"), "a/b");
+        assert_eq!(join_relative("a/b", "c.txt"), "a/b/c.txt");
     }
 }

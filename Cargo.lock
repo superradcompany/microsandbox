@@ -4245,6 +4245,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "futures",
+ "glob",
  "indicatif",
  "ipnetwork",
  "libc",

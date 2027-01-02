@@ -1,5 +1,6 @@
 //! Consolidated live microVM CLI integration tests for `microsandbox-cli`.
 
+mod copy_exclude;
 mod exec_lifecycle;
 mod exec_stdin;
 mod exec_stream;
