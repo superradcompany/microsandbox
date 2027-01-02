@@ -2,7 +2,7 @@
 
 // Keep the CLI shim usable without loading a native addon. Its pair lookup
 // follows setup::resolve_runtime: explicit paths, resolved home, then package.
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { homedir } = require("node:os");
@@ -109,18 +109,38 @@ function main() {
     process.exitCode = 127;
     return;
   }
-  const result = spawnSync(resolved.path, process.argv.slice(2), { stdio: "inherit" });
-  if (result.error) {
-    console.error(`microsandbox: failed to run ${resolved.path}: ${result.error.message}`);
+  // A signal sent only to this process must not leave msb running without it.
+  // Listen before the spawn, so there is no moment when a signal is missed.
+  // On Windows kill() terminates msb, and the console already sends it Ctrl+C.
+  let child;
+  const windows = process.platform === "win32";
+  const signals = windows ? ["SIGINT"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of signals) {
+    process.on(signal, () => {
+      if (!windows) child?.kill(signal);
+    });
+  }
+  const fail = (error) => {
+    console.error(`microsandbox: failed to run ${resolved.path}: ${error.message}`);
     process.exitCode = 127;
+  };
+  try {
+    child = spawn(resolved.path, process.argv.slice(2), { stdio: "inherit" });
+  } catch (error) {
+    fail(error);
     return;
   }
-  if (result.signal) {
-    process.kill(process.pid, result.signal);
+  child.on("error", fail);
+  child.on("exit", (code, signal) => {
+    if (!signal) {
+      process.exitCode = code ?? 0;
+      return;
+    }
+    // End the same way as msb, without the handlers above catching it.
+    for (const name of signals) process.removeAllListeners(name);
+    process.kill(process.pid, signal);
     process.exitCode = 1;
-    return;
-  }
-  process.exitCode = result.status ?? 0;
+  });
 }
 
 if (require.main === module) main();
