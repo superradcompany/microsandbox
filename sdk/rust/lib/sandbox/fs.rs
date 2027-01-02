@@ -1680,38 +1680,54 @@ pub(crate) mod agent {
         resolve_filesystem_bulk_read_window(advertised)
     }
 
-    /// Cancels an in-flight bulk stream setup if the caller drops or times out
-    /// before `FsReadStream`/`FsWriteSink` takes ownership. Callers retain their
-    /// own `FsHandle` guard until setup succeeds, so this guard only sends
-    /// `BulkCancel` and never double-closes the file handle.
+    /// Cancels an in-flight bulk stream setup and closes any transferred handle in
+    /// order (`BulkCancel` before `CloseHandle`) if the caller drops or times out
+    /// before `FsReadStream`/`FsWriteSink` takes ownership.
     struct PendingFsStreamGuard {
-        id: u32,
+        id: Option<u32>,
         client: Option<Arc<AgentConnection>>,
+        close_handle: Option<AgentFsHandle>,
         bulk: bool,
     }
 
     impl PendingFsStreamGuard {
-        fn new(id: u32, client: Arc<AgentConnection>, bulk: bool) -> Self {
+        fn new(client: Arc<AgentConnection>, close_handle: Option<AgentFsHandle>) -> Self {
             Self {
-                id,
+                id: None,
                 client: Some(client),
-                bulk,
+                close_handle,
+                bulk: false,
             }
+        }
+
+        fn set_stream(&mut self, id: u32, bulk: bool) {
+            self.id = Some(id);
+            self.bulk = bulk;
         }
 
         fn disarm(mut self) {
             self.client = None;
+            self.close_handle = None;
             self.bulk = false;
         }
     }
 
     impl Drop for PendingFsStreamGuard {
         fn drop(&mut self) {
-            if !self.bulk {
+            let bulk = self.bulk && self.id.is_some();
+            if !bulk && self.close_handle.is_none() {
                 return;
             }
             if let Some(client) = self.client.take() {
-                super::spawn_fs_cleanup(None, self.id, client, None, true, None, None);
+                super::spawn_fs_cleanup(
+                    None,
+                    self.id.unwrap_or(0),
+                    client,
+                    self.close_handle.take(),
+                    bulk,
+                    None,
+                    None,
+                );
             }
         }
     }
@@ -1723,6 +1739,7 @@ pub(crate) mod agent {
         len: Option<u64>,
         close_handle: Option<AgentFsHandle>,
     ) -> MicrosandboxResult<FsReadStream> {
+        let mut guard = PendingFsStreamGuard::new(client.clone(), close_handle);
         let req = FsRequest {
             op: FsOp::Read {
                 handle,
@@ -1734,7 +1751,7 @@ pub(crate) mod agent {
             }),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
-        let guard = PendingFsStreamGuard::new(id, client.clone(), req.bulk.is_some());
+        guard.set_stream(id, req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =
@@ -1813,6 +1830,7 @@ pub(crate) mod agent {
         close_handle: Option<AgentFsHandle>,
         exact_owned_payload: bool,
     ) -> MicrosandboxResult<FsWriteSink> {
+        let mut guard = PendingFsStreamGuard::new(client.clone(), close_handle);
         let req = FsRequest {
             op: FsOp::Write {
                 handle,
@@ -1827,7 +1845,7 @@ pub(crate) mod agent {
             .then(BulkOffer::filesystem_write),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
-        let guard = PendingFsStreamGuard::new(id, client.clone(), req.bulk.is_some());
+        guard.set_stream(id, req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =
@@ -1991,9 +2009,11 @@ pub(crate) mod agent {
         )
         .await?;
         let handle = guard.raw();
+        // Transfer close ownership into `read_handle_stream_on` so cancellation or
+        // setup errors always send `BulkCancel` before `CloseHandle` in one task.
+        guard.transfer_close();
         let mut stream = read_handle_stream_on(client, handle, 0, None, Some(handle)).await?;
         stream.runtime = runtime;
-        guard.transfer_close();
         Ok(stream)
     }
 
@@ -2065,13 +2085,15 @@ pub(crate) mod agent {
         )
         .await?;
         let handle = guard.raw();
+        // Transfer close ownership into `write_handle_stream_on` so cancellation or
+        // setup errors always send `BulkCancel` before `CloseHandle` in one task.
+        guard.transfer_close();
         let mut sink =
             write_handle_stream_on(client, handle, 0, len, Some(handle), prefer_inline).await?;
         sink.retention
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
             .runtime = runtime;
-        guard.transfer_close();
         Ok(sink)
     }
 

@@ -100,6 +100,7 @@ enum FsHandleEntry {
     File {
         owner_id: u32,
         file: Arc<Mutex<tokio::fs::File>>,
+        meta_fd: Arc<std::fs::File>,
         read: bool,
         write: bool,
         append: bool,
@@ -233,6 +234,7 @@ impl FsState {
         &mut self,
         owner_id: u32,
         file: tokio::fs::File,
+        meta_fd: Arc<std::fs::File>,
         read: bool,
         write: bool,
         append: bool,
@@ -245,6 +247,7 @@ impl FsState {
             FsHandleEntry::File {
                 owner_id,
                 file: Arc::new(Mutex::new(file)),
+                meta_fd,
                 read,
                 write,
                 append,
@@ -1033,15 +1036,19 @@ async fn handle_open_file(
 
     let open_path = path.to_string();
     match run_as_user(options.user, move || open_options.open(open_path)).await {
-        Ok(Ok(file)) => match state.insert_file(
-            id,
-            tokio::fs::File::from_std(file),
-            options.read,
-            options.write,
-            options.append,
-            path.to_string(),
-        ) {
-            Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
+        Ok(Ok(file)) => match file.try_clone() {
+            Ok(meta_fd) => match state.insert_file(
+                id,
+                tokio::fs::File::from_std(file),
+                Arc::new(meta_fd),
+                options.read,
+                options.write,
+                options.append,
+                path.to_string(),
+            ) {
+                Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
+                Err(e) => error_response(format!("open: {e}")),
+            },
             Err(e) => error_response(format!("open: {e}")),
         },
         Ok(Err(e)) => error_response(format!("open: {e}")),
@@ -1092,30 +1099,22 @@ async fn handle_read_dir(id: u32, state: &FsState, handle: u64, limit: Option<u3
 
 async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
     match state.handles.get(&handle) {
-        Some(FsHandleEntry::File { file, path, .. }) => {
-            if let Err(e) = state
-                .handles
-                .get(&handle)
-                .expect("entry just matched")
-                .ensure_owner(handle, id)
-            {
+        Some(entry @ FsHandleEntry::File { meta_fd, path, .. }) => {
+            if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fstat: {e}"));
             }
-            let file = file.lock().await;
-            match file.metadata().await {
-                Ok(meta) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
-                    path, &meta,
+            let fd = Arc::clone(meta_fd);
+            let path = path.clone();
+            match tokio::task::spawn_blocking(move || fd.metadata()).await {
+                Ok(Ok(meta)) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
+                    &path, &meta,
                 )))),
+                Ok(Err(e)) => error_response(format!("fstat: {e}")),
                 Err(e) => error_response(format!("fstat: {e}")),
             }
         }
-        Some(FsHandleEntry::Dir { dir, path, .. }) => {
-            if let Err(e) = state
-                .handles
-                .get(&handle)
-                .expect("entry just matched")
-                .ensure_owner(handle, id)
-            {
+        Some(entry @ FsHandleEntry::Dir { dir, path, .. }) => {
+            if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fstat: {e}"));
             }
             let dir = Arc::clone(dir);
@@ -1134,13 +1133,14 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
 
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
     match state.handles.get(&handle) {
-        Some(entry @ FsHandleEntry::File { file, .. }) => {
+        Some(entry @ FsHandleEntry::File { meta_fd, .. }) => {
             if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fsetstat: {e}"));
             }
-            let mut file = file.lock().await;
-            match apply_file_attrs(&mut file, attrs).await {
-                Ok(()) => ok_response(None),
+            let fd = Arc::clone(meta_fd);
+            match tokio::task::spawn_blocking(move || apply_fd_attrs(&fd, attrs)).await {
+                Ok(Ok(())) => ok_response(None),
+                Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
                 Err(e) => error_response(format!("fsetstat: {e}")),
             }
         }
@@ -1152,7 +1152,7 @@ async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttr
                 return error_response("fsetstat: cannot resize directory".into());
             }
             let dir = Arc::clone(dir);
-            match tokio::task::spawn_blocking(move || apply_dir_attrs(&dir.fd, attrs)).await {
+            match tokio::task::spawn_blocking(move || apply_fd_attrs(&dir.fd, attrs)).await {
                 Ok(Ok(())) => ok_response(None),
                 Ok(Err(e)) => error_response(format!("fsetstat: {e}")),
                 Err(e) => error_response(format!("fsetstat: {e}")),
@@ -1509,15 +1509,12 @@ async fn handle_bulk_read_stream(
     mut credit_rx: watch::Receiver<Option<BulkCredit>>,
     tx: &SessionOutputSender,
 ) {
-    {
-        let mut locked = file.lock().await;
-        if let Err(error) = locked.seek(std::io::SeekFrom::Start(offset)).await {
-            send_raw_response(id, false, Some(format!("seek: {error}")), None, tx).await;
-            return;
-        }
+    let mut file = file.lock().await;
+    if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
+        send_raw_response(id, false, Some(format!("seek: {error}")), None, tx).await;
+        return;
     }
 
-    let mut next_offset = offset;
     let mut remaining = len;
     loop {
         if remaining == Some(0) {
@@ -1551,33 +1548,9 @@ async fn handle_bulk_read_stream(
             return;
         };
         let mut payload = vec![0u8; read_len];
-        // Acquire the file mutex only around each read so concurrent metadata
-        // operations on the same handle never stall waiting on bulk credit.
-        // Only re-seek if the file offset actually drifted (e.g. from another
-        // concurrent operation); files like `/dev/kmsg` accept `SEEK_SET(0)`
-        // and sequential reads while rejecting subsequent non-zero seeks.
-        let read_result = {
-            let mut locked = file.lock().await;
-            let seek_res = match locked.stream_position().await {
-                Ok(pos) if pos != next_offset => locked
-                    .seek(std::io::SeekFrom::Start(next_offset))
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("seek: {e}")),
-                _ => Ok(()),
-            };
-            match seek_res {
-                Ok(()) => locked
-                    .read(&mut payload)
-                    .await
-                    .map_err(|e| format!("read: {e}")),
-                Err(e) => Err(e),
-            }
-        };
-        match read_result {
+        match file.read(&mut payload).await {
             Ok(0) => break,
             Ok(read) => {
-                next_offset = next_offset.saturating_add(read as u64);
                 payload.truncate(read);
                 if let Some(remaining) = &mut remaining {
                     *remaining = remaining.saturating_sub(read as u64);
@@ -1612,7 +1585,7 @@ async fn handle_bulk_read_stream(
                 }
             }
             Err(error) => {
-                send_raw_response(id, false, Some(error), None, tx).await;
+                send_raw_response(id, false, Some(format!("read: {error}")), None, tx).await;
                 return;
             }
         }
@@ -1771,52 +1744,27 @@ async fn apply_path_attrs(
     Ok(())
 }
 
-async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
+fn apply_fd_attrs(fd: &std::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
     if let Some(size) = attrs.size {
-        file.set_len(size)
-            .await
-            .map_err(|e| format!("set_len: {e}"))?;
+        fd.set_len(size).map_err(|e| format!("set_len: {e}"))?;
     }
 
     if let Some(mode) = attrs.mode {
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .await
+        fd.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod: {e}"))?;
     }
 
     if attrs.uid.is_some() || attrs.gid.is_some() {
         let uid = attrs.uid.map(|v| v as libc::uid_t).unwrap_or(!0);
         let gid = attrs.gid.map(|v| v as libc::gid_t).unwrap_or(!0);
-        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) };
         if rc != 0 {
             return Err(format!("fchown: {}", std::io::Error::last_os_error()));
         }
     }
 
     if attrs.atime.is_some() || attrs.mtime.is_some() {
-        set_times_fd(file.as_raw_fd(), attrs.atime, attrs.mtime)?;
-    }
-
-    Ok(())
-}
-
-fn apply_dir_attrs(dir: &std::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
-    if let Some(mode) = attrs.mode {
-        dir.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod: {e}"))?;
-    }
-
-    if attrs.uid.is_some() || attrs.gid.is_some() {
-        let uid = attrs.uid.map(|v| v as libc::uid_t).unwrap_or(!0);
-        let gid = attrs.gid.map(|v| v as libc::gid_t).unwrap_or(!0);
-        let rc = unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) };
-        if rc != 0 {
-            return Err(format!("fchown: {}", std::io::Error::last_os_error()));
-        }
-    }
-
-    if attrs.atime.is_some() || attrs.mtime.is_some() {
-        set_times_fd(dir.as_raw_fd(), attrs.atime, attrs.mtime)?;
+        set_times_fd(fd.as_raw_fd(), attrs.atime, attrs.mtime)?;
     }
 
     Ok(())
