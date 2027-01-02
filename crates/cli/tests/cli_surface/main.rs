@@ -11,3 +11,4 @@ mod modify_secret_output;
 mod runtime_version;
 mod service_surface;
 mod snapshot_surface;
+mod stop_cloud;
