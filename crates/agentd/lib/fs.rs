@@ -1129,9 +1129,18 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
 
 async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttrs) -> FsResponse {
     match state.handles.get(&handle) {
-        Some(entry @ FsHandleEntry::File { meta_fd, .. }) => {
+        Some(entry @ FsHandleEntry::File { file, meta_fd, .. }) => {
             if let Err(e) = entry.ensure_owner(handle, id) {
                 return error_response(format!("fsetstat: {e}"));
+            }
+            let mut attrs = attrs;
+            if let Some(size) = attrs.size.take() {
+                // Resize through `tokio::fs::File` so any pending async writes
+                // complete before truncation instead of racing with `meta_fd`.
+                let file = file.lock().await;
+                if let Err(e) = file.set_len(size).await {
+                    return error_response(format!("fsetstat: set_len: {e}"));
+                }
             }
             let fd = Arc::clone(meta_fd);
             match tokio::task::spawn_blocking(move || apply_fd_attrs(&fd, attrs)).await {
