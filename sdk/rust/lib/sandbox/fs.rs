@@ -1680,52 +1680,38 @@ pub(crate) mod agent {
         resolve_filesystem_bulk_read_window(advertised)
     }
 
-    /// Cancels an in-flight bulk stream setup (and closes any owned handle) if the
-    /// caller drops or times out before `FsReadStream`/`FsWriteSink` takes ownership.
+    /// Cancels an in-flight bulk stream setup if the caller drops or times out
+    /// before `FsReadStream`/`FsWriteSink` takes ownership. Callers retain their
+    /// own `FsHandle` guard until setup succeeds, so this guard only sends
+    /// `BulkCancel` and never double-closes the file handle.
     struct PendingFsStreamGuard {
         id: u32,
         client: Option<Arc<AgentConnection>>,
-        close_handle: Option<AgentFsHandle>,
         bulk: bool,
     }
 
     impl PendingFsStreamGuard {
-        fn new(
-            id: u32,
-            client: Arc<AgentConnection>,
-            close_handle: Option<AgentFsHandle>,
-            bulk: bool,
-        ) -> Self {
+        fn new(id: u32, client: Arc<AgentConnection>, bulk: bool) -> Self {
             Self {
                 id,
                 client: Some(client),
-                close_handle,
                 bulk,
             }
         }
 
         fn disarm(mut self) {
             self.client = None;
-            self.close_handle = None;
             self.bulk = false;
         }
     }
 
     impl Drop for PendingFsStreamGuard {
         fn drop(&mut self) {
-            if !self.bulk && self.close_handle.is_none() {
+            if !self.bulk {
                 return;
             }
             if let Some(client) = self.client.take() {
-                super::spawn_fs_cleanup(
-                    None,
-                    self.id,
-                    client,
-                    self.close_handle.take(),
-                    self.bulk,
-                    None,
-                    None,
-                );
+                super::spawn_fs_cleanup(None, self.id, client, None, true, None, None);
             }
         }
     }
@@ -1748,7 +1734,7 @@ pub(crate) mod agent {
             }),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
-        let guard = PendingFsStreamGuard::new(id, client.clone(), close_handle, req.bulk.is_some());
+        let guard = PendingFsStreamGuard::new(id, client.clone(), req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =
@@ -1841,7 +1827,7 @@ pub(crate) mod agent {
             .then(BulkOffer::filesystem_write),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
-        let guard = PendingFsStreamGuard::new(id, client.clone(), close_handle, req.bulk.is_some());
+        let guard = PendingFsStreamGuard::new(id, client.clone(), req.bulk.is_some());
         let bulk = match req.bulk {
             Some(offer) => {
                 let accepted =

@@ -1551,16 +1551,27 @@ async fn handle_bulk_read_stream(
             return;
         };
         let mut payload = vec![0u8; read_len];
-        // Acquire the file mutex only around seek+read so concurrent metadata
+        // Acquire the file mutex only around each read so concurrent metadata
         // operations on the same handle never stall waiting on bulk credit.
+        // Only re-seek if the file offset actually drifted (e.g. from another
+        // concurrent operation); files like `/dev/kmsg` accept `SEEK_SET(0)`
+        // and sequential reads while rejecting subsequent non-zero seeks.
         let read_result = {
             let mut locked = file.lock().await;
-            match locked.seek(std::io::SeekFrom::Start(next_offset)).await {
-                Ok(_) => locked
+            let seek_res = match locked.stream_position().await {
+                Ok(pos) if pos != next_offset => locked
+                    .seek(std::io::SeekFrom::Start(next_offset))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("seek: {e}")),
+                _ => Ok(()),
+            };
+            match seek_res {
+                Ok(()) => locked
                     .read(&mut payload)
                     .await
                     .map_err(|e| format!("read: {e}")),
-                Err(e) => Err(format!("seek: {e}")),
+                Err(e) => Err(e),
             }
         };
         match read_result {
