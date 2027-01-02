@@ -10,7 +10,7 @@ use crate::context::local::creation::{self, CreationStorage};
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox;
 #[cfg(feature = "local")]
-use crate::runtime::{owned_volumes, protected_state};
+use crate::runtime::{launch_contract, owned_volumes, protected_state};
 #[cfg(feature = "local")]
 use crate::{LocalContext, SandboxConfig};
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -209,7 +209,7 @@ pub(super) async fn guard_target_storage(
     config: &SandboxConfig,
 ) -> MicrosandboxResult<CreationStorage> {
     LocalContext::validate_completed_restore(config)?;
-    local.validate_runtime_config(config).await?;
+    launch_contract::validate_runtime_config(config, local.config()).await?;
     owned_volumes::wait_for_disk_release(
         &local.sandboxes_dir().join(name),
         &config.spec.mounts,

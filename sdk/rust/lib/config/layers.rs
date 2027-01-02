@@ -5,10 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-#[cfg(feature = "local")]
-use microsandbox_runtime::launch::LabelRecordingPolicy;
 use microsandbox_types::DeploymentProfile;
-use microsandbox_types::events::MIN_EVENT_BUDGET_BYTES;
 use microsandbox_utils::SECRETS_SUBDIR;
 use tokio::sync::Semaphore;
 
@@ -18,8 +15,6 @@ use super::{
 };
 use crate::context::{ContextKind, ContextSelectionSource};
 use crate::host_file::HostFilePolicy;
-#[cfg(feature = "local")]
-use crate::logs::EventRecordingSelector;
 use crate::sandbox::restore_resources::RestoreResources;
 #[cfg(feature = "ssh")]
 use crate::sandbox::ssh::SshTimeoutPatch;
@@ -63,12 +58,6 @@ pub(crate) struct ConfigLayers<P> {
 impl GlobalConfig {
     /// Validate host runtime settings this platform cannot honor.
     pub(crate) fn validate_runtime(&self) -> MicrosandboxResult<()> {
-        if self.events.max_bytes.get() < MIN_EVENT_BUDGET_BYTES {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "events.max_bytes must be at least {MIN_EVENT_BUDGET_BYTES} bytes"
-            )));
-        }
-
         if cfg!(not(unix)) && self.runtime.strict_host_files {
             return Err(MicrosandboxError::InvalidConfig(
                 "runtime.strict_host_files is supported only on Unix hosts".into(),
@@ -183,9 +172,11 @@ impl BackendConfig {
 
     /// Tests can supply a managed path instead of reading the machine's policy.
     pub(crate) fn load_from(path: &Path, managed_path: Option<&Path>) -> MicrosandboxResult<Self> {
-        let defaults = GlobalConfigPatch::load_from(path)?;
-        let managed = ManagedConfig::load(managed_path)?;
-        Self::new(defaults, managed.overrides).with_source_files(path, managed_path)
+        Self::new(
+            GlobalConfigPatch::load_from(path)?,
+            ManagedConfig::load(managed_path)?.overrides,
+        )
+        .with_source_files(path, managed_path)
     }
 
     /// Retain provenance until local construction; cloud settings need no local path capture.
@@ -449,56 +440,6 @@ impl BackendConfig {
         )
     }
 
-    /// Read the launch selection with managed policy applied to a saved sandbox.
-    #[cfg(feature = "local")]
-    pub(crate) fn event_selectors<'a>(
-        &'a self,
-        config: &'a crate::SandboxConfig,
-    ) -> Option<&'a [EventRecordingSelector]> {
-        self.managed_event_selectors()
-            .or(config.spec.events.record.as_deref())
-    }
-
-    #[cfg(feature = "local")]
-    pub(crate) fn managed_event_selectors(&self) -> Option<&[EventRecordingSelector]> {
-        self.managed.sandbox_defaults.events.record.as_deref()
-    }
-
-    /// Local recording defaults do not apply to remote launches.
-    #[cfg(feature = "cloud")]
-    pub(crate) fn for_cloud(mut self: Arc<Self>) -> Arc<Self> {
-        if self.defaults.sandbox_defaults.events.record.is_some()
-            || self.managed.sandbox_defaults.events.record.is_some()
-        {
-            let config = Arc::make_mut(&mut self);
-            config.defaults.sandbox_defaults.events = Default::default();
-            config.managed.sandbox_defaults.events = Default::default();
-            config.resolved = OnceLock::new();
-        }
-
-        self
-    }
-
-    /// Only the managed source can configure label recording policy.
-    #[cfg(feature = "local")]
-    pub(crate) fn label_recording_policy(&self) -> Option<LabelRecordingPolicy> {
-        let events = &self.managed.events;
-        let exclude_label_prefixes = events.exclude_label_prefixes.clone().flatten();
-        let retain_platform_label_keys = events
-            .retain_platform_label_keys
-            .clone()
-            .unwrap_or_default();
-
-        if exclude_label_prefixes.is_none() && retain_platform_label_keys.is_empty() {
-            return None;
-        }
-
-        Some(LabelRecordingPolicy {
-            exclude_label_prefixes,
-            retain_platform_label_keys,
-        })
-    }
-
     /// Portable settings and caller overrides cannot weaken the administrator's profile.
     pub(crate) fn minimum_snapshot_security(&self) -> microsandbox_types::SecurityProfile {
         SandboxConfigPatch::from_managed(&self.managed)
@@ -601,8 +542,7 @@ mod tests {
     use microsandbox_types::{RootDisk, SandboxResourcesPatch, SandboxSpecPatch};
 
     use super::*;
-    use crate::config::{SandboxDefaultsPatch, SandboxEventsPatch};
-    use crate::logs::{EventCategory, EventRecordingSelector};
+    use crate::config::SandboxDefaultsPatch;
     use crate::secret_store::{SecretStoreMode, SecretStoreSource, backend::SECRET_STORE_ENV_VAR};
 
     #[test]
@@ -915,115 +855,6 @@ mod tests {
                 .unwrap();
 
             assert_eq!(resolved.resolved_config().network.tcp.nagle, expected);
-        }
-    }
-
-    #[test]
-    fn user_and_managed_event_retention_are_layered_per_field() {
-        let home = tempfile::tempdir().unwrap();
-        let user = home.path().join("config.json");
-        let managed = home.path().join("managed.json");
-        std::fs::write(
-            &user,
-            r#"{"events":{"max_age":"12h","max_bytes":2097152,"retain_platform_label_keys":["user.override"]}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &managed,
-            r#"{"overrides":{"events":{"max_bytes":1048576,"exclude_label_prefixes":["platform."],"retain_platform_label_keys":["platform.owner"]}}}"#,
-        )
-        .unwrap();
-
-        let backend = BackendConfig::load_from(&user, Some(&managed))
-            .unwrap()
-            .prepare_for_local_backend(GlobalConfigPatch::new().home(home.path().to_path_buf()))
-            .unwrap();
-        let retention = &backend.resolved_config().events;
-        assert_eq!(retention.max_age.as_secs(), 12 * 60 * 60);
-        assert_eq!(retention.max_bytes.get(), 1048576);
-    }
-
-    #[cfg(feature = "local")]
-    #[test]
-    fn label_recording_uses_only_the_managed_patch() {
-        let user: GlobalConfigPatch = serde_json::from_str(
-            r#"{"events":{"exclude_label_prefixes":[],"retain_platform_label_keys":["user.owner"]}}"#,
-        )
-        .unwrap();
-
-        for (managed, excludes, keys) in [
-            (r#"{}"#, None, vec![]),
-            (
-                r#"{"events":{"exclude_label_prefixes":null,"retain_platform_label_keys":[]}}"#,
-                None,
-                vec![],
-            ),
-            (
-                r#"{"events":{"exclude_label_prefixes":[]}}"#,
-                Some(vec![]),
-                vec![],
-            ),
-            (
-                r#"{"events":{"retain_platform_label_keys":["platform.owner"]}}"#,
-                None,
-                vec!["platform.owner"],
-            ),
-        ] {
-            let managed = serde_json::from_str(managed).unwrap();
-            let backend = BackendConfig::new(user.clone(), managed);
-            let policy = backend.label_recording_policy();
-
-            if excludes.is_none() && keys.is_empty() {
-                assert!(policy.is_none());
-                continue;
-            }
-
-            let policy = policy.unwrap();
-            assert_eq!(
-                policy.exclude_label_prefixes,
-                excludes.map(|prefixes: Vec<String>| prefixes.into_iter().collect())
-            );
-            assert_eq!(
-                policy.retain_platform_label_keys,
-                keys.into_iter().map(str::to_owned).collect()
-            );
-        }
-    }
-
-    #[test]
-    fn sandbox_event_recording_follows_config_precedence() {
-        let network = EventRecordingSelector::Category(EventCategory::Network);
-        let enabled = GlobalConfigPatch::new().sandbox_defaults(
-            SandboxDefaultsPatch::new()
-                .events(SandboxEventsPatch::new().record(vec![network.clone()])),
-        );
-        let disabled = serde_json::from_str::<GlobalConfigPatch>(
-            r#"{"sandbox_defaults":{"events":{"record":[]}}}"#,
-        )
-        .unwrap();
-
-        for (user, options, managed, records) in [
-            (enabled.clone(), None, GlobalConfigPatch::new(), true),
-            (
-                enabled.clone(),
-                Some(false),
-                GlobalConfigPatch::new(),
-                false,
-            ),
-            (enabled.clone(), Some(true), disabled, false),
-            (GlobalConfigPatch::new(), Some(false), enabled, true),
-        ] {
-            let mut sandbox_options = SandboxConfigPatch::new();
-            sandbox_options.spec.events.record =
-                options.map(|enabled| enabled.then(|| network.clone()).into_iter().collect());
-            let backend = BackendConfig::new(user, managed);
-            let config = backend
-                .sandbox_layers()
-                .options(sandbox_options)
-                .build()
-                .into_config();
-
-            assert_eq!(config.records_network_policy_events(), records);
         }
     }
 

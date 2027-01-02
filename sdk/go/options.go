@@ -54,7 +54,6 @@ type SandboxConfig struct {
 	Cmd                []string
 	Init               *InitConfig
 	LogLevel           LogLevel
-	recordEvents       []any
 	QuietLogs          bool
 	Scripts            map[string]string
 	PullPolicy         PullPolicy
@@ -916,14 +915,6 @@ func WithInit(cfg InitConfig) SandboxOption {
 // WithLogLevel sets the sandbox process log level.
 func WithLogLevel(level LogLevel) SandboxOption {
 	return func(o *SandboxConfig) { o.LogLevel = level }
-}
-
-// WithRecordEvents sets the recording selectors. Pass none to disable recording.
-func WithRecordEvents(selectors ...EventRecordingSelector) SandboxOption {
-	requested := eventSelectorsToFFI(selectors)
-	return func(config *SandboxConfig) {
-		config.recordEvents = requested
-	}
 }
 
 // WithQuietLogs suppresses sandbox-level log output.

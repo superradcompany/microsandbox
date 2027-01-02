@@ -4600,7 +4600,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -4612,7 +4611,6 @@ dependencies = [
  "chrono",
  "dprint-plugin-typescript",
  "hex",
- "humantime",
  "ipnetwork",
  "microsandbox-types-macros",
  "microsandbox-utils",
@@ -4977,8 +4975,6 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
- "serde",
- "serde_json",
  "tokio",
 ]
 

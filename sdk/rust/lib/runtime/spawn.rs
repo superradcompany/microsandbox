@@ -61,13 +61,10 @@ use microsandbox_protocol::{
     exec::ExecRlimit,
 };
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
-use microsandbox_runtime::launch::{
-    FileMountConfig, LaunchConfig, Lifecycle, NetworkRecordingConfig, RecordingConfig,
-};
+use microsandbox_runtime::launch::{FileMountConfig, LaunchConfig, Lifecycle};
 use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
-use microsandbox_types::events::EventRetention;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
@@ -211,16 +208,6 @@ pub enum SpawnMode {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
-    /// Project the effective launch settings into the persisted active configuration.
-    pub(crate) fn active_launch_config(&self, config: &SandboxConfig) -> SandboxConfig {
-        let mut active = config.clone_for_active_persistence();
-        active.spec.events.record = self
-            .config_sources()
-            .event_selectors(config)
-            .map(<[_]>::to_vec);
-        active
-    }
-
     /// Complete filesystem preparation while its storage owner is still held.
     pub(crate) async fn prepare_sandbox_launch(
         &self,
@@ -247,7 +234,7 @@ impl LocalContext {
         .await?;
         #[cfg(not(feature = "embed-binaries"))]
         crate::setup::resolve_runtime(self.config())?;
-        self.validate_runtime_config(config).await?;
+        launch_contract::validate_runtime_config(config, self.config()).await?;
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
         let scripts = config.spec.runtime.scripts.clone();
@@ -382,18 +369,6 @@ impl LocalContext {
                 .resolve_network(network)
                 .await?
         };
-        let selectors = self
-            .config_sources()
-            .event_selectors(config)
-            .unwrap_or_default();
-        let label_policy = self.config_sources().label_recording_policy();
-        launch_contract::validate_event_capabilities(
-            &resolved_runtime.msb_path,
-            !selectors.is_empty(),
-            label_policy.is_some(),
-            global.logs.structured,
-        )
-        .await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
@@ -675,31 +650,10 @@ impl LocalContext {
         }
         // Only advertise private tracking to a runtime that passed protected-state admission.
         if retention_supported {
-            let active_config = self.active_launch_config(config);
             launch.retention_source = Some(microsandbox_runtime::retention::RetentionSource {
-                configuration: serde_json::to_value(active_config)?,
+                configuration: serde_json::to_value(config.clone_for_persistence())?,
             });
         }
-
-        let events = &self.config().events;
-        if !selectors.is_empty() || label_policy.is_some() || global.logs.structured {
-            launch.recording = Some(RecordingConfig {
-                network: (!selectors.is_empty()).then(|| NetworkRecordingConfig {
-                    directory: self.config().home().join(microsandbox_utils::EVENTS_SUBDIR),
-                    retention: EventRetention {
-                        max_age: events.max_age,
-                        max_bytes: events.max_bytes,
-                    },
-                    filters: selectors
-                        .iter()
-                        .map(crate::logs::EventRecordingSelector::network_filter)
-                        .collect(),
-                }),
-                structured_logs: global.logs.structured,
-                labels: label_policy,
-            });
-        }
-
         let launch_value = match launch_contract.encode_for_runtime(&msb_path, &launch).await {
             Ok(launch) => launch,
             Err(error) => {
@@ -2693,7 +2647,6 @@ fn machine_cli_args(
     }
 
     let mut launch = LaunchConfig {
-        recording: None,
         protected_guest_state: true,
         owned_volumes: config
             .spec

@@ -426,25 +426,6 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
-    /// Set the selectors recorded by this sandbox.
-    #[napi(
-        js_name = "recordEvents",
-        ts_args_type = r#"selectors: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]"#
-    )]
-    pub fn record_events(&mut self, selectors: serde_json::Value) -> Result<&Self> {
-        let selectors =
-            serde_json::from_value::<Vec<microsandbox::logs::EventRecordingSelector>>(selectors)
-                .map_err(|error| {
-                    Error::new(
-                        Status::InvalidArg,
-                        format!("invalid recording selectors: {error}"),
-                    )
-                })?;
-        let prev = self.take_inner()?;
-        self.inner = Some(prev.record_events(selectors));
-        Ok(self)
-    }
-
     /// Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`.
     #[napi(js_name = "logLevel")]
     pub fn log_level(&mut self, level: String) -> Result<&Self> {

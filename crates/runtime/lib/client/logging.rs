@@ -1,17 +1,4 @@
-//! Host-local logs and retained sandbox events.
-
-#[cfg(feature = "runner")]
-pub(crate) mod capture;
-#[cfg(all(feature = "runner", unix, feature = "net"))]
-pub(crate) mod event_recording;
-#[cfg(unix)]
-#[doc(hidden)]
-pub mod event_store;
-#[cfg(feature = "runner")]
-pub mod exec;
-pub mod jsonl;
-#[cfg(feature = "runner")]
-mod rotate;
+//! Logging contracts shared by runtime clients and the VM runner.
 
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
@@ -20,7 +7,7 @@ mod rotate;
 pub use microsandbox_types::SandboxLogLevel as LogLevel;
 
 #[cfg(feature = "runner")]
-pub use rotate::RotatingLog;
+pub use crate::runner::logging::RotatingLog;
 
 //--------------------------------------------------------------------------------------------------
 // Tests

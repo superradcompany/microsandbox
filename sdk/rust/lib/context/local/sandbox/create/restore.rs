@@ -534,7 +534,7 @@ mod tests {
         assert_eq!(
             entries,
             vec![std::ffi::OsString::from("replaceable")],
-            "staging must be reclaimed after rejection: {error}"
+            "staging must be reclaimed"
         );
         if let Some(owner) = owner.as_mut() {
             assert!(
@@ -975,7 +975,7 @@ esac
         let error = LocalContext::insert_starting_sandbox_record(
             pools.write(),
             &config,
-            Some(backend.as_ref()),
+            Some(backend.config()),
         )
         .await
         .unwrap_err();

@@ -8,8 +8,6 @@ use std::str::FromStr;
 
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use microsandbox_types_macros::ConfigPatch;
-
-use crate::network_event::{SandboxEvents, SandboxEventsPatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use typed_path::{Utf8Component, Utf8UnixComponent, Utf8UnixPath};
@@ -1035,12 +1033,6 @@ pub struct SandboxSpec {
     /// Sandbox lifecycle policy.
     #[config_patch(nested)]
     pub lifecycle: SandboxPolicy,
-
-    /// Local sandbox policy-event recording.
-    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
-    #[serde(skip_serializing_if = "SandboxEvents::is_unset")]
-    #[config_patch(nested)]
-    pub events: SandboxEvents,
 }
 
 /// CPU and memory resources for a sandbox.
@@ -1350,17 +1342,6 @@ pub enum LogSource {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
-
-impl Direction {
-    /// Return the direction's stable serialized name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Egress => "egress",
-            Self::Ingress => "ingress",
-            Self::Any => "any",
-        }
-    }
-}
 
 impl SandboxResourcesPatch {
     /// Whether this patch explicitly sets the initial vCPU count, even to its default value.

@@ -7,10 +7,7 @@ use napi_derive::napi;
 
 use crate::{
     error::to_napi_error,
-    sandbox::{
-        JsEventStream, JsEventStreamOptions, JsSandboxPage, Sandbox, event_options_from_js,
-        sandbox_page_to_js,
-    },
+    sandbox::{JsSandboxPage, Sandbox, sandbox_page_to_js},
     sandbox_builder::JsSandboxBuilder,
     snapshot::{HeadUpdate, JsSnapshot, head_update_to_js, parse_snapshot_id},
     snapshot_builder::JsSnapshotBuilder,
@@ -35,22 +32,6 @@ pub struct JsContext {
 
 #[napi]
 impl JsContext {
-    /// Read retained events by name or across the selected home.
-    #[napi]
-    pub async fn sandbox_event_stream(
-        &self,
-        name: Option<String>,
-        options: Option<JsEventStreamOptions>,
-    ) -> Result<JsEventStream> {
-        let options = event_options_from_js(options)?;
-        self.inner
-            .sandboxes()
-            .event_stream(name.as_deref(), &options)
-            .await
-            .map(JsEventStream::new)
-            .map_err(to_napi_error)
-    }
-
     /// Snapshot destination selection is captured before the restore builder escapes.
     #[napi]
     pub fn sandbox_restore(

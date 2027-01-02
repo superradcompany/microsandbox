@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(feature = "local")]
-use microsandbox_types::network_event::EventCategory;
 use microsandbox_types::{
     HostPermissions, MountOptions, NetworkSpecPatch, SandboxPolicyPatch, SandboxResources,
     SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch,
@@ -93,34 +91,6 @@ fn destination_inputs_compose_families_without_reapplying_the_raw_patch() {
     assert_eq!(script.mode, 0o700);
     assert!(!format!("{inputs:?}").contains("SENTINEL"));
     assert_eq!(serde_json::to_vec(&saved).unwrap(), before);
-}
-
-#[cfg(feature = "local")]
-#[test]
-fn portable_disk_restore_keeps_destination_recording_selectors() {
-    let manifest = storage_tests::manifest(false)
-        .with_saved_configuration(&document(active(), json!({})))
-        .unwrap();
-    let network = vec![EventCategory::Network.into()];
-
-    for (default, explicit, expected) in [
-        (None, None, None),
-        (None, Some(network.clone()), Some(network.clone())),
-        (Some(network.clone()), None, Some(network.clone())),
-        (Some(network), Some(Vec::new()), Some(Vec::new())),
-    ] {
-        let mut config = crate::SandboxConfig::default();
-        let mut defaults = SandboxSpecPatch::default();
-        defaults.events.record = default;
-        config.restore_resources.destination_defaults = Some(Box::new(defaults));
-        let mut overrides = crate::SandboxConfigPatch::default();
-        overrides.spec.events.record = explicit;
-        config.caller_config_overrides = Some(Box::new(overrides));
-
-        crate::sandbox::apply_portable_snapshot_defaults(&mut config, &manifest).unwrap();
-
-        assert_eq!(config.spec.events.record, expected);
-    }
 }
 
 #[cfg(feature = "net")]

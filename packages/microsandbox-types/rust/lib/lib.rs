@@ -12,13 +12,11 @@ mod exec;
 
 #[doc(hidden)]
 pub mod compat;
-pub mod events;
 mod guest_flush;
 #[doc(hidden)]
 pub mod helpers;
 pub mod memory_cache;
 pub mod modify;
-pub mod network_event;
 #[doc(hidden)]
 #[cfg(feature = "progress")]
 pub mod pull_progress;

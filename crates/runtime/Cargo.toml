@@ -33,7 +33,6 @@ runner = [
     "dep:rustls",
     "dep:tempfile",
     "dep:tokio",
-    "dep:tracing-subscriber",
     "microsandbox-network?/engine",
 ]
 download-binaries = ["runner", "microsandbox-filesystem/download-binaries"]
@@ -76,7 +75,6 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
