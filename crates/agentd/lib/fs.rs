@@ -233,20 +233,20 @@ impl FsState {
     fn insert_file(
         &mut self,
         owner_id: u32,
-        file: tokio::fs::File,
-        meta_fd: Arc<std::fs::File>,
+        file: std::fs::File,
         read: bool,
         write: bool,
         append: bool,
         path: String,
     ) -> Result<u64, String> {
         self.enforce_owner_limit(owner_id)?;
+        let meta_fd = Arc::new(file.try_clone().map_err(|e| e.to_string())?);
         let handle = self.alloc_handle();
         self.handles.insert(
             handle,
             FsHandleEntry::File {
                 owner_id,
-                file: Arc::new(Mutex::new(file)),
+                file: Arc::new(Mutex::new(tokio::fs::File::from_std(file))),
                 meta_fd,
                 read,
                 write,
@@ -1036,19 +1036,15 @@ async fn handle_open_file(
 
     let open_path = path.to_string();
     match run_as_user(options.user, move || open_options.open(open_path)).await {
-        Ok(Ok(file)) => match file.try_clone() {
-            Ok(meta_fd) => match state.insert_file(
-                id,
-                tokio::fs::File::from_std(file),
-                Arc::new(meta_fd),
-                options.read,
-                options.write,
-                options.append,
-                path.to_string(),
-            ) {
-                Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
-                Err(e) => error_response(format!("open: {e}")),
-            },
+        Ok(Ok(file)) => match state.insert_file(
+            id,
+            file,
+            options.read,
+            options.write,
+            options.append,
+            path.to_string(),
+        ) {
+            Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
             Err(e) => error_response(format!("open: {e}")),
         },
         Ok(Err(e)) => error_response(format!("open: {e}")),
@@ -2786,60 +2782,56 @@ mod tests {
     async fn file_attr_times_use_the_descriptor_not_the_original_path() {
         let path = test_path("fsetstat-times");
         let moved = test_path("fsetstat-times-moved");
-        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let file = std::fs::File::create(&path).unwrap();
 
-        apply_file_attrs(
-            &mut file,
+        apply_fd_attrs(
+            &file,
             FsSetAttrs {
                 atime: Some(1_000),
                 mtime: Some(2_000),
                 ..FsSetAttrs::default()
             },
         )
-        .await
         .unwrap();
 
         // Move the open file away and put another file at its old path.
         tokio::fs::rename(&path, &moved).await.unwrap();
-        let mut replacement = tokio::fs::File::create(&path).await.unwrap();
-        apply_file_attrs(
-            &mut replacement,
+        let replacement = std::fs::File::create(&path).unwrap();
+        apply_fd_attrs(
+            &replacement,
             FsSetAttrs {
                 atime: Some(4_000),
                 mtime: Some(5_000),
                 ..FsSetAttrs::default()
             },
         )
-        .await
         .unwrap();
         drop(replacement);
 
         // An omitted mtime must come from this descriptor, not the replacement.
-        apply_file_attrs(
-            &mut file,
+        apply_fd_attrs(
+            &file,
             FsSetAttrs {
                 atime: Some(3_000),
                 ..FsSetAttrs::default()
             },
         )
-        .await
         .unwrap();
-        let meta = file.metadata().await.unwrap();
+        let meta = file.metadata().unwrap();
         assert_eq!(meta.atime(), 3_000);
         assert_eq!(meta.mtime(), 2_000);
 
         // The original path is gone; the open descriptor still updates.
         tokio::fs::remove_file(&path).await.unwrap();
-        apply_file_attrs(
-            &mut file,
+        apply_fd_attrs(
+            &file,
             FsSetAttrs {
                 mtime: Some(6_000),
                 ..FsSetAttrs::default()
             },
         )
-        .await
         .unwrap();
-        let meta = file.metadata().await.unwrap();
+        let meta = file.metadata().unwrap();
         assert_eq!(meta.atime(), 3_000, "an omitted time must be preserved");
         assert_eq!(meta.mtime(), 6_000);
 
