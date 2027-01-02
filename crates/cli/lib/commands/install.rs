@@ -6,8 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use microsandbox_utils::looks_like_local_path_text;
 
-use crate::sandbox_config;
+use crate::sandbox_config::{self, ResolvedImage};
 use crate::ui;
 
 #[cfg(not(windows))]
@@ -136,10 +137,16 @@ pub async fn run(args: InstallArgs) -> anyhow::Result<()> {
     let image = resolved.image(args.image.as_deref(), None)?;
     let registry_auth = resolved.registry_auth()?;
     let display_image = image.display();
-    let alias_name = args
-        .name
-        .as_deref()
-        .unwrap_or_else(|| derive_name(&display_image));
+    let alias_name = args.name.as_deref().unwrap_or_else(|| {
+        let source = match &image {
+            ResolvedImage::Oci { reference, .. } => reference.as_str(),
+            ResolvedImage::Image(value) if !looks_like_local_path_text(value) => value.as_str(),
+            // Existing local rootfs and snapshot aliases depend on this truncation.
+            _ => display_image.split(':').next().unwrap_or(&display_image),
+        };
+
+        derive_name(source)
+    });
 
     validate_alias_name(alias_name)?;
     for volume in &args.volume {
@@ -243,13 +250,13 @@ fn validate_alias_name(name: &str) -> anyhow::Result<()> {
 ///
 /// Strips the digest, tag, and registry/namespace prefix:
 /// - `ubuntu` → `ubuntu`
-/// - `ghcr.io/foo/bar:latest` → `bar`
+/// - `localhost:5000/team/app:1.0` → `app`
 /// - `library/alpine` → `alpine`
 /// - `ubuntu@sha256:abc` → `ubuntu`
 fn derive_name(image: &str) -> &str {
     let without_digest = image.split('@').next().unwrap_or(image);
-    let without_tag = without_digest.split(':').next().unwrap_or(without_digest);
-    without_tag.rsplit('/').next().unwrap_or(without_tag)
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    last_segment.split(':').next().unwrap_or(last_segment)
 }
 
 /// Quote an argument for the generated Windows command shim.
@@ -684,6 +691,25 @@ mod tests {
             list: false,
             command: vec!["echo".to_string(), "alias-ok".to_string()],
         }
+    }
+
+    #[test]
+    fn derive_name_registry_port_with_tag() {
+        assert_eq!(derive_name("docker.io/library/python:3.12"), "python");
+        assert_eq!(derive_name("localhost:5000/team/app:1.0"), "app");
+    }
+
+    #[test]
+    fn derive_name_registry_port_with_digest() {
+        assert_eq!(derive_name("ghcr.io/org/app@sha256:abc"), "app");
+        assert_eq!(derive_name("localhost:5000/team/app@sha256:abc"), "app");
+    }
+
+    #[test]
+    fn derive_name_registry_port_without_tag() {
+        assert_eq!(derive_name("alpine"), "alpine");
+        assert_eq!(derive_name("localhost:5000/team/app-one"), "app-one");
+        assert_eq!(derive_name("localhost:5000/team/app-two"), "app-two");
     }
 
     #[test]
