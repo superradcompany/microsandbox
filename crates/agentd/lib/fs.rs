@@ -5,15 +5,17 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
+use std::fmt::Display;
 use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use bytes::Bytes;
+use microsandbox_protocol::ProtocolResult;
 use microsandbox_protocol::bulk::{
     BULK_FLOW_MASK_GUEST_TO_HOST, BULK_FLOW_MASK_HOST_TO_GUEST, BULK_PROTOCOL_VERSION,
     BulkAccepted, BulkCredit, BulkFinish, BulkFlow, BulkKind, BulkOffer, BulkReceiveState,
@@ -22,8 +24,9 @@ use microsandbox_protocol::bulk::{
 };
 use microsandbox_protocol::codec;
 use microsandbox_protocol::fs::{
-    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsEntryInfo, FsOp, FsOpenOptions,
-    FsReadFileRequest, FsRequest, FsResponse, FsResponseData, FsSetAttrs, FsWriteFileRequest,
+    FS_CHUNK_SIZE, FS_ERROR_CODES_PROTOCOL_VERSION, FS_INLINE_MAX_BYTES, FsData, FsEntryInfo,
+    FsErrorKind, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest, FsResponse, FsResponseData,
+    FsSetAttrs, FsWriteFileRequest,
 };
 use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::transport::relay_client_slot;
@@ -32,11 +35,16 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
+use crate::error::AgentdError;
 use crate::serial::InputCharge;
 use crate::session::{
     BulkSessionOutput, RawActivity, RawSessionCompletion, RawSessionOutput, SessionOutput,
-    SessionOutputPermit, SessionOutputSender,
+    SessionOutputPermit, SessionOutputSender, errno_name,
 };
+
+use self::remove_tree::remove_dir_tree;
+
+mod remove_tree;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -63,9 +71,14 @@ pub struct FsState {
 /// Keeps the checkpoint write gate raised until a queued or blocking inline write exits.
 struct InlineWriteGuard(Arc<AtomicUsize>);
 
+/// Sets its flag when dropped. Aborting a task drops its future but cannot stop a blocking closure
+/// it started, so the closure polls this flag instead.
+struct CancelOnDrop(Arc<AtomicBool>);
+
 /// Tracks an in-progress streaming write operation.
 pub struct FsWriteSession {
     owner_id: u32,
+    protocol_version: u8,
     handle: u64,
     file: Arc<Mutex<tokio::fs::File>>,
     offset: u64,
@@ -75,7 +88,8 @@ pub struct FsWriteSession {
     bulk: Option<BulkReceiveState>,
 }
 
-/// Tracks an in-progress asynchronous filesystem task (streaming read or inline file op).
+/// Tracks an in-progress asynchronous filesystem task (streaming read, inline file op or recursive
+/// directory removal).
 pub struct FsReadSession {
     owner_id: u32,
     handle: u64,
@@ -85,7 +99,7 @@ pub struct FsReadSession {
 
 /// A filesystem stream session started by a request.
 pub enum FsStreamSession {
-    /// Background read or inline file task.
+    /// Background read, inline file or recursive removal task.
     Read(FsReadSession),
 
     /// Write stream awaiting `FsData` chunks.
@@ -119,32 +133,90 @@ struct DirStream {
     ptr: *mut libc::DIR,
 }
 
+/// A failed filesystem step: the message sent to the host plus its OS classification.
+#[derive(Debug)]
+struct FsFailure {
+    message: String,
+    kind: Option<FsErrorKind>,
+    errno: Option<i32>,
+}
+
+impl FsFailure {
+    /// Describes `error` as `"{stage}: {error}"` and classifies it.
+    fn io(stage: &str, error: impl Into<std::io::Error> + Display) -> Self {
+        let message = format!("{stage}: {error}");
+        Self {
+            message,
+            ..Self::from(error.into())
+        }
+    }
+
+    /// Prefixes the message with `stage`, keeping the classification.
+    fn context(self, stage: &str) -> Self {
+        Self {
+            message: format!("{stage}: {}", self.message),
+            ..self
+        }
+    }
+}
+
+impl From<String> for FsFailure {
+    /// Wraps a failure that did not come from the OS, such as an invalid handle.
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            kind: None,
+            errno: None,
+        }
+    }
+}
+
+impl From<std::io::Error> for FsFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            kind: Some(classify_io_error(&error)),
+            errno: error.raw_os_error(),
+        }
+    }
+}
+
+impl From<AgentdError> for FsFailure {
+    /// Keeps the message and classifies errors that carry an OS error.
+    fn from(error: AgentdError) -> Self {
+        let message = error.to_string();
+        let source = match error {
+            AgentdError::AccountLookup { source, .. } | AgentdError::Io(source) => source,
+            AgentdError::Nix(errno) => errno.into(),
+            _ => return Self::from(message),
+        };
+        Self {
+            message,
+            ..Self::from(source)
+        }
+    }
+}
+
 impl DirHandle {
-    fn open(path: &str) -> Result<Self, String> {
+    fn open(path: &str) -> Result<Self, FsFailure> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|e| format!("opendir: {e}"))?;
+            .map_err(|e| FsFailure::io("opendir", e))?;
         let dup = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
-            return Err(format!("opendir: {}", std::io::Error::last_os_error()));
+            return Err(FsFailure::io("opendir", std::io::Error::last_os_error()));
         }
-        let ptr = unsafe { libc::fdopendir(dup) };
-        if ptr.is_null() {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(dup);
-            }
-            return Err(format!("opendir: {error}"));
-        }
+        let stream = DirStream::from_fd(unsafe { OwnedFd::from_raw_fd(dup) })
+            .map_err(|e| FsFailure::io("opendir", e))?;
         Ok(Self {
             fd: Arc::new(file),
-            stream: Arc::new(StdMutex::new(DirStream { ptr })),
+            stream: Arc::new(StdMutex::new(stream)),
         })
     }
 
-    fn entries(&self, base_path: &str, limit: usize) -> Result<Vec<FsEntryInfo>, String> {
+    fn entries(&self, base_path: &str, limit: usize) -> Result<Vec<FsEntryInfo>, FsFailure> {
         let mut stream = self
             .stream
             .lock()
@@ -153,14 +225,14 @@ impl DirHandle {
         let mut entries = Vec::new();
 
         while entries.len() < limit {
-            let Some(name) = next_dir_name(&mut stream)? else {
+            let Some((name, _)) = next_dir_name(&mut stream)? else {
                 break;
             };
             let display = Path::new(base_path)
                 .join(OsStr::from_bytes(&name))
                 .to_string_lossy()
                 .into_owned();
-            let c_name = CString::new(name).map_err(|e| format!("readdir entry name: {e}"))?;
+            let c_name = CString::new(name).map_err(|e| FsFailure::io("readdir entry name", e))?;
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe {
                 libc::fstatat(
@@ -180,6 +252,25 @@ impl DirHandle {
     }
 }
 
+impl DirStream {
+    /// Takes ownership of `fd`, which is closed if the stream cannot be created.
+    fn from_fd(fd: OwnedFd) -> std::io::Result<Self> {
+        let ptr = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // The stream owns the descriptor from here on; `closedir` releases it.
+        let _ = fd.into_raw_fd();
+        Ok(Self { ptr })
+    }
+
+    /// Descriptor the stream reads from, valid while the stream is open.
+    fn fd(&self) -> RawFd {
+        unsafe { libc::dirfd(self.ptr) }
+    }
+}
+
 impl Drop for DirStream {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -190,7 +281,8 @@ impl Drop for DirStream {
     }
 }
 
-// SAFETY: the cursor is only reached through its mutex, which serializes access.
+// SAFETY: a handle's cursor is only reached through its mutex, which serializes access, and the
+// recursive removal traversal never shares its streams between threads.
 unsafe impl Send for DirStream {}
 
 //--------------------------------------------------------------------------------------------------
@@ -198,7 +290,8 @@ unsafe impl Send for DirStream {}
 //--------------------------------------------------------------------------------------------------
 
 impl FsState {
-    /// Returns whether any queued or running inline `FsWriteFile` task may still touch disk.
+    /// Returns whether any queued or running inline `FsWriteFile` or recursive `RemoveDir` task may
+    /// still touch disk.
     pub fn has_active_inline_writes(&self) -> bool {
         self.active_inline_writes.load(Ordering::Acquire) != 0
     }
@@ -365,6 +458,12 @@ impl Drop for InlineWriteGuard {
     }
 }
 
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl FsReadSession {
     /// Correlation ID whose relay client owns this read stream.
     pub fn owner_id(&self) -> u32 {
@@ -437,6 +536,7 @@ pub async fn handle_fs_request(
     if bulk.is_some() && protocol_version < BULK_PROTOCOL_VERSION {
         encode_response(
             id,
+            protocol_version,
             error_response(format!(
                 "raw bulk offer requires protocol generation {BULK_PROTOCOL_VERSION}"
             )),
@@ -447,7 +547,8 @@ pub async fn handle_fs_request(
     if bulk.is_some() && !matches!(&op, FsOp::Read { .. } | FsOp::Write { .. }) {
         encode_response(
             id,
-            error_response("raw bulk is only valid for streaming reads and writes".into()),
+            protocol_version,
+            error_response("raw bulk is only valid for streaming reads and writes".to_owned()),
             out_buf,
         )?;
         return Ok(None);
@@ -456,7 +557,7 @@ pub async fn handle_fs_request(
     match op {
         FsOp::RealPath { path } => {
             let resp = handle_realpath(&path).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Stat {
@@ -464,7 +565,7 @@ pub async fn handle_fs_request(
             follow_symlink,
         } => {
             let resp = handle_stat(&path, follow_symlink).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::SetStat {
@@ -473,17 +574,17 @@ pub async fn handle_fs_request(
             attrs,
         } => {
             let resp = handle_setstat(&path, follow_symlink, attrs).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::List { path } => {
             let resp = handle_list(&path).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::ReadLink { path } => {
             let resp = handle_readlink(&path).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Symlink {
@@ -492,47 +593,60 @@ pub async fn handle_fs_request(
             user,
         } => {
             let resp = handle_symlink(&target, &link_path, user).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Mkdir { path, mode, user } => {
             let resp = handle_mkdir(&path, mode, user).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Remove { path } => {
             let resp = handle_remove(&path).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
-        FsOp::RemoveDir { path, recursive } => {
-            let resp = handle_remove_dir(&path, recursive).await;
-            encode_response(id, resp, out_buf)?;
+        FsOp::RemoveDir {
+            path,
+            recursive: true,
+        } => Ok(Some(FsStreamSession::Read(handle_remove_dir_tree(
+            id,
+            protocol_version,
+            path,
+            state,
+            session_tx,
+        )))),
+        FsOp::RemoveDir {
+            path,
+            recursive: false,
+        } => {
+            let resp = handle_remove_dir(&path).await;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Copy { src, dst } => {
             let resp = handle_copy(&src, &dst).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Rename { src, dst } => {
             let resp = handle_rename(&src, &dst).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::OpenFile { path, options } => {
             let resp = handle_open_file(id, state, &path, options).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::OpenDir { path } => {
             let resp = handle_open_dir(id, state, &path).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::CloseHandle { handle } => {
             let resp = handle_close_handle(id, state, handle).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::Read {
@@ -555,14 +669,23 @@ pub async fn handle_fs_request(
                         .map_err(|error| format!("accept read bulk state: {error}"))?;
                         let (credit_tx, credit_rx) = watch::channel(None);
                         let task = tokio::spawn(async move {
-                            handle_bulk_read_stream(id, file, offset, len, sender, credit_rx, &tx)
-                                .await;
+                            handle_bulk_read_stream(
+                                id,
+                                protocol_version,
+                                file,
+                                offset,
+                                len,
+                                sender,
+                                credit_rx,
+                                &tx,
+                            )
+                            .await;
                         });
                         (task, Some(credit_tx))
                     }
                     None => {
                         let task = tokio::spawn(async move {
-                            handle_read_stream(id, file, offset, len, &tx).await;
+                            handle_read_stream(id, protocol_version, file, offset, len, &tx).await;
                         });
                         (task, None)
                     }
@@ -575,7 +698,12 @@ pub async fn handle_fs_request(
                 })))
             }
             Err(e) => {
-                encode_response(id, error_response(format!("read: {e}")), out_buf)?;
+                encode_response(
+                    id,
+                    protocol_version,
+                    error_response(format!("read: {e}")),
+                    out_buf,
+                )?;
                 Ok(None)
             }
         },
@@ -604,6 +732,7 @@ pub async fn handle_fs_request(
                 };
                 Ok(Some(FsStreamSession::Write(FsWriteSession {
                     owner_id: id,
+                    protocol_version,
                     handle,
                     file,
                     offset,
@@ -614,23 +743,28 @@ pub async fn handle_fs_request(
                 })))
             }
             Err(e) => {
-                encode_response(id, error_response(format!("write: {e}")), out_buf)?;
+                encode_response(
+                    id,
+                    protocol_version,
+                    error_response(format!("write: {e}")),
+                    out_buf,
+                )?;
                 Ok(None)
             }
         },
         FsOp::ReadDir { handle, limit } => {
             let resp = handle_read_dir(id, state, handle, limit).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::FStat { handle } => {
             let resp = handle_fstat(id, state, handle).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
         FsOp::FSetStat { handle, attrs } => {
             let resp = handle_fsetstat(id, state, handle, attrs).await;
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, protocol_version, resp, out_buf)?;
             Ok(None)
         }
     }
@@ -639,6 +773,7 @@ pub async fn handle_fs_request(
 /// Handles an incoming generation-12 `FsReadFile` message in a tracked session task.
 pub(crate) fn handle_read_file(
     id: u32,
+    protocol_version: u8,
     req: FsReadFileRequest,
     session_tx: &SessionOutputSender,
 ) -> FsReadSession {
@@ -651,7 +786,16 @@ pub(crate) fn handle_read_file(
             return;
         };
         let (resp, fs_bytes) = read_file_inline(&path, max_bytes).await;
-        send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+        send_inline_fs_response(
+            id,
+            protocol_version,
+            resp,
+            fs_bytes,
+            &tx,
+            permit,
+            reserved_bytes,
+        )
+        .await;
     });
     FsReadSession {
         owner_id: id,
@@ -668,6 +812,7 @@ pub(crate) fn handle_read_file(
 /// inline write is still in flight.
 pub(crate) fn handle_write_file(
     id: u32,
+    protocol_version: u8,
     req: FsWriteFileRequest,
     state: &FsState,
     out_buf: &mut Vec<u8>,
@@ -678,6 +823,7 @@ pub(crate) fn handle_write_file(
     if data.len() > FS_INLINE_MAX_BYTES {
         encode_response(
             id,
+            protocol_version,
             error_response(format!(
                 "write_file: payload of {} bytes exceeds inline limit of {FS_INLINE_MAX_BYTES} bytes",
                 data.len()
@@ -696,7 +842,16 @@ pub(crate) fn handle_write_file(
         };
         let (resp, fs_bytes) =
             write_file_inline(&path, data, Some(write_guard), input_charge).await;
-        send_inline_fs_response(id, resp, fs_bytes, &tx, permit, reserved_bytes).await;
+        send_inline_fs_response(
+            id,
+            protocol_version,
+            resp,
+            fs_bytes,
+            &tx,
+            permit,
+            reserved_bytes,
+        )
+        .await;
     });
     Ok(Some(FsReadSession {
         owner_id: id,
@@ -704,6 +859,51 @@ pub(crate) fn handle_write_file(
         task,
         credit_tx: None,
     }))
+}
+
+/// Handles a recursive `RemoveDir` in a tracked session task, so a large tree does not hold up
+/// other requests.
+///
+/// Aborting the session, as happens when its relay client disconnects, stops the traversal at the
+/// next entry and leaves the rest of the tree in place. The removal counts towards
+/// `state.active_inline_writes` until the traversal exits, so checkpoint freeze knows whether it
+/// may still touch disk.
+fn handle_remove_dir_tree(
+    id: u32,
+    protocol_version: u8,
+    path: String,
+    state: &FsState,
+    session_tx: &SessionOutputSender,
+) -> FsReadSession {
+    let write_guard = InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
+    let tx = session_tx.clone();
+    let task = tokio::spawn(async move {
+        let reserved_bytes = 4096;
+        let Some(permit) = tx.reserve(reserved_bytes).await else {
+            return;
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let result = tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
+            remove_dir_tree(Path::new(&path), || cancelled.load(Ordering::Acquire))
+        })
+        .await;
+
+        let resp = match result {
+            Ok(Ok(())) => ok_response(None),
+            Ok(Err(e)) => error_response(FsFailure::io("remove_dir", e)),
+            Err(e) => error_response(FsFailure::io("remove_dir task", e)),
+        };
+        send_inline_fs_response(id, protocol_version, resp, 0, &tx, permit, reserved_bytes).await;
+    });
+    FsReadSession {
+        owner_id: id,
+        handle: 0,
+        task,
+        credit_tx: None,
+    }
 }
 
 /// Handles an incoming `FsData` message for a streaming write session.
@@ -719,7 +919,8 @@ pub async fn handle_fs_data(
     if session.bulk.is_some() {
         encode_response(
             id,
-            error_response("CBOR filesystem data is invalid after raw bulk acceptance".into()),
+            session.protocol_version,
+            error_response("CBOR filesystem data is invalid after raw bulk acceptance".to_owned()),
             out_buf,
         )?;
         return Ok(true);
@@ -732,7 +933,7 @@ pub async fn handle_fs_data(
                 "write length mismatch: expected {expected}, wrote {}",
                 session.written
             ));
-            encode_response(id, resp, out_buf)?;
+            encode_response(id, session.protocol_version, resp, out_buf)?;
             return Ok(true);
         }
 
@@ -742,29 +943,44 @@ pub async fn handle_fs_data(
                 let resp = error_response(format!(
                     "write length mismatch: expected {expected}, received at least {next_written}"
                 ));
-                encode_response(id, resp, out_buf)?;
+                encode_response(id, session.protocol_version, resp, out_buf)?;
                 return Ok(true);
             }
         }
 
         let mut file = session.file.lock().await;
         if let Err(e) = file.flush().await {
-            encode_response(id, error_response(format!("flush: {e}")), out_buf)?;
+            encode_response(
+                id,
+                session.protocol_version,
+                error_response(FsFailure::io("flush", e)),
+                out_buf,
+            )?;
             return Ok(true);
         }
 
-        encode_response(id, ok_response(None), out_buf)?;
+        encode_response(id, session.protocol_version, ok_response(None), out_buf)?;
         Ok(true)
     } else {
         let mut file = session.file.lock().await;
         if !session.append
             && let Err(e) = file.seek(std::io::SeekFrom::Start(session.offset)).await
         {
-            encode_response(id, error_response(format!("seek: {e}")), out_buf)?;
+            encode_response(
+                id,
+                session.protocol_version,
+                error_response(FsFailure::io("seek", e)),
+                out_buf,
+            )?;
             return Ok(true);
         }
         if let Err(e) = file.write_all(&data.data).await {
-            encode_response(id, error_response(format!("write: {e}")), out_buf)?;
+            encode_response(
+                id,
+                session.protocol_version,
+                error_response(FsFailure::io("write", e)),
+                out_buf,
+            )?;
             return Ok(true);
         }
         session.offset = session.offset.saturating_add(data.data.len() as u64);
@@ -817,6 +1033,7 @@ pub async fn handle_fs_bulk_records(
             {
                 encode_response(
                     id,
+                    session.protocol_version,
                     error_response(format!(
                         "write length mismatch: expected {expected}, received at least {final_end}"
                     )),
@@ -831,11 +1048,21 @@ pub async fn handle_fs_bulk_records(
     if !session.append
         && let Err(error) = file.seek(std::io::SeekFrom::Start(session.offset)).await
     {
-        encode_response(id, error_response(format!("seek: {error}")), out_buf)?;
+        encode_response(
+            id,
+            session.protocol_version,
+            error_response(FsFailure::io("seek", error)),
+            out_buf,
+        )?;
         return Ok(true);
     }
     if let Err(error) = write_bulk_payloads_vectored(&mut file, records).await {
-        encode_response(id, error_response(format!("write: {error}")), out_buf)?;
+        encode_response(
+            id,
+            session.protocol_version,
+            error_response(FsFailure::io("write", error)),
+            out_buf,
+        )?;
         return Ok(true);
     }
     drop(file);
@@ -923,6 +1150,7 @@ pub async fn handle_fs_bulk_finish(
     {
         encode_response(
             id,
+            session.protocol_version,
             error_response(format!(
                 "write length mismatch: expected {expected}, wrote {}",
                 session.written
@@ -934,10 +1162,15 @@ pub async fn handle_fs_bulk_finish(
 
     let mut file = session.file.lock().await;
     if let Err(error) = file.flush().await {
-        encode_response(id, error_response(format!("flush: {error}")), out_buf)?;
+        encode_response(
+            id,
+            session.protocol_version,
+            error_response(FsFailure::io("flush", error)),
+            out_buf,
+        )?;
         return Ok(true);
     }
-    encode_response(id, ok_response(None), out_buf)?;
+    encode_response(id, session.protocol_version, ok_response(None), out_buf)?;
     Ok(true)
 }
 
@@ -948,7 +1181,7 @@ pub async fn handle_fs_bulk_finish(
 async fn handle_realpath(path: &str) -> FsResponse {
     match realpath(path).await {
         Ok(path) => ok_response(Some(FsResponseData::Path(path))),
-        Err(e) => error_response(format!("realpath: {e}")),
+        Err(e) => error_response(FsFailure::io("realpath", e)),
     }
 }
 
@@ -963,21 +1196,21 @@ async fn handle_stat(path: &str, follow_symlink: bool) -> FsResponse {
         Ok(meta) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
             path, &meta,
         )))),
-        Err(e) => error_response(format!("stat: {e}")),
+        Err(e) => error_response(FsFailure::io("stat", e)),
     }
 }
 
 async fn handle_setstat(path: &str, follow_symlink: bool, attrs: FsSetAttrs) -> FsResponse {
     match apply_path_attrs(path, follow_symlink, attrs).await {
         Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("setstat: {e}")),
+        Err(e) => error_response(e.context("setstat")),
     }
 }
 
 async fn handle_list(path: &str) -> FsResponse {
     match read_all_dir(path).await {
         Ok(entries) => ok_response(Some(FsResponseData::List(entries))),
-        Err(e) => error_response(format!("readdir: {e}")),
+        Err(e) => error_response(e.context("readdir")),
     }
 }
 
@@ -986,7 +1219,7 @@ async fn handle_readlink(path: &str) -> FsResponse {
         Ok(target) => ok_response(Some(FsResponseData::Path(
             target.to_string_lossy().to_string(),
         ))),
-        Err(e) => error_response(format!("readlink: {e}")),
+        Err(e) => error_response(FsFailure::io("readlink", e)),
     }
 }
 
@@ -995,7 +1228,7 @@ async fn handle_symlink(target: &str, link_path: &str, user: Option<String>) -> 
     let link_path = link_path.to_string();
     match run_as_user(user, move || std::os::unix::fs::symlink(target, link_path)).await {
         Ok(Ok(())) => ok_response(None),
-        Ok(Err(e)) => error_response(format!("symlink: {e}")),
+        Ok(Err(e)) => error_response(FsFailure::io("symlink", e)),
         Err(e) => error_response(e),
     }
 }
@@ -1031,7 +1264,7 @@ async fn handle_open_file(
             Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
             Err(e) => error_response(format!("open: {e}")),
         },
-        Ok(Err(e)) => error_response(format!("open: {e}")),
+        Ok(Err(e)) => error_response(FsFailure::io("open", e)),
         Err(e) => error_response(e),
     }
 }
@@ -1044,7 +1277,7 @@ async fn handle_open_dir(id: u32, state: &mut FsState, path: &str) -> FsResponse
             Err(e) => error_response(format!("opendir: {e}")),
         },
         Ok(Err(e)) => error_response(e),
-        Err(e) => error_response(format!("opendir: {e}")),
+        Err(e) => error_response(FsFailure::io("opendir", e)),
     }
 }
 
@@ -1054,7 +1287,7 @@ async fn handle_close_handle(id: u32, state: &mut FsState, handle: u64) -> FsRes
             let mut file = file.lock().await;
             match file.flush().await {
                 Ok(()) => ok_response(None),
-                Err(e) => error_response(format!("close: {e}")),
+                Err(e) => error_response(FsFailure::io("close", e)),
             }
         }
         Ok(FsHandleEntry::Dir { .. }) => ok_response(None),
@@ -1072,8 +1305,8 @@ async fn handle_read_dir(id: u32, state: &FsState, handle: u64, limit: Option<u3
     let path_for_error = path.clone();
     match tokio::task::spawn_blocking(move || dir.entries(&path, limit)).await {
         Ok(Ok(entries)) => ok_response(Some(FsResponseData::List(entries))),
-        Ok(Err(e)) => error_response(format!("readdir {path_for_error}: {e}")),
-        Err(e) => error_response(format!("readdir {path_for_error}: {e}")),
+        Ok(Err(e)) => error_response(e.context(&format!("readdir {path_for_error}"))),
+        Err(e) => error_response(FsFailure::io(&format!("readdir {path_for_error}"), e)),
     }
 }
 
@@ -1093,7 +1326,7 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
                 Ok(meta) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
                     path, &meta,
                 )))),
-                Err(e) => error_response(format!("fstat: {e}")),
+                Err(e) => error_response(FsFailure::io("fstat", e)),
             }
         }
         Some(FsHandleEntry::Dir { dir, path, .. }) => {
@@ -1111,8 +1344,8 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
                 Ok(Ok(meta)) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
                     &path, &meta,
                 )))),
-                Ok(Err(e)) => error_response(format!("fstat: {e}")),
-                Err(e) => error_response(format!("fstat: {e}")),
+                Ok(Err(e)) => error_response(FsFailure::io("fstat", e)),
+                Err(e) => error_response(FsFailure::io("fstat", e)),
             }
         }
         None => error_response(format!("fstat: invalid handle: {handle}")),
@@ -1128,17 +1361,17 @@ async fn handle_fsetstat(id: u32, state: &FsState, handle: u64, attrs: FsSetAttr
     let mut file = file.lock().await;
     match apply_file_attrs(&mut file, attrs).await {
         Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("fsetstat: {e}")),
+        Err(e) => error_response(e.context("fsetstat")),
     }
 }
 
 async fn handle_mkdir(path: &str, mode: Option<u32>, user: Option<String>) -> FsResponse {
     let path = path.to_string();
-    match run_as_user(user, move || {
-        std::fs::create_dir_all(&path).map_err(|e| format!("mkdir: {e}"))?;
+    match run_as_user(user, move || -> Result<(), FsFailure> {
+        std::fs::create_dir_all(&path).map_err(|e| FsFailure::io("mkdir", e))?;
         if let Some(mode) = mode {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("chmod: {e}"))?;
+                .map_err(|e| FsFailure::io("chmod", e))?;
         }
         Ok(())
     })
@@ -1155,7 +1388,7 @@ async fn handle_mkdir(path: &str, mode: Option<u32>, user: Option<String>) -> Fs
 /// The identity is thread-local (`setfsuid`/`setfsgid` and the raw `setgroups` syscall), so it never
 /// leaks into other requests or exec sessions, and the kernel enforces the user's permissions and
 /// assigns ownership of anything the call creates. `None` runs the call unchanged, as root.
-async fn run_as_user<T, F>(user: Option<String>, f: F) -> Result<T, String>
+async fn run_as_user<T, F>(user: Option<String>, f: F) -> Result<T, FsFailure>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -1163,17 +1396,16 @@ where
     let Some(user) = user else {
         return tokio::task::spawn_blocking(f)
             .await
-            .map_err(|e| format!("filesystem task: {e}"));
+            .map_err(|e| FsFailure::io("filesystem task", e));
     };
-    let (uid, gid, groups) =
-        crate::session::resolve_user_groups(&user).map_err(|e| e.to_string())?;
+    let (uid, gid, groups) = crate::session::resolve_user_groups(&user)?;
     tokio::task::spawn_blocking(move || {
-        let _identity =
-            FsIdentity::switch(uid, gid, &groups).map_err(|e| format!("switch to {user}: {e}"))?;
+        let _identity = FsIdentity::switch(uid, gid, &groups)
+            .map_err(|e| FsFailure::io(&format!("switch to {user}"), e))?;
         Ok(f())
     })
     .await
-    .map_err(|e| format!("filesystem task: {e}"))?
+    .map_err(|e| FsFailure::io("filesystem task", e))?
 }
 
 /// Restores the thread's filesystem identity on drop, including when the call panics.
@@ -1237,33 +1469,28 @@ fn set_groups(groups: &[libc::gid_t]) -> std::io::Result<()> {
 async fn handle_remove(path: &str) -> FsResponse {
     match tokio::fs::remove_file(path).await {
         Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("remove: {e}")),
+        Err(e) => error_response(FsFailure::io("remove", e)),
     }
 }
 
-async fn handle_remove_dir(path: &str, recursive: bool) -> FsResponse {
-    let result = if recursive {
-        tokio::fs::remove_dir_all(path).await
-    } else {
-        tokio::fs::remove_dir(path).await
-    };
-    match result {
+async fn handle_remove_dir(path: &str) -> FsResponse {
+    match tokio::fs::remove_dir(path).await {
         Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("remove_dir: {e}")),
+        Err(e) => error_response(FsFailure::io("remove_dir", e)),
     }
 }
 
 async fn handle_copy(src: &str, dst: &str) -> FsResponse {
     match tokio::fs::copy(src, dst).await {
         Ok(_) => ok_response(None),
-        Err(e) => error_response(format!("copy: {e}")),
+        Err(e) => error_response(FsFailure::io("copy", e)),
     }
 }
 
 async fn handle_rename(src: &str, dst: &str) -> FsResponse {
     match tokio::fs::rename(src, dst).await {
         Ok(()) => ok_response(None),
-        Err(e) => error_response(format!("rename: {e}")),
+        Err(e) => error_response(FsFailure::io("rename", e)),
     }
 }
 
@@ -1271,12 +1498,12 @@ async fn read_file_inline(path: &str, max_bytes: u64) -> (FsResponse, usize) {
     let limit = max_bytes.min(FS_INLINE_MAX_BYTES as u64);
     let path = path.to_string();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<FsResponseData, String> {
-        let pre_meta = std::fs::metadata(&path).map_err(|e| format!("open: {e}"))?;
+    let result = tokio::task::spawn_blocking(move || -> Result<FsResponseData, FsFailure> {
+        let pre_meta = std::fs::metadata(&path).map_err(|e| FsFailure::io("open", e))?;
         if pre_meta.is_dir() {
-            return Err(format!(
-                "read: {}",
-                std::io::Error::from_raw_os_error(libc::EISDIR)
+            return Err(FsFailure::io(
+                "read",
+                std::io::Error::from_raw_os_error(libc::EISDIR),
             ));
         }
         if !pre_meta.is_file() {
@@ -1298,14 +1525,14 @@ async fn read_file_inline(path: &str, max_bytes: u64) -> (FsResponse, usize) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 return Ok(FsResponseData::TooLarge { size: None });
             }
-            Err(e) => return Err(format!("open: {e}")),
+            Err(e) => return Err(FsFailure::io("open", e)),
         };
 
-        let meta = file.metadata().map_err(|e| format!("stat: {e}"))?;
+        let meta = file.metadata().map_err(|e| FsFailure::io("stat", e))?;
         if meta.is_dir() {
-            return Err(format!(
-                "read: {}",
-                std::io::Error::from_raw_os_error(libc::EISDIR)
+            return Err(FsFailure::io(
+                "read",
+                std::io::Error::from_raw_os_error(libc::EISDIR),
             ));
         }
         if !meta.is_file() {
@@ -1322,7 +1549,7 @@ async fn read_file_inline(path: &str, max_bytes: u64) -> (FsResponse, usize) {
         let mut buf = Vec::with_capacity(capacity);
         file.take(limit.saturating_add(1))
             .read_to_end(&mut buf)
-            .map_err(|e| format!("read: {e}"))?;
+            .map_err(|e| FsFailure::io("read", e))?;
         if buf.len() as u64 > limit {
             return Ok(FsResponseData::TooLarge { size: None });
         }
@@ -1338,7 +1565,7 @@ async fn read_file_inline(path: &str, max_bytes: u64) -> (FsResponse, usize) {
         }
         Ok(Ok(data)) => (ok_response(Some(data)), 0),
         Ok(Err(e)) => (error_response(e), 0),
-        Err(e) => (error_response(format!("read_file task: {e}")), 0),
+        Err(e) => (error_response(FsFailure::io("read_file task", e)), 0),
     }
 }
 
@@ -1360,15 +1587,15 @@ async fn write_file_inline(
 
     let len = data.len();
     let path = path.to_string();
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<(), FsFailure> {
         let _input_charge = input_charge;
         let _write_guard = write_guard;
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.file_type().is_fifo()
         {
-            return Err(format!(
-                "seek: {}",
-                std::io::Error::from_raw_os_error(libc::ESPIPE)
+            return Err(FsFailure::io(
+                "seek",
+                std::io::Error::from_raw_os_error(libc::ESPIPE),
             ));
         }
 
@@ -1376,9 +1603,10 @@ async fn write_file_inline(
         // Match the streaming write path: reject non-seekable descriptors (pipes/FIFOs)
         // before writing so a stalled reader cannot block the guest agent loop.
         file.seek(SeekFrom::Start(0))
-            .map_err(|e| format!("seek: {e}"))?;
-        file.write_all(&data).map_err(|e| format!("write: {e}"))?;
-        file.flush().map_err(|e| format!("flush: {e}"))?;
+            .map_err(|e| FsFailure::io("seek", e))?;
+        file.write_all(&data)
+            .map_err(|e| FsFailure::io("write", e))?;
+        file.flush().map_err(|e| FsFailure::io("flush", e))?;
         Ok(())
     })
     .await;
@@ -1386,11 +1614,11 @@ async fn write_file_inline(
     match result {
         Ok(Ok(())) => (ok_response(None), len),
         Ok(Err(e)) => (error_response(e), 0),
-        Err(e) => (error_response(format!("write_file task: {e}")), 0),
+        Err(e) => (error_response(FsFailure::io("write_file task", e)), 0),
     }
 }
 
-fn open_write_target(path: &str) -> Result<std::fs::File, String> {
+fn open_write_target(path: &str) -> Result<std::fs::File, FsFailure> {
     let mut open_options = std::fs::OpenOptions::new();
     // Avoid blocking if a regular file is swapped for a readerless FIFO after the pre-check.
     open_options
@@ -1405,30 +1633,34 @@ fn open_write_target(path: &str) -> Result<std::fs::File, String> {
             if e.raw_os_error() == Some(libc::ENXIO)
                 && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo()) =>
         {
-            Err(format!(
-                "seek: {}",
-                std::io::Error::from_raw_os_error(libc::ESPIPE)
+            Err(FsFailure::io(
+                "seek",
+                std::io::Error::from_raw_os_error(libc::ESPIPE),
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             // A regular file under a Linux lease can return EWOULDBLOCK on O_NONBLOCK open;
             // confirm it is still a regular file before retrying with a blocking open.
-            let meta = std::fs::metadata(path).map_err(|_| format!("open: {e}"))?;
+            let Ok(meta) = std::fs::metadata(path) else {
+                return Err(FsFailure::io("open", e));
+            };
             if meta.file_type().is_fifo() {
-                return Err(format!(
-                    "seek: {}",
-                    std::io::Error::from_raw_os_error(libc::ESPIPE)
+                return Err(FsFailure::io(
+                    "seek",
+                    std::io::Error::from_raw_os_error(libc::ESPIPE),
                 ));
             }
             if !meta.is_file() {
-                return Err(format!("open: {e}"));
+                return Err(FsFailure::io("open", e));
             }
 
             let mut blocking = std::fs::OpenOptions::new();
             blocking.write(true).create(true).truncate(true);
-            blocking.open(path).map_err(|err| format!("open: {err}"))
+            blocking
+                .open(path)
+                .map_err(|err| FsFailure::io("open", err))
         }
-        Err(e) => Err(format!("open: {e}")),
+        Err(e) => Err(FsFailure::io("open", e)),
     }
 }
 
@@ -1470,8 +1702,10 @@ fn accept_fs_write_offer(offer: BulkOffer) -> Result<BulkAccepted, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_bulk_read_stream(
     id: u32,
+    protocol_version: u8,
     file: Arc<Mutex<tokio::fs::File>>,
     offset: u64,
     len: Option<u64>,
@@ -1481,7 +1715,13 @@ async fn handle_bulk_read_stream(
 ) {
     let mut file = file.lock().await;
     if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
-        send_raw_response(id, false, Some(format!("seek: {error}")), None, tx).await;
+        send_raw_response(
+            id,
+            protocol_version,
+            error_response(FsFailure::io("seek", error)),
+            tx,
+        )
+        .await;
         return;
     }
 
@@ -1500,9 +1740,8 @@ async fn handle_bulk_read_stream(
             if let Err(error) = sender.apply_credit(credit) {
                 send_raw_response(
                     id,
-                    false,
-                    Some(format!("invalid filesystem bulk credit: {error}")),
-                    None,
+                    protocol_version,
+                    error_response(format!("invalid filesystem bulk credit: {error}")),
                     tx,
                 )
                 .await;
@@ -1530,9 +1769,8 @@ async fn handle_bulk_read_stream(
                     Err(error) => {
                         send_raw_response(
                             id,
-                            false,
-                            Some(format!("admit filesystem bulk record: {error}")),
-                            None,
+                            protocol_version,
+                            error_response(format!("admit filesystem bulk record: {error}")),
                             tx,
                         )
                         .await;
@@ -1555,7 +1793,13 @@ async fn handle_bulk_read_stream(
                 }
             }
             Err(error) => {
-                send_raw_response(id, false, Some(format!("read: {error}")), None, tx).await;
+                send_raw_response(
+                    id,
+                    protocol_version,
+                    error_response(FsFailure::io("read", error)),
+                    tx,
+                )
+                .await;
                 return;
             }
         }
@@ -1566,9 +1810,8 @@ async fn handle_bulk_read_stream(
         Err(error) => {
             send_raw_response(
                 id,
-                false,
-                Some(format!("finish filesystem bulk read: {error}")),
-                None,
+                protocol_version,
+                error_response(format!("finish filesystem bulk read: {error}")),
                 tx,
             )
             .await;
@@ -1578,11 +1821,12 @@ async fn handle_bulk_read_stream(
     if !send_raw_control(id, MessageType::BulkFinish, &finish, None, tx).await {
         return;
     }
-    send_raw_response(id, true, None, None, tx).await;
+    send_raw_response(id, protocol_version, ok_response(None), tx).await;
 }
 
 async fn handle_read_stream(
     id: u32,
+    protocol_version: u8,
     file: Arc<Mutex<tokio::fs::File>>,
     offset: u64,
     len: Option<u64>,
@@ -1590,7 +1834,13 @@ async fn handle_read_stream(
 ) {
     let mut file = file.lock().await;
     if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
-        send_raw_response(id, false, Some(format!("seek: {e}")), None, tx).await;
+        send_raw_response(
+            id,
+            protocol_version,
+            error_response(FsFailure::io("seek", e)),
+            tx,
+        )
+        .await;
         return;
     }
 
@@ -1622,8 +1872,13 @@ async fn handle_read_stream(
                 let msg = match Message::with_payload(MessageType::FsData, id, &data) {
                     Ok(msg) => msg,
                     Err(e) => {
-                        send_raw_response(id, false, Some(format!("encode chunk: {e}")), None, tx)
-                            .await;
+                        send_raw_response(
+                            id,
+                            protocol_version,
+                            error_response(format!("encode chunk: {e}")),
+                            tx,
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -1631,9 +1886,8 @@ async fn handle_read_stream(
                 if let Err(e) = codec::encode_to_buf(&msg, &mut buf) {
                     send_raw_response(
                         id,
-                        false,
-                        Some(format!("encode chunk frame: {e}")),
-                        None,
+                        protocol_version,
+                        error_response(format!("encode chunk frame: {e}")),
                         tx,
                     )
                     .await;
@@ -1649,13 +1903,19 @@ async fn handle_read_stream(
                 }
             }
             Err(e) => {
-                send_raw_response(id, false, Some(format!("read: {e}")), None, tx).await;
+                send_raw_response(
+                    id,
+                    protocol_version,
+                    error_response(FsFailure::io("read", e)),
+                    tx,
+                )
+                .await;
                 return;
             }
         }
     }
 
-    send_raw_response(id, true, None, None, tx).await;
+    send_raw_response(id, protocol_version, ok_response(None), tx).await;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1666,7 +1926,7 @@ async fn apply_path_attrs(
     path: &str,
     follow_symlink: bool,
     attrs: FsSetAttrs,
-) -> Result<(), String> {
+) -> Result<(), FsFailure> {
     if let Some(size) = attrs.size {
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true);
@@ -1678,29 +1938,34 @@ async fn apply_path_attrs(
         }
         let file = options.open(path).await.map_err(|e| {
             if !follow_symlink && e.raw_os_error() == Some(libc::ELOOP) {
-                "resize on symlink without following is not supported".to_owned()
+                FsFailure {
+                    message: "resize on symlink without following is not supported".to_owned(),
+                    ..FsFailure::from(e)
+                }
             } else {
-                format!("open for truncate: {e}")
+                FsFailure::io("open for truncate", e)
             }
         })?;
         file.set_len(size)
             .await
-            .map_err(|e| format!("set_len: {e}"))?;
+            .map_err(|e| FsFailure::io("set_len", e))?;
     }
 
     if let Some(mode) = attrs.mode {
         if !follow_symlink
             && tokio::fs::symlink_metadata(path)
                 .await
-                .map_err(|e| format!("lstat before chmod: {e}"))?
+                .map_err(|e| FsFailure::io("lstat before chmod", e))?
                 .file_type()
                 .is_symlink()
         {
-            return Err("chmod on symlink without following is not supported".into());
+            return Err(FsFailure::from(
+                "chmod on symlink without following is not supported".to_owned(),
+            ));
         }
         tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .await
-            .map_err(|e| format!("chmod: {e}"))?;
+            .map_err(|e| FsFailure::io("chmod", e))?;
     }
 
     if attrs.uid.is_some() || attrs.gid.is_some() {
@@ -1714,17 +1979,17 @@ async fn apply_path_attrs(
     Ok(())
 }
 
-async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Result<(), String> {
+async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Result<(), FsFailure> {
     if let Some(size) = attrs.size {
         file.set_len(size)
             .await
-            .map_err(|e| format!("set_len: {e}"))?;
+            .map_err(|e| FsFailure::io("set_len", e))?;
     }
 
     if let Some(mode) = attrs.mode {
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .await
-            .map_err(|e| format!("chmod: {e}"))?;
+            .map_err(|e| FsFailure::io("chmod", e))?;
     }
 
     if attrs.uid.is_some() || attrs.gid.is_some() {
@@ -1732,7 +1997,7 @@ async fn apply_file_attrs(file: &mut tokio::fs::File, attrs: FsSetAttrs) -> Resu
         let gid = attrs.gid.map(|v| v as libc::gid_t).unwrap_or(!0);
         let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
         if rc != 0 {
-            return Err(format!("fchown: {}", std::io::Error::last_os_error()));
+            return Err(FsFailure::io("fchown", std::io::Error::last_os_error()));
         }
     }
 
@@ -1748,7 +2013,7 @@ fn chown_path(
     follow_symlink: bool,
     uid: Option<u32>,
     gid: Option<u32>,
-) -> Result<(), String> {
+) -> Result<(), FsFailure> {
     let c_path = cstring_path(path)?;
     let uid = uid.map(|v| v as libc::uid_t).unwrap_or(!0);
     let gid = gid.map(|v| v as libc::gid_t).unwrap_or(!0);
@@ -1760,7 +2025,7 @@ fn chown_path(
         }
     };
     if rc != 0 {
-        return Err(format!("chown: {}", std::io::Error::last_os_error()));
+        return Err(FsFailure::io("chown", std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -1770,7 +2035,7 @@ fn set_times_path(
     follow_symlink: bool,
     atime: Option<i64>,
     mtime: Option<i64>,
-) -> Result<(), String> {
+) -> Result<(), FsFailure> {
     let times = timespecs(atime, mtime);
     let c_path = cstring_path(path)?;
     let flags = if follow_symlink {
@@ -1780,7 +2045,7 @@ fn set_times_path(
     };
     let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), flags) };
     if rc != 0 {
-        return Err(format!("utimensat: {}", std::io::Error::last_os_error()));
+        return Err(FsFailure::io("utimensat", std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -1794,11 +2059,11 @@ fn set_times_fd(
     fd: std::os::fd::RawFd,
     atime: Option<i64>,
     mtime: Option<i64>,
-) -> Result<(), String> {
+) -> Result<(), FsFailure> {
     let times = timespecs(atime, mtime);
     let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
     if rc != 0 {
-        return Err(format!("futimens: {}", std::io::Error::last_os_error()));
+        return Err(FsFailure::io("futimens", std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -1826,8 +2091,30 @@ fn optional_timespec(seconds: Option<i64>) -> libc::timespec {
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
-fn encode_response(id: u32, resp: FsResponse, out_buf: &mut Vec<u8>) -> Result<(), String> {
-    let msg = Message::with_payload(MessageType::FsResponse, id, &resp)
+/// Builds the reply to a client at `protocol_version`.
+///
+/// Every response in this module is built here, so the typed error fields never reach a client
+/// older than [`FS_ERROR_CODES_PROTOCOL_VERSION`].
+fn response_message(
+    id: u32,
+    protocol_version: u8,
+    mut resp: FsResponse,
+) -> ProtocolResult<Message> {
+    if protocol_version < FS_ERROR_CODES_PROTOCOL_VERSION {
+        resp.error_kind = None;
+        resp.errno = None;
+        resp.errno_name = None;
+    }
+    Message::with_payload(MessageType::FsResponse, id, &resp)
+}
+
+fn encode_response(
+    id: u32,
+    protocol_version: u8,
+    resp: FsResponse,
+    out_buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    let msg = response_message(id, protocol_version, resp)
         .map_err(|e| format!("encode fs response: {e}"))?;
     codec::encode_to_buf(&msg, out_buf).map_err(|e| format!("encode fs response frame: {e}"))?;
     Ok(())
@@ -1870,23 +2157,24 @@ async fn send_raw_control<T: Serialize>(
 
 async fn send_inline_fs_response(
     id: u32,
+    protocol_version: u8,
     resp: FsResponse,
     fs_bytes: usize,
     tx: &SessionOutputSender,
     permit: SessionOutputPermit,
     reserved_bytes: usize,
 ) {
-    let msg = match Message::with_payload(MessageType::FsResponse, id, &resp) {
+    let initial_cap = if matches!(resp.data, Some(FsResponseData::Data(_))) {
+        fs_bytes.saturating_add(512)
+    } else {
+        512
+    };
+    let msg = match response_message(id, protocol_version, resp) {
         Ok(msg) => msg,
         Err(e) => {
             eprintln!("failed to encode fs response for {id}: {e}");
             return;
         }
-    };
-    let initial_cap = if matches!(resp.data, Some(FsResponseData::Data(_))) {
-        fs_bytes.saturating_add(512)
-    } else {
-        512
     };
     let mut buf = Vec::with_capacity(initial_cap);
     if let Err(e) = codec::encode_to_buf(&msg, &mut buf) {
@@ -1912,13 +2200,11 @@ async fn send_inline_fs_response(
 
 async fn send_raw_response(
     id: u32,
-    ok: bool,
-    error: Option<String>,
-    data: Option<FsResponseData>,
+    protocol_version: u8,
+    resp: FsResponse,
     tx: &SessionOutputSender,
 ) {
-    let resp = FsResponse { ok, error, data };
-    match Message::with_payload(MessageType::FsResponse, id, &resp) {
+    match response_message(id, protocol_version, resp) {
         Ok(msg) => {
             let mut buf = Vec::new();
             match codec::encode_to_buf(&msg, &mut buf) {
@@ -1941,17 +2227,17 @@ async fn send_raw_response(
     }
 }
 
-async fn realpath(path: &str) -> Result<String, String> {
+async fn realpath(path: &str) -> std::io::Result<String> {
     match tokio::fs::canonicalize(path).await {
         Ok(path) => Ok(path.to_string_lossy().to_string()),
         Err(original_error) => {
             let path = Path::new(path);
             let Some(parent) = path.parent() else {
-                return Err(original_error.to_string());
+                return Err(original_error);
             };
-            let parent = tokio::fs::canonicalize(parent)
-                .await
-                .map_err(|_| original_error.to_string())?;
+            let Ok(parent) = tokio::fs::canonicalize(parent).await else {
+                return Err(original_error);
+            };
             let resolved = match path.file_name() {
                 Some(name) => parent.join(name),
                 None => parent,
@@ -1961,10 +2247,10 @@ async fn realpath(path: &str) -> Result<String, String> {
     }
 }
 
-async fn read_all_dir(path: &str) -> Result<Vec<FsEntryInfo>, String> {
+async fn read_all_dir(path: &str) -> Result<Vec<FsEntryInfo>, FsFailure> {
     let mut dir = tokio::fs::read_dir(path)
         .await
-        .map_err(|e| format!("opendir: {e}"))?;
+        .map_err(|e| FsFailure::io("opendir", e))?;
     let mut entries = Vec::new();
 
     loop {
@@ -1978,7 +2264,7 @@ async fn read_all_dir(path: &str) -> Result<Vec<FsEntryInfo>, String> {
                 }
             }
             Ok(None) => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.into()),
         }
     }
 
@@ -1990,14 +2276,60 @@ fn ok_response(data: Option<FsResponseData>) -> FsResponse {
         ok: true,
         error: None,
         data,
+        error_kind: None,
+        errno: None,
+        errno_name: None,
     }
 }
 
-fn error_response(error: String) -> FsResponse {
+fn error_response(failure: impl Into<FsFailure>) -> FsResponse {
+    let FsFailure {
+        message,
+        kind,
+        errno,
+    } = failure.into();
+
     FsResponse {
         ok: false,
-        error: Some(error),
+        error: Some(message),
         data: None,
+        error_kind: kind,
+        errno,
+        errno_name: errno.and_then(errno_name).map(str::to_string),
+    }
+}
+
+/// Classifies an OS failure by `errno`, falling back to `ErrorKind` for errors without one.
+///
+/// Matching `errno` first keeps the wire classification independent of the standard library's
+/// `errno` to `ErrorKind` table.
+fn classify_io_error(error: &std::io::Error) -> FsErrorKind {
+    if let Some(errno) = error.raw_os_error() {
+        return match errno {
+            libc::ENOENT => FsErrorKind::NotFound,
+            libc::EACCES | libc::EPERM => FsErrorKind::PermissionDenied,
+            libc::EEXIST => FsErrorKind::AlreadyExists,
+            libc::ENOTEMPTY => FsErrorKind::NotEmpty,
+            libc::EISDIR => FsErrorKind::IsDirectory,
+            libc::ENOTDIR => FsErrorKind::NotDirectory,
+            libc::ENOSPC => FsErrorKind::NoSpace,
+            libc::EFBIG => FsErrorKind::TooLarge,
+            libc::EINVAL => FsErrorKind::InvalidInput,
+            _ => FsErrorKind::Io,
+        };
+    }
+
+    match error.kind() {
+        std::io::ErrorKind::NotFound => FsErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied => FsErrorKind::PermissionDenied,
+        std::io::ErrorKind::AlreadyExists => FsErrorKind::AlreadyExists,
+        std::io::ErrorKind::DirectoryNotEmpty => FsErrorKind::NotEmpty,
+        std::io::ErrorKind::IsADirectory => FsErrorKind::IsDirectory,
+        std::io::ErrorKind::NotADirectory => FsErrorKind::NotDirectory,
+        std::io::ErrorKind::StorageFull => FsErrorKind::NoSpace,
+        std::io::ErrorKind::FileTooLarge => FsErrorKind::TooLarge,
+        std::io::ErrorKind::InvalidInput => FsErrorKind::InvalidInput,
+        _ => FsErrorKind::Io,
     }
 }
 
@@ -2028,7 +2360,8 @@ fn metadata_to_entry_info(path: &str, meta: &std::fs::Metadata) -> FsEntryInfo {
     }
 }
 
-fn next_dir_name(stream: &mut DirStream) -> Result<Option<Vec<u8>>, String> {
+/// Reads the next entry's name and `d_type`, skipping `.` and `..`.
+fn next_dir_name(stream: &mut DirStream) -> std::io::Result<Option<(Vec<u8>, u8)>> {
     loop {
         unsafe {
             *libc::__errno_location() = 0;
@@ -2039,7 +2372,7 @@ fn next_dir_name(stream: &mut DirStream) -> Result<Option<Vec<u8>>, String> {
             return if error.raw_os_error() == Some(0) {
                 Ok(None)
             } else {
-                Err(error.to_string())
+                Err(error)
             };
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
@@ -2048,7 +2381,8 @@ fn next_dir_name(stream: &mut DirStream) -> Result<Option<Vec<u8>>, String> {
         if name == b"." || name == b".." {
             continue;
         }
-        return Ok(Some(name));
+        let d_type = unsafe { (*entry).d_type };
+        return Ok(Some((name, d_type)));
     }
 }
 
@@ -2088,9 +2422,9 @@ fn unknown_entry_info(path: &str) -> FsEntryInfo {
     }
 }
 
-fn cstring_path(path: impl AsRef<Path>) -> Result<CString, String> {
+fn cstring_path(path: impl AsRef<Path>) -> Result<CString, FsFailure> {
     CString::new(path.as_ref().as_os_str().as_bytes())
-        .map_err(|e| format!("path contains NUL: {e}"))
+        .map_err(|e| FsFailure::io("path contains NUL", e))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2100,6 +2434,10 @@ fn cstring_path(path: impl AsRef<Path>) -> Result<CString, String> {
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use microsandbox_protocol::message::PROTOCOL_VERSION;
+
+    use crate::test_support::{ExhaustedDescriptors, run_isolated};
 
     use super::*;
 
@@ -2131,6 +2469,7 @@ mod tests {
         let file = tokio::fs::File::create(&path).await.unwrap();
         let mut session = FsWriteSession {
             owner_id: 1,
+            protocol_version: PROTOCOL_VERSION,
             handle: 1,
             file: Arc::new(Mutex::new(file)),
             offset: 0,
@@ -2219,6 +2558,7 @@ mod tests {
 
         handle_bulk_read_stream(
             2,
+            PROTOCOL_VERSION,
             Arc::new(Mutex::new(file)),
             0,
             None,
@@ -2508,7 +2848,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(err.message.contains("symlink"), "unexpected error: {err:?}");
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
 
         // Following the link still resizes its target.
@@ -2654,7 +2994,7 @@ mod tests {
         let fifo_str = fifo_path.to_string_lossy().into_owned();
 
         let err = open_write_target(&fifo_str).unwrap_err();
-        assert!(err.contains("seek:"), "unexpected error: {err}");
+        assert!(err.message.contains("seek:"), "unexpected error: {err:?}");
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2673,6 +3013,7 @@ mod tests {
         let mut out_buf = Vec::new();
         let outcome = handle_write_file(
             1,
+            PROTOCOL_VERSION,
             FsWriteFileRequest {
                 path: file_str.clone(),
                 data: payload.clone(),
@@ -2702,6 +3043,7 @@ mod tests {
 
         let _read_session = handle_read_file(
             2,
+            PROTOCOL_VERSION,
             FsReadFileRequest {
                 path: file_str.clone(),
                 max_bytes: FS_INLINE_MAX_BYTES as u64,
@@ -2727,6 +3069,7 @@ mod tests {
         let mut out_buf = Vec::new();
         let oversized = handle_write_file(
             3,
+            PROTOCOL_VERSION,
             FsWriteFileRequest {
                 path: file_str,
                 data: vec![0xFF; FS_INLINE_MAX_BYTES + 1],
@@ -2818,6 +3161,589 @@ mod tests {
 
         drop(file);
         tokio::fs::remove_file(&moved).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stat_missing_path_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::Stat {
+                path: path_string(dir.path().join("missing")),
+                follow_symlink: true,
+            },
+        )
+        .await;
+
+        // Released clients match on this text, so it must not change.
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("stat: No such file or directory (os error 2)")
+        );
+        assert_os_failure(&resp, "stat", FsErrorKind::NotFound, libc::ENOENT, "ENOENT");
+    }
+
+    #[tokio::test]
+    async fn stat_through_a_file_reports_not_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::Stat {
+                path: path_string(file.join("child")),
+                follow_symlink: true,
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "stat",
+            FsErrorKind::NotDirectory,
+            libc::ENOTDIR,
+            "ENOTDIR",
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_dir_on_non_empty_directory_reports_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("child"), b"data").unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::RemoveDir {
+                path: path_string(&target),
+                recursive: false,
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "remove_dir",
+            FsErrorKind::NotEmpty,
+            libc::ENOTEMPTY,
+            "ENOTEMPTY",
+        );
+        assert_eq!(std::fs::read(target.join("child")).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn remove_dir_on_a_file_reports_not_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::RemoveDir {
+                path: path_string(&file),
+                recursive: false,
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "remove_dir",
+            FsErrorKind::NotDirectory,
+            libc::ENOTDIR,
+            "ENOTDIR",
+        );
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_on_a_directory_reports_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::Remove {
+                path: path_string(&target),
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "remove",
+            FsErrorKind::IsDirectory,
+            libc::EISDIR,
+            "EISDIR",
+        );
+        assert!(target.exists());
+    }
+
+    #[tokio::test]
+    async fn resize_on_symlink_without_following_reports_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::write(&target, b"data").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::SetStat {
+                path: path_string(&link),
+                follow_symlink: false,
+                attrs: FsSetAttrs {
+                    size: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("setstat: resize on symlink without following is not supported")
+        );
+        assert_eq!(resp.error_kind, Some(FsErrorKind::Io));
+        assert_eq!(resp.errno, Some(libc::ELOOP));
+        assert_eq!(resp.errno_name.as_deref(), Some("ELOOP"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn create_new_on_existing_file_reports_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::OpenFile {
+                path: path_string(&file),
+                options: FsOpenOptions {
+                    write: true,
+                    create_new: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "open",
+            FsErrorKind::AlreadyExists,
+            libc::EEXIST,
+            "EEXIST",
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn inline_read_of_directory_reports_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let (resp, _) =
+            read_file_inline(dir.path().to_str().unwrap(), FS_INLINE_MAX_BYTES as u64).await;
+
+        assert_os_failure(
+            &resp,
+            "read",
+            FsErrorKind::IsDirectory,
+            libc::EISDIR,
+            "EISDIR",
+        );
+    }
+
+    #[tokio::test]
+    async fn list_missing_directory_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::List {
+                path: path_string(dir.path().join("missing")),
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "readdir: opendir",
+            FsErrorKind::NotFound,
+            libc::ENOENT,
+            "ENOENT",
+        );
+    }
+
+    #[tokio::test]
+    async fn open_as_unprivileged_user_reports_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root bypasses permission bits, so it has to switch to an unprivileged identity.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::OpenFile {
+                path: path_string(&file),
+                options: FsOpenOptions {
+                    read: true,
+                    user: is_root.then(|| "nobody".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+
+        assert_os_failure(
+            &resp,
+            "open",
+            FsErrorKind::PermissionDenied,
+            libc::EACCES,
+            "EACCES",
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_write_to_a_full_device_reports_no_space() {
+        let mut state = FsState::default();
+        let handle = open_handle(
+            &mut state,
+            "/dev/full",
+            FsOpenOptions {
+                write: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (tx, _rx) = SessionOutputSender::channel();
+        let mut out = Vec::new();
+        let request = FsRequest {
+            op: FsOp::Write {
+                handle,
+                offset: 0,
+                len: None,
+            },
+            bulk: None,
+        };
+        let session = handle_fs_request(2, PROTOCOL_VERSION, request, &mut state, &mut out, &tx)
+            .await
+            .unwrap();
+        let Some(FsStreamSession::Write(mut session)) = session else {
+            panic!("expected a write session");
+        };
+
+        let data = FsData {
+            data: b"data".to_vec(),
+        };
+        assert!(
+            !handle_fs_data(2, data, &mut session, &mut out)
+                .await
+                .unwrap()
+        );
+        let eof = FsData { data: Vec::new() };
+        assert!(
+            handle_fs_data(2, eof, &mut session, &mut out)
+                .await
+                .unwrap()
+        );
+
+        assert_os_failure(
+            &decode_response(&mut out),
+            "flush",
+            FsErrorKind::NoSpace,
+            libc::ENOSPC,
+            "ENOSPC",
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_read_of_a_directory_reports_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FsState::default();
+        let handle = open_handle(
+            &mut state,
+            dir.path().to_str().unwrap(),
+            FsOpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (file, _, _) = state.file(1, handle, true, false).unwrap();
+        let (tx, mut rx) = SessionOutputSender::channel();
+
+        handle_read_stream(2, PROTOCOL_VERSION, file, 0, None, &tx).await;
+
+        let resp: FsResponse = decode_raw_output(rx.recv().await.unwrap().output)
+            .payload()
+            .unwrap();
+        assert_os_failure(
+            &resp,
+            "read",
+            FsErrorKind::IsDirectory,
+            libc::EISDIR,
+            "EISDIR",
+        );
+    }
+
+    #[test]
+    fn classification_maps_errno_then_kind() {
+        for (errno, kind, name) in [
+            (libc::ENOSPC, FsErrorKind::NoSpace, Some("ENOSPC")),
+            (libc::EFBIG, FsErrorKind::TooLarge, Some("EFBIG")),
+            (libc::EINVAL, FsErrorKind::InvalidInput, Some("EINVAL")),
+            (libc::EPERM, FsErrorKind::PermissionDenied, Some("EPERM")),
+            (libc::ELOOP, FsErrorKind::Io, Some("ELOOP")),
+            (libc::ENAMETOOLONG, FsErrorKind::Io, Some("ENAMETOOLONG")),
+            (libc::EROFS, FsErrorKind::Io, Some("EROFS")),
+            (libc::EXDEV, FsErrorKind::Io, Some("EXDEV")),
+            (4095, FsErrorKind::Io, None),
+        ] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let resp = error_response(FsFailure::io("stage", error).context("outer"));
+
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(resp.error, Some(format!("outer: stage: {error}")));
+            assert_eq!(resp.error_kind, Some(kind));
+            assert_eq!(resp.errno, Some(errno));
+            assert_eq!(resp.errno_name.as_deref(), name);
+        }
+
+        for (error_kind, kind) in [
+            (
+                std::io::ErrorKind::PermissionDenied,
+                FsErrorKind::PermissionDenied,
+            ),
+            (std::io::ErrorKind::WriteZero, FsErrorKind::Io),
+        ] {
+            let resp = error_response(FsFailure::io("stage", std::io::Error::from(error_kind)));
+
+            assert_eq!(resp.error_kind, Some(kind));
+            assert_eq!(resp.errno, None);
+            assert_eq!(resp.errno_name, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_state_errors_stay_unclassified() {
+        let resp = respond(&mut FsState::default(), FsOp::CloseHandle { handle: 7 }).await;
+
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_deref(), Some("close: invalid handle: 7"));
+        assert_eq!(resp.error_kind, None);
+        assert_eq!(resp.errno, None);
+        assert_eq!(resp.errno_name, None);
+    }
+
+    #[test]
+    fn user_lookup_os_failures_are_classified() {
+        run_isolated("fs::tests::user_lookup_os_failures_are_classified", async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = path_string(dir.path().join("entry"));
+            let mut state = FsState::default();
+            let _exhausted = ExhaustedDescriptors::new();
+
+            for (user, stage) in [
+                (
+                    "nobody",
+                    "exec session error: failed to resolve guest user \"nobody\"",
+                ),
+                (
+                    "65534",
+                    "exec session error: failed to resolve guest uid 65534",
+                ),
+            ] {
+                for op in ops_as_user(&path, user) {
+                    let resp = respond(&mut state, op).await;
+
+                    assert_os_failure(&resp, stage, FsErrorKind::Io, libc::EMFILE, "EMFILE");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn agentd_errors_are_classified_only_when_they_carry_an_os_error() {
+        let os_error = || std::io::Error::from_raw_os_error(libc::EMFILE);
+        for (error, message) in [
+            (
+                AgentdError::AccountLookup {
+                    context: "lookup".to_string(),
+                    source: os_error(),
+                },
+                format!("exec session error: lookup: {}", os_error()),
+            ),
+            (
+                AgentdError::Io(os_error()),
+                format!("io error: {}", os_error()),
+            ),
+            (
+                AgentdError::Nix(nix::errno::Errno::EMFILE),
+                format!("nix error: {}", nix::errno::Errno::EMFILE),
+            ),
+        ] {
+            let resp = error_response(error);
+
+            assert_eq!(resp.error, Some(message));
+            assert_eq!(resp.error_kind, Some(FsErrorKind::Io));
+            assert_eq!(resp.errno, Some(libc::EMFILE));
+            assert_eq!(resp.errno_name.as_deref(), Some("EMFILE"));
+        }
+
+        let resp = error_response(AgentdError::ExecSession("invalid spec".to_string()));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("exec session error: invalid spec")
+        );
+        assert_eq!(resp.error_kind, None);
+        assert_eq!(resp.errno, None);
+        assert_eq!(resp.errno_name, None);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_users_stay_unclassified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_string(dir.path().join("entry"));
+
+        for (user, error) in [
+            (
+                "msb-missing",
+                "exec session error: guest user not found: msb-missing",
+            ),
+            (
+                "0:msb-missing",
+                "exec session error: guest group not found: msb-missing",
+            ),
+            (":0", "exec session error: user spec has empty user"),
+            ("0:", "exec session error: user spec has empty group"),
+            (
+                "a\0b",
+                "exec session error: invalid guest user name: \
+                 nul byte found in provided data at position: 1",
+            ),
+            (
+                "0:a\0b",
+                "exec session error: invalid guest group name: \
+                 nul byte found in provided data at position: 1",
+            ),
+        ] {
+            for op in ops_as_user(&path, user) {
+                let resp = respond(&mut FsState::default(), op).await;
+
+                assert!(!resp.ok);
+                assert_eq!(resp.error.as_deref(), Some(error));
+                assert_eq!(resp.error_kind, None);
+                assert_eq!(resp.errno, None);
+                assert_eq!(resp.errno_name, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_responses_carry_no_error_fields() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resp = respond(
+            &mut FsState::default(),
+            FsOp::Stat {
+                path: path_string(dir.path()),
+                follow_symlink: true,
+            },
+        )
+        .await;
+
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.error, None);
+        assert_eq!(resp.error_kind, None);
+        assert_eq!(resp.errno, None);
+        assert_eq!(resp.errno_name, None);
+    }
+
+    /// Sends one request through the dispatcher and decodes its inline response.
+    async fn respond(state: &mut FsState, op: FsOp) -> FsResponse {
+        let (tx, _rx) = SessionOutputSender::channel();
+        let mut out = Vec::new();
+        let request = FsRequest { op, bulk: None };
+
+        let session = handle_fs_request(1, PROTOCOL_VERSION, request, state, &mut out, &tx)
+            .await
+            .unwrap();
+        assert!(session.is_none(), "expected an inline response");
+
+        decode_response(&mut out)
+    }
+
+    /// Every operation that accepts a user, each creating `path` as `user`.
+    fn ops_as_user(path: &str, user: &str) -> [FsOp; 3] {
+        let path = path.to_string();
+        let user = Some(user.to_string());
+        [
+            FsOp::OpenFile {
+                path: path.clone(),
+                options: FsOpenOptions {
+                    write: true,
+                    create: true,
+                    user: user.clone(),
+                    ..Default::default()
+                },
+            },
+            FsOp::Mkdir {
+                path: path.clone(),
+                mode: None,
+                user: user.clone(),
+            },
+            FsOp::Symlink {
+                target: "target".to_string(),
+                link_path: path,
+                user,
+            },
+        ]
+    }
+
+    async fn open_handle(state: &mut FsState, path: &str, options: FsOpenOptions) -> u64 {
+        let path = path.to_string();
+        let resp = respond(state, FsOp::OpenFile { path, options }).await;
+        let Some(FsResponseData::Handle(handle)) = resp.data else {
+            panic!("expected a file handle, got {resp:?}");
+        };
+        handle
+    }
+
+    fn decode_response(out: &mut Vec<u8>) -> FsResponse {
+        codec::try_decode_from_buf(out)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .unwrap()
+    }
+
+    fn path_string(path: impl AsRef<Path>) -> String {
+        path.as_ref().to_string_lossy().into_owned()
+    }
+
+    #[track_caller]
+    fn assert_os_failure(
+        resp: &FsResponse,
+        stage: &str,
+        kind: FsErrorKind,
+        errno: i32,
+        errno_name: &str,
+    ) {
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert!(!resp.ok);
+        assert_eq!(resp.error, Some(format!("{stage}: {error}")));
+        assert_eq!(resp.error_kind, Some(kind));
+        assert_eq!(resp.errno, Some(errno));
+        assert_eq!(resp.errno_name.as_deref(), Some(errno_name));
     }
 
     fn test_path(name: &str) -> std::path::PathBuf {

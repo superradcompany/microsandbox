@@ -2767,6 +2767,9 @@ mod tests {
                     ok: true,
                     error: None,
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap(),
@@ -2843,6 +2846,9 @@ mod tests {
                     ok: true,
                     error: None,
                     data: Some(FsResponseData::Handle(73)),
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap();
@@ -2903,6 +2909,9 @@ mod tests {
                     ok: true,
                     error: None,
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap();
@@ -2949,6 +2958,9 @@ mod tests {
                 ok: true,
                 error: None,
                 data: None,
+                error_kind: None,
+                errno: None,
+                errno_name: None,
             };
             let mut reply =
                 Message::with_payload(MessageType::FsResponse, close.id, &response).unwrap();
@@ -3078,6 +3090,9 @@ mod tests {
                     ok: true,
                     error: None,
                     data: None,
+                    error_kind: None,
+                    errno: None,
+                    errno_name: None,
                 },
             )
             .unwrap(),
@@ -3170,6 +3185,9 @@ mod tests {
                 ok: true,
                 error: None,
                 data: None,
+                error_kind: None,
+                errno: None,
+                errno_name: None,
             };
             tx.send(AgentFrame::Control(
                 Message::with_payload(MessageType::FsResponse, 1, &response).unwrap(),
@@ -3258,6 +3276,9 @@ mod pause_tests {
                 ok,
                 error: (!ok).then(|| "permission denied".to_string()),
                 data: None,
+                error_kind: None,
+                errno: None,
+                errno_name: None,
             };
             let message = Message::with_payload(MessageType::FsResponse, 1, &response).unwrap();
             let result = check_response(message);

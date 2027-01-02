@@ -14,6 +14,8 @@ mod network_reset;
 mod resources;
 mod rlimit;
 mod root_disk;
+#[cfg(test)]
+mod test_support;
 mod workload;
 
 //--------------------------------------------------------------------------------------------------

@@ -6137,16 +6137,25 @@ mod tests {
                                 ok: true,
                                 error: None,
                                 data: Some(FsResponseData::Stat(info("dir"))),
+                                error_kind: None,
+                                errno: None,
+                                errno_name: None,
                             },
                             FakeStat::File => FsResponse {
                                 ok: true,
                                 error: None,
                                 data: Some(FsResponseData::Stat(info("file"))),
+                                error_kind: None,
+                                errno: None,
+                                errno_name: None,
                             },
                             FakeStat::Missing => FsResponse {
                                 ok: false,
                                 error: Some("No such file or directory".into()),
                                 data: None,
+                                error_kind: None,
+                                errno: None,
+                                errno_name: None,
                             },
                         };
                         let reply =
