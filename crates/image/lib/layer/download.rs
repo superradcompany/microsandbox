@@ -15,7 +15,7 @@ use crate::{
     cache::{GlobalCache, lock::CacheLockGuard},
     digest::Digest,
     error::{ImageError, ImageResult},
-    retry::retry_transient,
+    retry::{Retryable, retry_transient},
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -43,6 +43,14 @@ enum DownloadStart {
     Fresh,
     Resume(u64),
     Complete,
+}
+
+/// A failed attempt at fetching a blob into its `.part` file.
+enum FetchError {
+    /// The connection failed partway through the body.
+    Interrupted(io::Error),
+    /// Any other failure, including requests that were already retried.
+    Failed(ImageError),
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -117,6 +125,41 @@ impl Layer {
             Ok(_) | Err(_) => {}
         }
 
+        // A dropped connection leaves the received bytes in the .part file, so
+        // the next attempt resumes from there.
+        let operation = format!("download layer {digest_display}");
+        retry_transient(&operation, || {
+            self.fetch(
+                client,
+                image_ref,
+                expected_size,
+                progress,
+                layer_index,
+                started_at,
+            )
+        })
+        .await
+        .map_err(|error| match error {
+            FetchError::Interrupted(error) => ImageError::Io(error),
+            FetchError::Failed(error) => error,
+        })
+    }
+
+    /// Make one attempt at completing the `.part` file and publishing it.
+    async fn fetch(
+        &self,
+        client: &oci_client::Client,
+        image_ref: &oci_client::Reference,
+        expected_size: Option<u64>,
+        progress: Option<&crate::progress::PullProgressSender>,
+        layer_index: usize,
+        started_at: Instant,
+    ) -> Result<(), FetchError> {
+        let tar_path = &self.tar_path;
+        let part_path = &self.part_path;
+        let digest_display = self.digest.to_string();
+        let digest_str: std::sync::Arc<str> = digest_display.as_str().into();
+
         // Stream the blob to a .part file.
         let expected_hex = self.digest.hex();
 
@@ -161,7 +204,8 @@ impl Layer {
                     let stream = retry_transient(&operation, || {
                         client.pull_blob_stream(image_ref, digest_display.as_str())
                     })
-                    .await?;
+                    .await
+                    .map_err(ImageError::from)?;
                     let file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .truncate(true)
@@ -184,7 +228,8 @@ impl Layer {
                             None,
                         )
                     })
-                    .await?;
+                    .await
+                    .map_err(ImageError::from)?;
 
                     match blob {
                         BlobResponse::Partial(stream) => {
@@ -232,7 +277,25 @@ impl Layer {
 
         use futures::StreamExt;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                // The stream verifies the digest once the body has ended. A
+                // mismatch means the bytes on disk are wrong, so they are
+                // discarded and nothing is resumed.
+                Err(error) if is_digest_error(&error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    return Err(ImageError::Io(error).into());
+                }
+                Err(error) => {
+                    // Finish pending writes so the resume offset is accurate.
+                    file.flush().await.map_err(|e| ImageError::Cache {
+                        path: part_path.clone(),
+                        source: e,
+                    })?;
+                    return Err(FetchError::Interrupted(error));
+                }
+            };
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
@@ -272,7 +335,8 @@ impl Layer {
                 digest: digest_display,
                 expected: expected_hex.to_string(),
                 actual: actual_hash,
-            });
+            }
+            .into());
         }
 
         // Atomic rename .part -> final.
@@ -304,6 +368,31 @@ impl Layer {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<ImageError> for FetchError {
+    fn from(error: ImageError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Retryable for FetchError {
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Interrupted(_))
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            // The error text can carry a signed blob URL, so only the kind of
+            // failure is reported.
+            Self::Interrupted(_) => "layer stream interrupted".to_string(),
+            Self::Failed(_) => "layer download failed".to_string(),
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
@@ -330,6 +419,13 @@ fn hash_file_hasher(path: &Path) -> ImageResult<Sha256> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher)
+}
+
+/// Whether a blob stream error is a failed digest check, not a transport error.
+fn is_digest_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<oci_client::errors::DigestError>())
 }
 
 fn remove_file_if_exists(path: &Path) -> ImageResult<()> {
