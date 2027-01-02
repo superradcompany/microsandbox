@@ -314,12 +314,10 @@ pub(crate) fn do_rename(
         {
             let mut alias = fs.state.alias_index.write().unwrap();
             if let Some(s) = alias.get_mut(&source_ino) {
-                s.remove(olddir, oldname_bytes);
-                s.insert(newdir, newname_bytes);
+                s.replace(olddir, oldname_bytes, newdir, newname_bytes);
             }
             if let Some(s) = alias.get_mut(&dest_guest_ino) {
-                s.remove(newdir, newname_bytes);
-                s.insert(olddir, oldname_bytes);
+                s.replace(newdir, newname_bytes, olddir, oldname_bytes);
             }
         }
 
@@ -401,8 +399,7 @@ pub(crate) fn do_rename(
     {
         let mut alias = fs.state.alias_index.write().unwrap();
         if let Some(s) = alias.get_mut(&source_ino) {
-            s.remove(olddir, oldname_bytes);
-            s.insert(newdir, newname_bytes);
+            s.replace(olddir, oldname_bytes, newdir, newname_bytes);
         }
     }
 

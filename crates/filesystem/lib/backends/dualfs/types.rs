@@ -556,6 +556,48 @@ impl AliasSet {
             }
         }
     }
+
+    /// Replace `(old_parent, old_name)` with `(new_parent, new_name)` in place.
+    pub(crate) fn replace(
+        &mut self,
+        old_parent: u64,
+        old_name: &[u8],
+        new_parent: u64,
+        new_name: &[u8],
+    ) {
+        match self {
+            AliasSet::One(p, n) => {
+                if *p == old_parent && n.as_slice() == old_name {
+                    *p = new_parent;
+                    n.clear();
+                    n.extend_from_slice(new_name);
+                } else {
+                    self.insert(new_parent, new_name);
+                }
+            }
+            AliasSet::Many(v) => {
+                if let Some(pos) = v
+                    .iter()
+                    .position(|(p, n)| *p == old_parent && n.as_slice() == old_name)
+                {
+                    if let Some(dup_pos) = v
+                        .iter()
+                        .position(|(p, n)| *p == new_parent && n.as_slice() == new_name)
+                    {
+                        if dup_pos != pos {
+                            v.swap_remove(pos);
+                        }
+                    } else {
+                        v[pos].0 = new_parent;
+                        v[pos].1.clear();
+                        v[pos].1.extend_from_slice(new_name);
+                    }
+                } else {
+                    self.insert(new_parent, new_name);
+                }
+            }
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
