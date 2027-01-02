@@ -17,7 +17,9 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use microsandbox_metrics::{IdentifiedMetric, MetricsRegistry, ReserveSlot, SlotReservation};
+use microsandbox_metrics::{
+    IdentifiedMetric, LiveMetric, MetricsRegistry, ReserveSlot, SlotReservation,
+};
 
 #[cfg(target_os = "linux")]
 use crate::{
@@ -114,6 +116,7 @@ pub(crate) fn read(
     run_dir: &Path,
     sandbox_name: &str,
     include_exited: bool,
+    host_pid: &dyn Fn(&LiveMetric) -> i32,
 ) -> MicrosandboxResult<Option<Vec<IdentifiedMetric>>> {
     let path = metrics_path(run_dir, sandbox_name);
     let policy = HostFilePolicy::strict_beneath(home.to_path_buf());
@@ -130,7 +133,9 @@ pub(crate) fn read(
 
     let registry = MetricsRegistry::read_file_snapshot(&file)
         .map_err(|err| MicrosandboxError::Custom(format!("private metrics snapshot: {err}")))?;
-    Ok(Some(registry.identified_snapshot(include_exited)))
+    Ok(Some(
+        registry.identified_snapshot_resolving(include_exited, host_pid),
+    ))
 }
 
 /// Remove a sandbox's private metrics file if present.

@@ -764,7 +764,8 @@ impl MetricsRegistry {
     fn snapshot_slots(&self, include_stale: bool) -> MetricsResult<Vec<LiveMetric>> {
         let mut out = Vec::new();
         for idx in 0..self.inner.capacity {
-            if let Some(metric) = self.read_slot_demoting(idx, include_stale) {
+            if let Some(metric) = self.read_slot_demoting(idx, include_stale, &|metric| metric.pid)
+            {
                 out.push(metric);
             }
         }
@@ -779,9 +780,17 @@ impl MetricsRegistry {
     /// keep reporting the dead sandbox as running. The demotion is
     /// generation-checked: if the slot was reused between the read and the
     /// release, the release fails and the (now unrelated) slot is skipped.
-    fn read_slot_demoting(&self, idx: u32, include_stale: bool) -> Option<LiveMetric> {
+    fn read_slot_demoting(
+        &self,
+        idx: u32,
+        include_stale: bool,
+        host_pid: &dyn Fn(&LiveMetric) -> i32,
+    ) -> Option<LiveMetric> {
         let (mut metric, generation, _) = self.read_slot(idx, true)?;
-        if metric.state == LiveMetricState::Active && metric.pid > 0 && !pid_is_alive(metric.pid) {
+        if metric.state == LiveMetricState::Active
+            && metric.pid > 0
+            && !pid_is_alive(host_pid(&metric))
+        {
             if self
                 .release_inner(idx, generation, ReleaseMode::Stale, true)
                 .is_err()
@@ -798,10 +807,22 @@ impl MetricsRegistry {
 
     /// Read one slot with its allocation identity, preserving existing dead-owner handling.
     pub fn identified_at(&self, slot: u32, include_stale: bool) -> Option<IdentifiedMetric> {
+        self.identified_at_resolving(slot, include_stale, &|metric| metric.pid)
+    }
+
+    /// Like [`identified_at`](Self::identified_at), with the caller naming the PID under which
+    /// it sees a slot's writer. A writer inside a PID namespace stores its PID in that
+    /// namespace, which says nothing about whether the caller's process is alive.
+    pub fn identified_at_resolving(
+        &self,
+        slot: u32,
+        include_stale: bool,
+        host_pid: &dyn Fn(&LiveMetric) -> i32,
+    ) -> Option<IdentifiedMetric> {
         if slot >= self.capacity() {
             return None;
         }
-        self.read_slot_demoting(slot, include_stale)?;
+        self.read_slot_demoting(slot, include_stale, host_pid)?;
         // Demotion can change generation. Read the final identity coherently again.
         let (metric, generation, started_at_ms) = self.read_slot(slot, include_stale)?;
         Some(IdentifiedMetric {
@@ -815,8 +836,18 @@ impl MetricsRegistry {
 
     /// Snapshot slots together with their allocation identities.
     pub fn identified_snapshot(&self, include_stale: bool) -> Vec<IdentifiedMetric> {
+        self.identified_snapshot_resolving(include_stale, &|metric| metric.pid)
+    }
+
+    /// Like [`identified_snapshot`](Self::identified_snapshot), resolving each writer's PID
+    /// as [`identified_at_resolving`](Self::identified_at_resolving) does.
+    pub fn identified_snapshot_resolving(
+        &self,
+        include_stale: bool,
+        host_pid: &dyn Fn(&LiveMetric) -> i32,
+    ) -> Vec<IdentifiedMetric> {
         (0..self.capacity())
-            .filter_map(|slot| self.identified_at(slot, include_stale))
+            .filter_map(|slot| self.identified_at_resolving(slot, include_stale, host_pid))
             .collect()
     }
 
@@ -852,7 +883,7 @@ impl MetricsRegistry {
                 // Re-verify identity from the coherent snapshot: the slot
                 // could have been released and reused for a different sandbox
                 // between the outer filter and the seqlock-protected read.
-                if let Some(metric) = self.read_slot_demoting(idx, true)
+                if let Some(metric) = self.read_slot_demoting(idx, true, &|metric| metric.pid)
                     && metric.sandbox_id == sandbox_id
                     && name.is_none_or(|name| metric.name == name)
                 {
@@ -874,7 +905,7 @@ impl MetricsRegistry {
             if slot.run_id.load(Ordering::Acquire) != run_id {
                 continue;
             }
-            if let Some(metric) = self.read_slot_demoting(idx, true)
+            if let Some(metric) = self.read_slot_demoting(idx, true, &|metric| metric.pid)
                 && metric.run_id == run_id
             {
                 return Ok(Some(metric));
@@ -2723,6 +2754,37 @@ mod tests {
             started_at: Utc::now(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn resolved_host_pid_keeps_a_namespaced_writer_active() {
+        let name = unique_name("pidns");
+        let reg = MetricsRegistry::open_or_create(&name, 1).unwrap();
+        let res = reg
+            .reserve(ReserveSlot {
+                sandbox_id: 11,
+                name: "namespaced",
+                memory_limit_bytes: 1,
+            })
+            .unwrap();
+        // A PID that no process has here stands in for one from another namespace.
+        let writer = reg
+            .activate_writer(ActivateSlot {
+                slot: res.slot,
+                generation: res.generation,
+                run_id: 12,
+                pid: i32::MAX,
+                started_at: Utc::now(),
+            })
+            .unwrap();
+        writer.write_sample(limit_sample(None)).unwrap();
+
+        let resolved = reg.identified_snapshot_resolving(false, &|_| alive_pid());
+        assert_eq!(resolved[0].metric.state, LiveMetricState::Active);
+        assert_eq!(resolved[0].metric.pid, i32::MAX);
+
+        assert!(reg.identified_snapshot(false).is_empty());
+        cleanup(&name);
     }
 
     #[test]
