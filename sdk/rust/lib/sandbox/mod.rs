@@ -1243,8 +1243,8 @@ pub(crate) fn build_exec_request_from_spec(spec: ExecRequestSpec<'_>) -> ExecReq
         .map(|var| format!("{}={}", var.key, var.value))
         .collect();
 
-    // Inject TERM for TTY sessions if not already set.
-    if tty && !env.iter().any(|e| e.starts_with("TERM=")) {
+    // The guest applies request variables after its secret placeholders.
+    if tty && !config.has_term_secret() && !env.iter().any(|e| e.starts_with("TERM=")) {
         env.push(format!("TERM={}", default_tty_term()));
     }
 

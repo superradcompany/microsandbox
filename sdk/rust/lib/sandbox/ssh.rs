@@ -1259,8 +1259,17 @@ impl SshSession {
             ExecCommand::Shell => (shell, Vec::new()),
             ExecCommand::Command(command) => (shell, vec!["-c".to_string(), command]),
         };
+
+        let client = self.agent_client().await?;
+        #[cfg(feature = "local")]
+        let config = runtime.ssh_exec_config(&self.settings.sandbox).await?;
+        #[cfg(not(feature = "local"))]
+        let config = &runtime.config;
+
         let mut env = env;
-        if let Some(pty) = &pty {
+        if let Some(pty) = &pty
+            && !config.has_term_secret()
+        {
             env.push(EnvVar::new("TERM", pty.term.clone()));
         }
         let user = self
@@ -1280,11 +1289,6 @@ impl SshSession {
         };
         let rows = pty.as_ref().map(|p| p.rows).unwrap_or(24);
         let cols = pty.as_ref().map(|p| p.cols).unwrap_or(80);
-        let client = self.agent_client().await?;
-        #[cfg(feature = "local")]
-        let config = runtime.ssh_exec_config(&self.settings.sandbox).await?;
-        #[cfg(not(feature = "local"))]
-        let config = &runtime.config;
         let mut handle = crate::sandbox::exec::agent::exec_stream_on_client(
             client,
             self.settings.sandbox.name(),

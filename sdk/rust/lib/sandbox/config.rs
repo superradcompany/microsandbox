@@ -1274,6 +1274,15 @@ impl SandboxConfig {
         });
     }
 
+    /// Guest defaults supply TERM when it is a secret placeholder.
+    pub(super) fn has_term_secret(&self) -> bool {
+        self.spec
+            .network
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.contains_env_var("TERM"))
+    }
+
     #[cfg(feature = "net")]
     pub(crate) fn local_network_config(&self) -> MicrosandboxResult<NetworkConfig> {
         network_config_from_spec(&self.spec.network)
