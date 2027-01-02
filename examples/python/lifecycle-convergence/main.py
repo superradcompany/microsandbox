@@ -20,7 +20,7 @@ PLATFORM = os.environ.get("MSB_E2E_PLATFORM", os.name)
 async def read_marker(sandbox: Sandbox) -> str:
     output = await sandbox.shell("printf '%s' \"$LIFECYCLE_MARKER\"")
     if not output.success:
-        raise RuntimeError(f"marker exec failed with code {output.code}")
+        raise RuntimeError(f"marker exec failed with code {output.exit_code}")
     return output.stdout_text
 
 
@@ -84,7 +84,7 @@ async def main() -> None:
         await connected[0].stop()
         detached = await measured(
             "start_detached",
-            lambda: Sandbox.start_detached(RACE_NAME),
+            lambda: Sandbox.start(RACE_NAME, detached=True),
         )
         if detached.id != race_id or await detached.owns_lifecycle:
             raise RuntimeError(
