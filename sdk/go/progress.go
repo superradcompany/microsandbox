@@ -115,11 +115,6 @@ func RestoreSandboxWithProgress[T SnapshotSeed](ctx context.Context, snapshot T,
 		return failedCreationProgress(err)
 	}
 	destination := selected.nativeContext()
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
-			return failedCreationProgress(wrapFFI(err))
-		}
-	}
 	return sandboxWithProgress(ctx, destination.Library(), func(id uint64) (*ffi.Sandbox, error) {
 		options := buildFFIRestoreOptions(snapshot, config)
 		options.CreationProgress = id
@@ -189,11 +184,6 @@ func (s *Sandboxes) createWithProgress(ctx context.Context, name string, config 
 	if err != nil {
 		return failedCreationProgress(err)
 	}
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
-			return failedCreationProgress(wrapFFI(err))
-		}
-	}
 	if len(config.Rlimits) > 0 {
 		if err := destination.Library().RequireSandboxRlimits(); err != nil {
 			return failedCreationProgress(wrapFFI(err))
@@ -230,11 +220,6 @@ func (s *Sandboxes) RestoreWithProgress(ctx context.Context, snapshot string, na
 	}
 	if err := validateRestoreConfig(config); err != nil {
 		return failedCreationProgress(err)
-	}
-	if config.recordEventFilters != nil {
-		if err := destination.Library().RequireEventRecordingFilters(); err != nil {
-			return failedCreationProgress(wrapFFI(err))
-		}
 	}
 	return sandboxWithProgress(ctx, destination.Library(), func(id uint64) (*ffi.Sandbox, error) {
 		options := buildFFIRestoreOptions(snapshot, config)

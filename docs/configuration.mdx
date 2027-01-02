@@ -161,7 +161,6 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
-| `events` | [reference](#events) | Local sandbox event journal retention |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
 | `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
 | `network` | [reference](#network) | Host-owned network settings |
@@ -314,7 +313,6 @@ For workload effects, host requirements, filesystem expectations, and verificati
 | `outbound_proxy` | `null` | Default outbound HTTP CONNECT/SOCKS4/SOCKS5 proxy for local sandboxes. Uses the existing proxy object with `protocol`, `address` (`IP:port`), and optional authentication. See [managed proxy configuration](/enterprise/corporate-networking#route-sandbox-traffic). |
 | `metrics_sample_interval_ms` | `1000` | Runtime metrics sampling interval in milliseconds. Set to `0` to disable sampling. |
 | `disable_metrics_sample` | `false` | Force-disable metrics sampling regardless of `metrics_sample_interval_ms`. |
-| `events.record` | `[]` | Event recording selectors for new local Linux and macOS sandboxes. Use `["network"]` for network policy denials or [filter objects](/sandboxes/events#network-policy-events) to select a kind, outcomes, or directions. |
 
 <Accordion title="Precedence, explicit clears, and backend differences">
 
@@ -467,7 +465,7 @@ See the [performance guide](/sandboxes/optimization) for choosing and measuring 
 
 ### `registries.hosts`
 
-A map of registry hostnames to settings. Each host entry can mark the registry as insecure (plain HTTP) and can include an `auth` entry. Each auth entry specifies a username and exactly **one** credential source.
+A map of registry hosts to connection and authentication settings. Include the port in the key if it appears in the image reference.
 
 <CodeGroup>
 ```json JSON
@@ -479,6 +477,9 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
           "username": "octocat",
           "store": "keyring"
         }
+      },
+      "registry.example.com": {
+        "trusted_token_origins": ["https://login.example.com"]
       },
       "localhost:5050": {
         "insecure": true,
@@ -499,8 +500,15 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 |-------|----------|-------------|
 | `insecure` | No | Use plain HTTP instead of HTTPS for this registry |
 | `auth` | No | Authentication entry for this registry |
+| `trusted_token_origins` | No | Additional HTTPS origins allowed to receive this registry's credentials during token requests. A configured list replaces the Microsandbox default for that registry. |
+
+Microsandbox allows the official HTTPS registry `registry.gitlab.com` to use `https://gitlab.com` for token requests by default. Docker Hub can use `https://auth.docker.io` by default, and registries can use their own origin.
+
+For a registry with a separate token server, specify each approved origin as `https://host` or `https://host:port`.
 
 #### Auth entry fields
+
+Each auth entry specifies a username and exactly **one** credential source.
 
 | Field | Required | Description |
 |-------|----------|-------------|
@@ -515,9 +523,11 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 
 ### Auth resolution order
 
-<Accordion title="Managed registry credentials and certificates">
+<Accordion title="Managed registry settings">
 
 Managed registry hosts merge by field. Setting `insecure: false` enforces TLS while preserving employee credentials. Omitted `auth` keeps the normal credential lookup and CLI/SDK credentials; explicit `auth: null` forces anonymous access. A managed `auth` object replaces credentials, including explicit CLI/SDK credentials. A managed `registries.ca_certs` path replaces user and per-call certificates; `null` clears them. Without a managed certificate setting, per-call certificates append to user certificates.
+
+A managed `trusted_token_origins` list takes precedence over the user list and the Microsandbox default for that registry. Set it to `[]` to clear those approvals.
 
 </Accordion>
 
@@ -536,28 +546,6 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 | Field | Default | Description |
 |-------|---------|-------------|
 | `capacity` | `0` | Number of slots reserved in the live metrics shared-memory registry. `0` uses the built-in default. Stop all sandboxes for the same home before changing this value. |
-
-## `events`
-
-These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS.
-Set `sandbox_defaults.events.record` to choose which events to record.
-[Network policy events](/sandboxes/events#network-policy-events)
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `max_age` | `"7d"` | Maximum age of the newest entry in a closed file. Accepts duration strings such as `"12h"`. |
-| `max_bytes` | `1073741824` (1 GiB) | Total budget in bytes for retained files, metadata, and the space reserved for open files. Minimum `131072` (128 KiB). |
-
-```json
-{
-  "events": {
-    "max_age": "7d",
-    "max_bytes": 1073741824
-  }
-}
-```
-
-Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-journal-retention) to enforce either setting.
 
 ## `snapshots`
 

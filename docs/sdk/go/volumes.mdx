@@ -402,6 +402,478 @@ Report whether a file or directory exists at the given path.
   </div>
 </div>
 
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">List()</span>
+
+```go
+func (fs *VolumeFs) List(ctx context.Context, relPath string) ([]FsEntry, error)
+```
+
+<Accordion title="Example">
+
+```go
+entries, err := vfs.List(ctx, "uploads")
+if err != nil {
+    return err
+}
+for _, entry := range entries {
+    fmt.Printf("%s (%s)\n", entry.Path, entry.Kind)
+}
+```
+
+</Accordion>
+
+List the immediate children of a directory in the volume. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend.
+
+Local volumes preserve backend volume-absolute entry paths such as `/uploads/report.txt` in [`FsEntry.Path`](/sdk/go/filesystem#fsentry); backend order is preserved. An empty directory returns an empty slice. Returns `ErrUnsupportedOperation` when the loaded native library lacks the owned response symbol.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the listing.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Directory path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/sdk/go/filesystem#fsentry">[]FsEntry</a></div>
+    <div className="msb-param-desc">Immediate directory entries; empty slice when the directory is empty.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Stat()</span>
+
+```go
+func (fs *VolumeFs) Stat(ctx context.Context, relPath string) (*FsStat, error)
+```
+
+<Accordion title="Example">
+
+```go
+info, err := vfs.Stat(ctx, "uploads/report.txt")
+if err != nil {
+    return err
+}
+fmt.Printf("%d bytes, dir=%v\n", info.Size, info.IsDir)
+```
+
+</Accordion>
+
+Return metadata for a path in the volume. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Every returned [`FsStat`](/sdk/go/filesystem#fsstat) reports the caller's path in `Path`.
+
+Local volumes report a final symlink without following it, so `Kind` is the symlink kind. Cloud volumes follow the backend's metadata contract. Returns `ErrUnsupportedOperation` when the loaded native library lacks the owned response symbol.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the stat.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/sdk/go/filesystem#fsstat">*FsStat</a></div>
+    <div className="msb-param-desc">Metadata for the path.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Copy()</span>
+
+```go
+func (fs *VolumeFs) Copy(ctx context.Context, src, dst string) error
+```
+
+<Accordion title="Example">
+
+```go
+err := vfs.Copy(ctx, "uploads/draft.txt", "archive/draft.txt")
+```
+
+</Accordion>
+
+Copy a single file within the volume. Parent directories for `dst` are created, and an existing destination is overwritten. On local volumes, copying a file onto itself or a hardlink/symlink alias to the same file is a no-op and preserves its contents. A directory source returns an error without creating destination parents. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret paths in the backend. Local calls reject an escaping or ambiguous source or destination before changing either side. Older native libraries return `ErrUnsupportedOperation`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the copy.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Source file path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Destination file path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Rename()</span>
+
+```go
+func (fs *VolumeFs) Rename(ctx context.Context, src, dst string) error
+```
+
+<Accordion title="Example">
+
+```go
+err := vfs.Rename(ctx, "uploads", "archive/uploads")
+```
+
+</Accordion>
+
+Move a file or directory within the volume. Parent directories for `dst` are created; the volume root cannot be renamed. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret paths in the backend. Local calls reject an escaping or ambiguous source or destination before changing either side. Older native libraries return `ErrUnsupportedOperation`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the rename.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Existing path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">New path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">ReadStream()</span>
+
+```go
+func (fs *VolumeFs) ReadStream(ctx context.Context, relPath string) (*VolumeFsReadStream, error)
+```
+
+<Accordion title="Example">
+
+```go
+stream, err := vfs.ReadStream(ctx, "logs/app.log")
+if err != nil {
+    return err
+}
+defer stream.Close()
+
+for {
+    chunk, err := stream.Recv(ctx)
+    if err != nil {
+        return err
+    }
+    if chunk == nil {
+        break // EOF
+    }
+    if _, err := os.Stdout.Write(chunk); err != nil {
+        return err
+    }
+}
+```
+
+</Accordion>
+
+Open a file for chunked reads. Local chunks are up to 64 KiB; cloud chunks follow the response stream. `Recv` reports EOF as `(nil, nil)`. The returned [`*VolumeFsReadStream`](#volumefsreadstream) must be closed when done; closing early releases the handle.
+
+Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Missing local paths return the existing not-found `*os.PathError`. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefsreadstream">*VolumeFsReadStream</a></div>
+    <div className="msb-param-desc">Open read stream; close it when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">WriteStream()</span>
+
+```go
+func (fs *VolumeFs) WriteStream(ctx context.Context, relPath string) (*VolumeFsWriteSink, error)
+```
+
+<Accordion title="Example">
+
+```go
+sink, err := vfs.WriteStream(ctx, "backups/large.bin")
+if err != nil {
+    return err
+}
+defer sink.Abort()
+
+if _, err := sink.Write(firstChunk); err != nil {
+    return err
+}
+if err := sink.WriteCtx(ctx, secondChunk); err != nil {
+    return err
+}
+if err := sink.Close(ctx); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Open a file for chunked writes, creating missing parents and truncating an existing file. Local writes go directly to the file and are visible before close; cloud writes are finalized on `Close(ctx)`, which waits for upload confirmation. Defer `sink.Abort()` so an early error releases the handle without finalizing a partial cloud upload; `Abort()` is a no-op once `Close(ctx)` has been called.
+
+Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Returns `ErrUnsupportedOperation` when the loaded native library lacks the `msb_supports_volume_fs_streams` capability marker.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>relPath</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefswritesink">*VolumeFsWriteSink</a></div>
+    <div className="msb-param-desc">Open write sink; call <code>Close(ctx)</code> to finalize.</div>
+  </div>
+</div>
+
+## VolumeFsReadStream
+
+An open streaming read from a volume file obtained from `VolumeFs.ReadStream`. Must be closed with `Close` when done. Local chunks are up to 64 KiB; cloud chunks follow the response stream. `Recv` returns `(nil, nil)` at EOF. Closing releases the handle, a second `Close` is a no-op, and `Recv` after `Close` returns `ErrInvalidHandle`.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">Recv()</span>
+
+```go
+func (s *VolumeFsReadStream) Recv(ctx context.Context) ([]byte, error)
+```
+
+<Accordion title="Example">
+
+```go
+for {
+    chunk, err := stream.Recv(ctx)
+    if err != nil {
+        return err
+    }
+    if chunk == nil {
+        break // EOF
+    }
+    if _, err := os.Stdout.Write(chunk); err != nil {
+        return err
+    }
+}
+```
+
+</Accordion>
+
+Receive the next chunk of data. `ctx` cancels the receive. If `ctx` cancels while a receive is already in flight, the stream is marked uncertain and later `Recv` calls return an error until you close and reopen the stream.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Next chunk; <code>nil</code> at EOF.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">WriteTo()</span>
+
+```go
+func (s *VolumeFsReadStream) WriteTo(w io.Writer) (int64, error)
+```
+
+<Accordion title="Example">
+
+```go
+n, err := stream.WriteTo(os.Stdout)
+if err != nil {
+    return err
+}
+fmt.Printf("copied %d bytes\n", n)
+```
+
+</Accordion>
+
+Implement `io.WriterTo`: drain the stream into `w` using `context.Background()` and return the total bytes written. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open so you can recover or release it explicitly.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">Total bytes written to <code>w</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">CopyTo()</span>
+
+```go
+func (s *VolumeFsReadStream) CopyTo(ctx context.Context, w io.Writer) (int64, error)
+```
+
+<Accordion title="Example">
+
+```go
+n, err := stream.CopyTo(ctx, os.Stdout)
+if err != nil {
+    return err
+}
+fmt.Printf("copied %d bytes\n", n)
+```
+
+</Accordion>
+
+Drain the stream into `w`, honoring `ctx` for per-chunk cancellation. The caller still owns the stream and must call `Close`. On a write error, returns the partial byte count and leaves the stream open.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int64</span></div>
+    <div className="msb-param-desc">Total bytes written to <code>w</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">Close()</span>
+
+```go
+func (s *VolumeFsReadStream) Close() error
+```
+
+<Accordion title="Example">
+
+```go
+if err := stream.Close(); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Release the read stream handle. A second call is a no-op. Closing before EOF releases the handle without reading the rest of the file.
+
+## VolumeFsWriteSink
+
+An open streaming write to a volume file obtained from `VolumeFs.WriteStream`. Call `Close(ctx)` to finalize the write, or `Abort()` to release an unfinalized handle without committing a partial cloud upload. Local writes are visible as they are sent; cloud writes are finalized when `Close` succeeds. Closing early finalizes the bytes written so far. A failed `Close` is returned again by later writes and closes, and a successful `Close` or `Abort` makes later writes return `ErrInvalidHandle`.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Write()</span>
+
+```go
+func (s *VolumeFsWriteSink) Write(p []byte) (int, error)
+```
+
+<Accordion title="Example">
+
+```go
+n, err := sink.Write([]byte("chunk"))
+if err != nil {
+    return err
+}
+fmt.Printf("wrote %d bytes\n", n)
+```
+
+</Accordion>
+
+Send a chunk of data, implementing `io.Writer` with `context.Background()`. On local volumes, if an I/O error occurs after a partial write, returns the exact number of bytes written before the failure.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Bytes written, <code>len(p)</code> on success or the partial count written before a local error.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">WriteCtx()</span>
+
+```go
+func (s *VolumeFsWriteSink) WriteCtx(ctx context.Context, data []byte) error
+```
+
+<Accordion title="Example">
+
+```go
+if err := sink.WriteCtx(ctx, []byte("chunk")); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Send a chunk of data with explicit context cancellation. Returns `ErrInvalidHandle` after a successful close or abort, or the first close error if closing failed. If `ctx` cancels while a write is already in flight, the sink is marked uncertain and later writes return an error until you call `Close` or `Abort`.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Close()</span>
+
+```go
+func (s *VolumeFsWriteSink) Close(ctx context.Context) error
+```
+
+<Accordion title="Example">
+
+```go
+if err := sink.Close(ctx); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Finalize the write and wait for confirmation. On local volumes this flushes and closes the file; on cloud volumes it waits for the upload to complete. Concurrent or repeated calls wait for the first call to finish and return its result without dispatching again.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Abort()</span>
+
+```go
+func (s *VolumeFsWriteSink) Abort() error
+```
+
+<Accordion title="Example">
+
+```go
+sink, err := vfs.WriteStream(ctx, "backups/large.bin")
+if err != nil {
+    return err
+}
+defer sink.Abort()
+```
+
+</Accordion>
+
+Release an unfinalized write stream handle without completing a cloud upload. Safe to `defer` immediately after `WriteStream`: if `Close` has already started or finished, `Abort` is a no-op and returns `nil`. After `Abort`, subsequent `Write`, `WriteCtx`, and `Close` calls return `ErrInvalidHandle`.
+
 ## Options
 
 Functional options passed to [`CreateVolume`](#createvolume), plus the [`Mount`](#mountconfig) factory helpers that attach a volume, bind mount, tmpfs, or disk image to a sandbox via [`WithMounts`](/sdk/go/sandbox#withmounts).

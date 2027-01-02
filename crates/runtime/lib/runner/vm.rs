@@ -1009,7 +1009,6 @@ fn run_engine(
     let (host, mut relay) = tokio_rt.block_on(RunServices::prepare(
         host,
         &mut config,
-        retention_source.as_ref(),
         &boot_id,
         pid,
         Arc::clone(&shared),
@@ -1374,24 +1373,10 @@ fn run_engine(
     if let Some(network_termination_handle) = _network_termination_handle {
         let network_exit_handle = exit_handle.clone();
         let network_reason = Arc::clone(&exit_reason);
-        #[cfg(unix)]
-        let runtime = tokio_rt.handle().clone();
-        #[cfg(unix)]
-        let policy_recording = host.policy_recording();
         network_termination_handle.set_hook(Arc::new(move || {
-            let exit = network_exit_handle.clone();
-            let reason = Arc::clone(&network_reason);
-            let terminate = move || {
-                tracing::warn!("secret violation requested sandbox termination");
-                reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
-                exit.trigger();
-            };
-            #[cfg(unix)]
-            if let Some(recording) = &policy_recording {
-                recording.request_termination(&runtime, terminate);
-                return;
-            }
-            terminate();
+            tracing::warn!("secret violation requested sandbox termination");
+            network_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+            network_exit_handle.trigger();
         }));
     }
 

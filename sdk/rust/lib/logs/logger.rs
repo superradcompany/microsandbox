@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::watch::{LogRegistration, LogSubscription};
+use super::watch::LogRegistration;
 use super::{LogEntry, LogOptions, LogSnapshot, LogStreamOptions};
 use crate::context::sandbox::LogStream;
 use crate::context::{Context, LocalContext, default_local_context};
@@ -58,7 +58,6 @@ fn logger_for_default_backend(
 /// to the same engine as the backend log methods; followed streams use
 /// a private watcher until the logger is registered with a
 /// [`LogRegistry`](super::watch::LogRegistry).
-#[derive(Clone)]
 pub struct SandboxLogger {
     name: String,
     pub(super) log_dir: PathBuf,
@@ -159,10 +158,6 @@ impl RegisteredSandboxLogger {
         self.logger.log_dir()
     }
 
-    pub(super) fn subscribe(&self) -> LogSubscription {
-        self.registration.subscribe()
-    }
-
     /// Read a chronologically sorted log snapshot's entries.
     pub async fn read(&self, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>> {
         self.logger.read(opts).await
@@ -181,7 +176,7 @@ impl RegisteredSandboxLogger {
         if !opts.follow {
             return self.logger.stream(opts).await;
         }
-        let subscription = self.subscribe();
+        let subscription = self.registration.subscribe();
         let stream = super::log_stream_from_dir_registry(
             &self.logger.name,
             self.logger.log_dir.clone(),

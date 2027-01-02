@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::Stream;
 use futures::stream;
-use futures::{Stream, StreamExt};
 use notify::Watcher;
 
 use crate::host_file::HostFilePolicy;
@@ -179,34 +179,12 @@ pub struct LogStreamOptions {
 // LogEngine
 //--------------------------------------------------------------------------------------------------
 
-/// Outcome of reading the currently available data.
+/// Outcome of one engine step: keep going, end the stream cleanly,
+/// or surface a terminal error to the consumer.
 enum StepResult {
     Continue,
-    Idle,
+    Terminate,
     Error(MicrosandboxError),
-}
-
-/// A source can signal its first EOF without giving up its reader or watcher.
-pub(super) enum SourceItem<T> {
-    Entry(T),
-    CaughtUp,
-}
-
-impl<T> SourceItem<T> {
-    #[cfg(all(unix, feature = "local"))]
-    pub(super) fn entry(&self) -> Option<&T> {
-        match self {
-            Self::Entry(entry) => Some(entry),
-            Self::CaughtUp => None,
-        }
-    }
-
-    pub(super) fn into_entry(self) -> Option<T> {
-        match self {
-            Self::Entry(entry) => Some(entry),
-            Self::CaughtUp => None,
-        }
-    }
 }
 
 /// One reader plus its most-recently-emitted [`FilePosition`]. The
@@ -369,7 +347,7 @@ impl LogEngine {
             }
             match self.step().await {
                 StepResult::Continue => continue,
-                StepResult::Idle => break,
+                StepResult::Terminate => break,
                 StepResult::Error(e) => return Err(e),
             }
         }
@@ -389,6 +367,8 @@ impl LogEngine {
 
     /// Drive every reader once: parse any newly-available entries,
     /// stamp them with a fresh cursor, and queue them in `pending`.
+    /// If nothing parsed and `follow` is on, await a filesystem
+    /// event (or a poll fallback) before signaling `Continue`.
     async fn step(&mut self) -> StepResult {
         let mut any_progress = false;
 
@@ -419,7 +399,15 @@ impl LogEngine {
             return StepResult::Continue;
         }
 
-        StepResult::Idle
+        if !self.follow.is_following() {
+            return StepResult::Terminate;
+        }
+
+        let follow = &mut self.follow;
+        tokio::select! {
+            _ = follow.wait() => StepResult::Continue,
+            _ = tokio::time::sleep(FALLBACK_POLL_INTERVAL) => StepResult::Continue,
+        }
     }
 
     /// Consume the engine and yield its entries as a [`futures::Stream`].
@@ -428,14 +416,7 @@ impl LogEngine {
     pub(crate) fn into_stream(
         self,
     ) -> impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<> {
-        self.into_source()
-            .filter_map(|item| std::future::ready(item.into_entry()))
-    }
-
-    pub(super) fn into_source(
-        self,
-    ) -> impl Stream<Item = SourceItem<MicrosandboxResult<LogEntry>>> + Send + 'static + use<> {
-        stream::unfold((self, false), |(mut state, mut caught_up)| async move {
+        stream::unfold(self, |mut state| async move {
             loop {
                 if let Some(positioned) = state.pending.pop_front() {
                     if let Some(until) = state.until
@@ -443,27 +424,17 @@ impl LogEngine {
                     {
                         return None;
                     }
-                    return Some((SourceItem::Entry(Ok(positioned.entry)), (state, caught_up)));
+                    return Some((Ok(positioned.entry), state));
                 }
                 if state.finished {
                     return None;
                 }
                 match state.step().await {
                     StepResult::Continue => continue,
-                    StepResult::Idle if !state.follow.is_following() => return None,
-                    StepResult::Idle if !caught_up => {
-                        caught_up = true;
-                        return Some((SourceItem::CaughtUp, (state, caught_up)));
-                    }
-                    StepResult::Idle => {
-                        tokio::select! {
-                            _ = state.follow.wait() => {}
-                            _ = tokio::time::sleep(FALLBACK_POLL_INTERVAL) => {}
-                        }
-                    }
+                    StepResult::Terminate => return None,
                     StepResult::Error(e) => {
                         state.finished = true;
-                        return Some((SourceItem::Entry(Err(e)), (state, caught_up)));
+                        return Some((Err(e), state));
                     }
                 }
             }

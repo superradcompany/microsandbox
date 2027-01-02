@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
 // SandboxConfig holds configuration for creating a sandbox.
@@ -56,8 +54,6 @@ type SandboxConfig struct {
 	Cmd                []string
 	Init               *InitConfig
 	LogLevel           LogLevel
-	recordEvents       []string
-	recordEventFilters []ffi.EventRecordingFilter
 	QuietLogs          bool
 	Scripts            map[string]string
 	PullPolicy         PullPolicy
@@ -956,24 +952,6 @@ func WithInit(cfg InitConfig) SandboxOption {
 // WithLogLevel sets the sandbox process log level.
 func WithLogLevel(level LogLevel) SandboxOption {
 	return func(o *SandboxConfig) { o.LogLevel = level }
-}
-
-// WithRecordEventFilters sets the event recording filters. Pass none to disable recording.
-func WithRecordEventFilters(filters ...EventRecordingFilter) SandboxOption {
-	requested := eventFiltersToFFI(filters)
-	return func(config *SandboxConfig) {
-		config.recordEvents = nil
-		config.recordEventFilters = requested
-	}
-}
-
-// WithRecordEvents sets the categories to record. Pass none to disable recording.
-func WithRecordEvents(categories ...EventCategory) SandboxOption {
-	names := eventCategoryNames(categories)
-	return func(config *SandboxConfig) {
-		config.recordEvents = names
-		config.recordEventFilters = nil
-	}
 }
 
 // WithQuietLogs suppresses sandbox-level log output.

@@ -8,7 +8,6 @@ use std::time::Duration;
 use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox as sandbox_entity;
-use crate::logs::EventStreamScope;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     context::{
@@ -465,6 +464,10 @@ impl SandboxRecord {
         Ok(current)
     }
 
+    async fn refresh_for_lifecycle(&self) -> MicrosandboxResult<SandboxRecord> {
+        get_lifecycle_handle(&self.backend, &self.name, &self.identity()).await
+    }
+
     fn ensure_same_identity(&self, current: &SandboxRecord) -> MicrosandboxResult<()> {
         ensure_identity(&self.name, &self.identity(), current)
     }
@@ -516,46 +519,6 @@ impl SandboxRecord {
             .sandbox_ops()
             .log_stream(self.backend.clone(), &self.name, opts)
             .await
-    }
-
-    /// Subscribe to structured events recorded by this sandbox.
-    ///
-    /// Enable recording when creating the sandbox. A stopped sandbox can replay
-    /// retained events, and a following stream receives events as they are logged.
-    pub async fn event_stream(
-        &self,
-        opts: &crate::logs::EventStreamOptions,
-    ) -> MicrosandboxResult<crate::logs::EventStream> {
-        self.backend
-            .sandbox_ops()
-            .event_stream(
-                EventStreamScope::Identified {
-                    name: &self.name,
-                    identity: &self.identity(),
-                },
-                opts,
-            )
-            .await
-    }
-
-    /// Open a network event stream that shares the registry's filesystem watcher.
-    #[doc(hidden)]
-    pub async fn event_stream_with_registry(
-        &self,
-        opts: &crate::logs::EventStreamOptions,
-        registry: &crate::logs::LogRegistry,
-    ) -> MicrosandboxResult<crate::logs::EventStream> {
-        #[cfg(all(unix, feature = "local"))]
-        if let (Some(local), SandboxRecordInner::Local(state)) =
-            (self.backend.as_local(), &self.inner)
-        {
-            return local
-                .event_stream(&self.name, Some(state.db_id), opts, Some(registry))
-                .await;
-        }
-        #[cfg(not(all(unix, feature = "local")))]
-        let _ = registry;
-        self.event_stream(opts).await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.
@@ -753,7 +716,7 @@ impl SandboxRecord {
         detached: bool,
     ) -> MicrosandboxResult<Sandbox> {
         loop {
-            let current = self.refresh().await?;
+            let current = self.refresh_for_lifecycle().await?;
             match connect_or_start_action(current.status_snapshot()) {
                 ConnectOrStartAction::Connect => {
                     return current.connect_with_timeout(DEFAULT_CONNECT_TIMEOUT).await;
@@ -812,7 +775,7 @@ impl SandboxRecord {
             // reconnecting cannot follow a reused name and needs no lookup.
             SandboxRecordInner::Cloud(_) => self.connect_current_with_timeout(timeout).await,
             SandboxRecordInner::Local(_) => {
-                let current = self.refresh().await?;
+                let current = self.refresh_for_lifecycle().await?;
                 current.connect_current_with_timeout(timeout).await
             }
         }
@@ -857,7 +820,7 @@ impl SandboxRecord {
                 // The local transport is name-addressed. Recheck after the
                 // handshake so concurrent name reuse cannot silently rebind
                 // this receiver to the replacement.
-                let current = self.refresh().await?;
+                let current = self.refresh_for_lifecycle().await?;
                 let after = crate::LocalContext::load_latest_run(
                     local_backend.db().await?.read(),
                     local.db_id,
@@ -1087,7 +1050,7 @@ impl SandboxRecord {
         status: SandboxStatus,
     ) -> MicrosandboxResult<SandboxRecord> {
         loop {
-            let current = self.refresh().await?;
+            let current = self.refresh_for_lifecycle().await?;
             if current.status_snapshot() == status {
                 return Ok(current);
             }
@@ -1126,20 +1089,6 @@ impl SandboxRecord {
             .await
     }
 
-    /// Check recording support before a CLI or SDK restart stops the current run.
-    #[doc(hidden)]
-    pub async fn validate_restart_event_recording(&self) -> MicrosandboxResult<()> {
-        #[cfg(feature = "local")]
-        if let Some(local) = self.backend.as_local() {
-            let config = self.config()?;
-            let recording = local.launch_network_event_recording(&config);
-            local
-                .validate_event_recording_before_start(!recording.is_disabled())
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Stop and remove this exact sandbox using default graceful options.
     pub async fn destroy(&self) -> MicrosandboxResult<()> {
         self.destroy_with(DestroyOptions::default()).await
@@ -1168,7 +1117,7 @@ impl SandboxRecord {
     /// Wait until this sandbox is observed in a terminal non-running state.
     pub async fn wait_until_stopped(&self) -> MicrosandboxResult<SandboxStopResult> {
         loop {
-            let current = match self.refresh().await {
+            let current = match self.refresh_for_lifecycle().await {
                 Ok(current) => current,
                 Err(error)
                     if self.is_local_ephemeral()
@@ -1203,7 +1152,7 @@ impl SandboxRecord {
         match &self.inner {
             #[cfg(feature = "local")]
             SandboxRecordInner::Local(_) => {
-                let refreshed = self.refresh().await?;
+                let refreshed = self.refresh_for_lifecycle().await?;
                 let local = refreshed
                     .local_state()
                     .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxDestroy))?;
@@ -1276,6 +1225,19 @@ pub(crate) async fn get_identified_handle(
     Ok(current)
 }
 
+pub(super) async fn get_lifecycle_handle(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    identity: &SandboxIdentity,
+) -> MicrosandboxResult<SandboxRecord> {
+    #[cfg(all(windows, feature = "local"))]
+    if let (Some(local), SandboxIdentity::Local(id)) = (backend.as_local(), identity) {
+        return local.get_for_lifecycle(backend.clone(), name, *id).await;
+    }
+
+    get_identified_handle(backend, name, identity).await
+}
+
 pub(crate) async fn restart_by_stop_and_start(
     backend: Arc<dyn Context>,
     name: &str,
@@ -1283,14 +1245,13 @@ pub(crate) async fn restart_by_stop_and_start(
     options: RestartOptions,
 ) -> MicrosandboxResult<Sandbox> {
     let current = loop {
-        let current = get_identified_handle(&backend, name, &identity).await?;
+        let current = get_lifecycle_handle(&backend, name, &identity).await?;
         match restart_action(current.status_snapshot()) {
             RestartAction::Start => break current,
             RestartAction::Wait => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             RestartAction::StopThenStart => {
-                current.validate_restart_event_recording().await?;
                 stop_for_convergence(&current, options.force, options.timeout).await?;
                 break current;
             }

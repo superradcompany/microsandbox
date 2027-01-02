@@ -22,8 +22,36 @@ impl FfiError {
             verification: None,
             resize_status: None,
             resize_wait: None,
-            os_error: None,
+            volume_error: None,
         }
+    }
+
+    pub(super) fn set_os_error(&mut self, os_error: Option<i32>) {
+        if let Some(os_error) = os_error {
+            self.volume_details_mut().os_error = Some(os_error);
+        }
+    }
+
+    pub(super) fn set_volume_path(&mut self, volume_path: Option<String>) {
+        if let Some(volume_path) = volume_path {
+            self.volume_details_mut().volume_path = Some(volume_path);
+        }
+    }
+
+    pub(super) fn set_bytes_written(&mut self, bytes_written: Option<u64>) {
+        if let Some(bytes_written) = bytes_written {
+            self.volume_details_mut().bytes_written = Some(bytes_written);
+        }
+    }
+
+    fn volume_details_mut(&mut self) -> &mut crate::VolumeError {
+        self.volume_error.get_or_insert_with(|| {
+            Box::new(crate::VolumeError {
+                os_error: None,
+                volume_path: None,
+                bytes_written: None,
+            })
+        })
     }
 
     pub(super) fn invalid_argument(message: impl Into<String>) -> Self {
@@ -34,6 +62,15 @@ impl FfiError {
         Self::new(
             error_kind::INVALID_HANDLE,
             format!("unknown sandbox handle: {handle}"),
+        )
+    }
+
+    /// Invalid-handle error for the fs-handle registry, whose ids belong to a
+    /// namespace separate from sandbox handles.
+    pub(super) fn invalid_fs_handle(handle: Handle) -> Self {
+        Self::new(
+            error_kind::INVALID_HANDLE,
+            format!("unknown filesystem handle: {handle}"),
         )
     }
 
@@ -59,8 +96,16 @@ impl FfiError {
         if let Some(service) = &self.service {
             payload["service"] = serde_json::json!(service);
         }
-        if let Some(os_error) = self.os_error {
-            payload["os_error"] = os_error.into();
+        if let Some(details) = &self.volume_error {
+            if let Some(os_error) = details.os_error {
+                payload["os_error"] = os_error.into();
+            }
+            if let Some(volume_path) = &details.volume_path {
+                payload["volume_path"] = volume_path.as_str().into();
+            }
+            if let Some(bytes_written) = details.bytes_written {
+                payload["bytes_written"] = bytes_written.into();
+            }
         }
         if let Some(recovery) = &self.recovery
             && let Ok(recovery) = serde_json::to_value(recovery)

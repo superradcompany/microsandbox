@@ -24,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/creation_progress.rs");
     println!("cargo:rerun-if-changed=src/exec_adapter.rs");
     println!("cargo:rerun-if-changed=src/execution_result.rs");
+    println!("cargo:rerun-if-changed=src/fs_handle.rs");
     println!("cargo:rerun-if-changed=src/fs_metadata.rs");
     println!("cargo:rerun-if-changed=src/provider.rs");
     println!("cargo:rerun-if-changed=src/restore.rs");

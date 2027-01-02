@@ -3,8 +3,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +150,85 @@ func TestVolumeFsHostSideOps(t *testing.T) {
 	}
 	if err := fs.RemoveAll(ctx, "nested"); err != nil {
 		t.Fatalf("RemoveAll: %v", err)
+	}
+}
+
+// TestVolumeFsStreamAndMetadataOps exercises streamed writes and reads together
+// with copy, rename, list, stat, parent creation, and missing-path errors on a
+// real volume directory.
+func TestVolumeFsStreamAndMetadataOps(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-volstream-" + t.Name()
+
+	vol, err := microsandbox.CreateVolume(ctx, name)
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	t.Cleanup(func() { _ = microsandbox.RemoveVolume(context.Background(), name) })
+
+	fs := vol.FS()
+	data := bytes.Repeat([]byte("go-volume-stream-"), 12000)
+	sink, err := fs.WriteStream(ctx, "nested/deep/large.bin")
+	if err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+	for offset := 0; offset < len(data); offset += 8192 {
+		end := offset + 8192
+		if end > len(data) {
+			end = len(data)
+		}
+		if err := sink.WriteCtx(ctx, data[offset:end]); err != nil {
+			t.Fatalf("WriteCtx: %v", err)
+		}
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("write Close: %v", err)
+	}
+
+	stream, err := fs.ReadStream(ctx, "nested/deep/large.bin")
+	if err != nil {
+		t.Fatalf("ReadStream: %v", err)
+	}
+	var got bytes.Buffer
+	if n, err := stream.CopyTo(ctx, &got); err != nil || n != int64(len(data)) {
+		t.Fatalf("CopyTo = %d, %v; want %d", n, err, len(data))
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("read Close: %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), data) {
+		t.Fatalf("stream round-trip = %d bytes, want %d", got.Len(), len(data))
+	}
+
+	if _, err := fs.ReadStream(ctx, "missing.bin"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadStream missing = %v, want not exist", err)
+	}
+
+	if err := fs.Copy(ctx, "nested/deep/large.bin", "copied/copy.bin"); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	copied, err := fs.Read(ctx, "copied/copy.bin")
+	if err != nil || !bytes.Equal(copied, data) {
+		t.Fatalf("copied bytes = %d, %v; want %d", len(copied), err, len(data))
+	}
+	if err := fs.Rename(ctx, "copied/copy.bin", "renamed/moved.bin"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if exists, err := fs.Exists(ctx, "copied/copy.bin"); err != nil || exists {
+		t.Fatalf("renamed source exists = %v, %v", exists, err)
+	}
+	moved, err := fs.Read(ctx, "renamed/moved.bin")
+	if err != nil || !bytes.Equal(moved, data) {
+		t.Fatalf("renamed bytes = %d, %v; want %d", len(moved), err, len(data))
+	}
+
+	entries, err := fs.List(ctx, "renamed")
+	if err != nil || len(entries) != 1 || entries[0].Path != "/renamed/moved.bin" || entries[0].Kind != microsandbox.FsEntryKindFile || entries[0].Size != int64(len(data)) {
+		t.Fatalf("List(renamed) = %+v, %v", entries, err)
+	}
+	stat, err := fs.Stat(ctx, "renamed/moved.bin")
+	if err != nil || stat.Path != "renamed/moved.bin" || stat.Kind != microsandbox.FsEntryKindFile || stat.Size != int64(len(data)) {
+		t.Fatalf("Stat(renamed/moved.bin) = %+v, %v", stat, err)
 	}
 }
 

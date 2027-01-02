@@ -281,6 +281,151 @@ impl RootedVolumeFs {
         Ok(())
     }
 
+    /// Open and validate a regular source file before mutating a copy destination.
+    pub fn open_copy_source(&self, source: &Path) -> std::io::Result<cap_std::fs::File> {
+        let metadata = self.dir.metadata(source)?;
+        if metadata.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+        }
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the source path is not an existing regular file",
+            ));
+        }
+        let file = self.dir.open(source)?;
+        let opened = file.metadata()?;
+        if opened.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+        }
+        if !opened.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the source path is not an existing regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Copy bytes from an already-opened regular source file into `destination`
+    /// without truncating before handle identity is verified.
+    ///
+    /// Opens `destination` without `O_TRUNC`, compares the two open file
+    /// handles directly, returns `Ok(())` as a no-op if they refer to the same
+    /// file (including read-only files), and otherwise truncates and copies
+    /// through the open handles while preserving platform metadata.
+    pub fn copy_from_open(
+        &self,
+        source: &mut cap_std::fs::File,
+        destination: &Path,
+    ) -> std::io::Result<()> {
+        let source_meta = source.metadata()?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{MetadataExt, OpenOptionsExt};
+            options.mode(source_meta.mode());
+        }
+        let dest_file = match self.dir.open_with(destination, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Copying a read-only regular file onto itself (or a hardlink/
+                // symlink alias) fails write-open; check identity without write
+                // access so documented same-file no-op behavior still holds.
+                if self.same_file_readonly(&source_meta, source, destination)? {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let dest_meta = dest_file.metadata()?;
+        if same_open_file(&source_meta, source, &dest_meta, &dest_file)? {
+            return Ok(());
+        }
+        if dest_meta.is_file() {
+            #[cfg(unix)]
+            prepare_unix_copy_destination(&dest_file, &source_meta, &dest_meta)?;
+            #[cfg(not(unix))]
+            dest_file.set_len(0)?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let flags = if dest_meta.is_file() {
+                libc::COPYFILE_STAT
+                    | libc::COPYFILE_ACL
+                    | libc::COPYFILE_XATTR
+                    | libc::COPYFILE_DATA
+            } else {
+                libc::COPYFILE_DATA
+            };
+            // Both descriptors remain valid for the duration of fcopyfile.
+            let rc = unsafe {
+                libc::fcopyfile(
+                    source.as_raw_fd(),
+                    dest_file.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    flags,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut dest_file = dest_file;
+            std::io::copy(source, &mut dest_file)?;
+            #[cfg(windows)]
+            if dest_meta.is_file() {
+                dest_file.set_permissions(source_meta.permissions())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn same_file_readonly(
+        &self,
+        _source_meta: &cap_std::fs::Metadata,
+        _source: &cap_std::fs::File,
+        destination: &Path,
+    ) -> std::io::Result<bool> {
+        let dest_meta = match self.dir.metadata(destination) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !dest_meta.is_file() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            Ok(_source_meta.dev() == dest_meta.dev() && _source_meta.ino() == dest_meta.ino())
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::{OpenOptions, OpenOptionsExt};
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let mut options = OpenOptions::new();
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            let dest = match self.dir.open_with(destination, &options) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            Ok(windows_file_identity(_source.as_raw_handle())?
+                == windows_file_identity(dest.as_raw_handle())?)
+        }
+    }
+
     /// Create parents through the pinned directory capability.
     pub fn ensure_parent(&self, path: &Path) -> MicrosandboxResult<()> {
         if let Some(parent) = path.parent()
@@ -396,6 +541,74 @@ impl MissingRoot {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
+fn prepare_unix_copy_destination(
+    dest_file: &cap_std::fs::File,
+    source_meta: &cap_std::fs::Metadata,
+    dest_meta: &cap_std::fs::Metadata,
+) -> std::io::Result<()> {
+    use cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
+
+    let source_bits = source_meta.mode() & 0o7777;
+    let dest_bits = dest_meta.mode() & 0o7777;
+    let source_special = source_bits & 0o7000;
+    let adds_special = (source_special & !(dest_bits & 0o7000)) != 0;
+    let mut restricted_bits = if adds_special {
+        // When source adds special bits (S_ISUID/S_ISGID/S_ISVTX), include
+        // them in the pre-truncation fchmod while stripping execute and
+        // group/other bits so OS checks (such as XNU rejecting S_ISGID for an
+        // unowned group) fail before set_len(0) without exposing old contents
+        // or making the old file executable with elevated bits.
+        ((source_bits & dest_bits) & 0o0600) | source_special
+    } else {
+        source_bits & dest_bits
+    };
+    // On XNU (macOS), fchmod only checks WRITE_SECURITY (inode ownership) and
+    // S_ISGID group membership when the requested mode differs from the
+    // inode's current mode. Whenever a post-truncation chmod or special-bit
+    // update will run and restricted_bits equals dest_bits (e.g. 0666 over
+    // 0660, 0644 over 0600, 02755 over 02600, or an ACL-writable 0000 file),
+    // force a real mode transition before set_len(0) without granting read,
+    // execute, or group/other access.
+    if (source_special != 0 || restricted_bits != source_bits) && restricted_bits == dest_bits {
+        if (restricted_bits & 0o0777) != 0 {
+            let clear_bit = 1u32 << (restricted_bits & 0o0777).trailing_zeros();
+            restricted_bits &= !clear_bit;
+        } else {
+            restricted_bits |= 0o0200;
+        }
+    }
+    // Restrict before truncating: verifies fchmod ownership/special-bit rules
+    // before emptying an existing destination, tightens looser modes
+    // immediately, and never widens a private destination while its old
+    // contents are still present.
+    dest_file.set_permissions(Permissions::from_mode(restricted_bits))?;
+    dest_file.set_len(0)?;
+    if restricted_bits != source_bits {
+        dest_file.set_permissions(source_meta.permissions())?;
+    }
+    Ok(())
+}
+
+fn same_open_file(
+    _source_meta: &cap_std::fs::Metadata,
+    _source: &cap_std::fs::File,
+    _dest_meta: &cap_std::fs::Metadata,
+    _dest: &cap_std::fs::File,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        Ok(_source_meta.dev() == _dest_meta.dev() && _source_meta.ino() == _dest_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        Ok(windows_file_identity(_source.as_raw_handle())?
+            == windows_file_identity(_dest.as_raw_handle())?)
+    }
+}
+
 fn same_directory(left: &Dir, right: &Dir) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
@@ -407,24 +620,29 @@ fn same_directory(left: &Dir, right: &Dir) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let identify = |dir: &Dir| -> std::io::Result<(u32, u32, u32)> {
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // Both handles remain owned for the duration of this identity check.
-            if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let info = unsafe { info.assume_init() };
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        Ok(identify(left)? == identify(right)?)
+        Ok(windows_file_identity(left.as_raw_handle())?
+            == windows_file_identity(right.as_raw_handle())?)
     }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(
+    handle: std::os::windows::io::RawHandle,
+) -> std::io::Result<(u32, u32, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // Both handles remain owned for the duration of this identity check.
+    if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 fn components(path: &Path) -> MicrosandboxResult<VecDeque<OsString>> {
@@ -586,6 +804,128 @@ mod tests {
                 .unwrap(),
             b"outside"
         );
+    }
+
+    #[test]
+    fn prepare_unix_copy_destination_never_widens_on_truncation_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let public_src = temp.path().join("public.txt");
+        let private_dst = temp.path().join("private.txt");
+        std::fs::write(&public_src, b"public").unwrap();
+        std::fs::set_permissions(&public_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&private_dst, b"top-secret").unwrap();
+        std::fs::set_permissions(&private_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let root = RootedVolumeFs::open(temp.path()).unwrap();
+        let source_meta = root.dir.metadata("public.txt").unwrap();
+        // Opening read-only lets fchmod succeed while forcing ftruncate(0) to fail.
+        let readonly_dst = root.dir.open("private.txt").unwrap();
+        let dest_meta = readonly_dst.metadata().unwrap();
+
+        let err = prepare_unix_copy_destination(&readonly_dst, &source_meta, &dest_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Widening forces a strictly tighter pre-truncation mode transition
+        // (0600 -> 0400) so XNU checks WRITE_SECURITY before set_len(0) without
+        // exposing private contents.
+        assert_eq!(
+            std::fs::metadata(&private_dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(std::fs::read(&private_dst).unwrap(), b"top-secret");
+        std::fs::set_permissions(&private_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Tightening still happens before truncation fails.
+        let secret_src = temp.path().join("secret.txt");
+        let loose_dst = temp.path().join("loose.txt");
+        std::fs::write(&secret_src, b"secret").unwrap();
+        std::fs::set_permissions(&secret_src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&loose_dst, b"old-public").unwrap();
+        std::fs::set_permissions(&loose_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let secret_meta = root.dir.metadata("secret.txt").unwrap();
+        let readonly_loose = root.dir.open("loose.txt").unwrap();
+        let loose_meta = readonly_loose.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_loose, &secret_meta, &loose_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&loose_dst).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Adding S_ISGID over an executable destination strips execute and
+        // group/other bits before truncation so old contents are never exposed
+        // or executable with elevated bits if truncation fails.
+        let sgid_src = temp.path().join("sgid.txt");
+        let exec_dst = temp.path().join("exec.txt");
+        std::fs::write(&sgid_src, b"sgid").unwrap();
+        std::fs::set_permissions(&sgid_src, std::fs::Permissions::from_mode(0o2755)).unwrap();
+        std::fs::write(&exec_dst, b"old-bin").unwrap();
+        std::fs::set_permissions(&exec_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sgid_meta = root.dir.metadata("sgid.txt").unwrap();
+        let sgid_preserved =
+            (std::fs::metadata(&sgid_src).unwrap().permissions().mode() & 0o2000) != 0;
+        let readonly_exec = root.dir.open("exec.txt").unwrap();
+        let exec_meta = readonly_exec.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_exec, &sgid_meta, &exec_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let exec_after = std::fs::metadata(&exec_dst).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(exec_after & 0o0177, 0);
+        if sgid_preserved {
+            assert_eq!(exec_after, 0o2600);
+        }
+        assert_eq!(std::fs::read(&exec_dst).unwrap(), b"old-bin");
+
+        // Copying an S_ISGID source over an existing S_ISGID destination (02600)
+        // must still force a mode transition before truncation (02600 -> 02400)
+        // so XNU evaluates S_ISGID group membership before set_len(0).
+        let existing_sgid_dst = temp.path().join("existing-sgid.txt");
+        std::fs::write(&existing_sgid_dst, b"keep-sgid").unwrap();
+        std::fs::set_permissions(&existing_sgid_dst, std::fs::Permissions::from_mode(0o2600))
+            .unwrap();
+        let readonly_sgid = root.dir.open("existing-sgid.txt").unwrap();
+        let existing_sgid_meta = readonly_sgid.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_sgid, &sgid_meta, &existing_sgid_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        if sgid_preserved {
+            assert_eq!(
+                std::fs::metadata(&existing_sgid_dst)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o2400
+            );
+        }
+        assert_eq!(std::fs::read(&existing_sgid_dst).unwrap(), b"keep-sgid");
+
+        // Widening a 0000 destination (e.g. ACL-writable) forces a 0000 -> 0200
+        // owner-write-only transition before truncation without granting read,
+        // execute, or group/other bits.
+        let zero_dst = temp.path().join("zero-mode.txt");
+        std::fs::write(&zero_dst, b"zero-secret").unwrap();
+        let readonly_zero = root.dir.open("zero-mode.txt").unwrap();
+        std::fs::set_permissions(&zero_dst, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let zero_meta = readonly_zero.metadata().unwrap();
+        let err = prepare_unix_copy_destination(&readonly_zero, &source_meta, &zero_meta)
+            .expect_err("ftruncate on a read-only descriptor must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&zero_dst).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+        std::fs::set_permissions(&zero_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&zero_dst).unwrap(), b"zero-secret");
     }
 }
 
