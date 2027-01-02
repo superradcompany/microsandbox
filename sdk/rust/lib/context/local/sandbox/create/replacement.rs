@@ -11,6 +11,8 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::{LocalContext, creation};
 use crate::context::local::creation::CreationStorage;
+#[cfg(target_os = "linux")]
+use crate::sandbox::lease_recovery;
 use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
@@ -240,6 +242,9 @@ impl LocalContext {
             sync_dir(&root)?;
         }
         let replaced_managed_refs = if record.published {
+            // Earlier releases parked the original without recovering its writeback leases.
+            #[cfg(target_os = "linux")]
+            lease_recovery::recover(self, &saved.join("tree"), original).await?;
             microsandbox_runtime::checkpoint::remove_sandbox_identity(
                 &self.config().home(),
                 original,
@@ -555,6 +560,8 @@ pub(super) async fn park(
 mod tests {
     use super::*;
     use crate::sandbox::{SandboxConfig, SandboxStatus};
+    #[cfg(target_os = "linux")]
+    use crate::test_support::{insert_private_writeback_lease, writeback_allocation_count};
 
     #[tokio::test]
     async fn replacement_reopens_durable_state_and_fences_only_its_original() {
@@ -695,5 +702,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn published_replacement_recovers_leases_parked_with_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = crate::test_support::local_backend_builder(temp.path())
+            .build()
+            .unwrap();
+        let db = backend.db().await.unwrap().write();
+        let mut config = SandboxConfig::default();
+        config.spec.name = "leased".into();
+        let original =
+            LocalContext::insert_sandbox_record_with_status(db, &config, SandboxStatus::Stopped)
+                .await
+                .unwrap();
+        let dir = backend.sandboxes_dir().join("leased");
+        insert_private_writeback_lease(db, original, &dir).await;
+
+        let mut attempt = None;
+        park(db, "leased", original, &dir, &mut attempt)
+            .await
+            .unwrap();
+        let token = attempt.unwrap().token.unwrap();
+        let candidate = LocalContext::insert_with_replacement(
+            db,
+            &config,
+            SandboxStatus::Starting,
+            true,
+            Some(&token),
+        )
+        .await
+        .unwrap();
+        creation::complete(db, candidate, SandboxStatus::Running)
+            .await
+            .unwrap();
+
+        backend
+            .recover_replacement_for_lookup("leased")
+            .await
+            .unwrap();
+
+        assert!(storage_token(db, "leased").await.unwrap().is_none());
+        assert_eq!(writeback_allocation_count(db).await, 0);
     }
 }

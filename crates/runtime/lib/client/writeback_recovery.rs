@@ -4,22 +4,23 @@
 //! validate lease identities, check whether an allocation belongs to the
 //! current Linux boot, and flush backing filesystems before releasing quota.
 
-#[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use microsandbox_db::entity::writeback_allocation;
+use microsandbox_db::{
+    DbWriteConnection,
+    entity::{run, writeback_allocation},
+};
+use microsandbox_utils::process_lock;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use tokio::task;
 
-#[cfg(any(target_os = "linux", not(test)))]
-use crate::RuntimeError;
-use crate::RuntimeResult;
+use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -38,6 +39,103 @@ pub struct DeviceId {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Private writeback lease directory inside a sandbox's own directory.
+pub fn private_lease_dir(sandbox_dir: &Path) -> PathBuf {
+    sandbox_dir.join("runtime-leases/writeback")
+}
+
+/// Writeback lease directory shared by all sandboxes without private leases.
+pub fn shared_lease_dir(run_dir: &Path) -> PathBuf {
+    run_dir.join("writeback-leases")
+}
+
+/// Release the writeback allocations still charged to a stopped sandbox's runs.
+///
+/// Call this before deleting the sandbox's lease files or catalog row: allocations have no
+/// foreign key to their run, and admission never recycles one whose lease file is gone.
+///
+/// The caller owns the sandbox lifecycle, so no new runtime can start for it meanwhile. An
+/// unavailable device, live lock, or failed sync returns an error before any row is deleted.
+pub async fn recover_sandbox_allocations<F>(
+    db: &DbWriteConnection,
+    sandbox_id: i32,
+    open_lease: F,
+) -> RuntimeResult<()>
+where
+    F: Fn(&str) -> io::Result<File> + Send + 'static,
+{
+    let runs: Vec<i32> = run::Entity::find()
+        .select_only()
+        .column(run::Column::Id)
+        .filter(run::Column::SandboxId.eq(sandbox_id))
+        .into_tuple()
+        .all(db)
+        .await?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+
+    let allocations = writeback_allocation::Entity::find()
+        .filter(writeback_allocation::Column::RunId.is_in(runs))
+        .all(db)
+        .await?;
+    if allocations.is_empty() {
+        return Ok(());
+    }
+
+    let leases = task::spawn_blocking(move || -> RuntimeResult<_> {
+        let mut leases = Vec::with_capacity(allocations.len());
+        for allocation in allocations {
+            if !is_valid_lease_name(&allocation.id, &allocation.lease_name) {
+                return Err(RuntimeError::Custom(
+                    "invalid private writeback lease identity".into(),
+                ));
+            }
+
+            let lease = match open_lease(&allocation.lease_name) {
+                Ok(lease) => Some(lease),
+                // An interrupted removal may have deleted the file already. The caller's
+                // lifecycle ownership still proves that no runtime holds it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(lease) = &lease
+                && !process_lock::try_lock_exclusive(lease)?
+            {
+                return Err(RuntimeError::Custom(format!(
+                    "writeback lease {} is still held by a live runtime",
+                    allocation.lease_name
+                )));
+            }
+
+            recover_stale_allocation(&allocation)?;
+            leases.push((allocation, lease));
+        }
+        Ok(leases)
+    })
+    .await
+    .map_err(|error| RuntimeError::Custom(format!("writeback recovery worker: {error}")))??;
+
+    for (allocation, _lease) in leases {
+        // Keep each exact lease locked through deletion.
+        let removed = writeback_allocation::Entity::delete_many()
+            .filter(writeback_allocation::Column::Id.eq(allocation.id))
+            .filter(writeback_allocation::Column::RunId.eq(allocation.run_id))
+            .filter(writeback_allocation::Column::LeaseName.eq(allocation.lease_name))
+            .filter(writeback_allocation::Column::BootId.eq(allocation.boot_id))
+            .filter(writeback_allocation::Column::BackingDevices.eq(allocation.backing_devices))
+            .exec(db)
+            .await?;
+        if removed.rows_affected != 1 {
+            return Err(RuntimeError::Custom(
+                "writeback reservation changed during removal; retaining recovery state".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
 
 /// Verify that a persisted writeback allocation ID and lease filename match the
 /// canonical 32-hex-character `<id>.lock` format.

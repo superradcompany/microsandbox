@@ -9,6 +9,8 @@ use microsandbox_db::DbWriteConnection;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::LocalContext;
+#[cfg(target_os = "linux")]
+use crate::sandbox::lease_recovery;
 use crate::sandbox::{SandboxStatus, remove_dir_if_exists};
 use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -159,6 +161,11 @@ impl LocalContext {
             }
             volumes.push((volume_id, volume_name));
         }
+
+        // A failed startup may have joined the writeback pool. Deleting its lease files first
+        // would leave the allocation charged forever.
+        #[cfg(target_os = "linux")]
+        lease_recovery::recover(self, &self.sandboxes_dir().join(name), id).await?;
 
         // Keep volume rows until every deletion succeeds. They prevent name reuse during recovery.
         let paths = volumes
