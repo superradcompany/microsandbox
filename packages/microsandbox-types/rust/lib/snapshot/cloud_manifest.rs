@@ -551,7 +551,7 @@ fn validate_artifact_filename(value: &str, field: &str) -> SnapshotManifestResul
             "{field} must be one relative normal filename: {value}"
         ));
     };
-    if name.is_empty() || components.next().is_some() {
+    if name.is_empty() || components.next().is_some() || name.to_str() != Some(value) {
         return descriptor_error(format!(
             "{field} must be one relative normal filename: {value}"
         ));
@@ -820,21 +820,28 @@ mod tests {
     #[test]
     fn rejects_reserved_upper_filenames() {
         for reserved in RESERVED_ARTIFACT_FILENAMES {
-            let mut manifest = sample_manifest();
-            let file = manifest.state.as_file().unwrap().clone();
-            manifest.state = SnapshotState::File(FileSnapshotState {
-                upper: UpperLayer {
-                    file: (*reserved).into(),
-                    ..file.upper
-                },
-                ..file
-            });
+            for spelling in [
+                (*reserved).to_string(),
+                format!("{reserved}/"),
+                format!("{reserved}/."),
+            ] {
+                let mut manifest = sample_manifest();
+                let file = manifest.state.as_file().unwrap().clone();
+                manifest.state = SnapshotState::File(FileSnapshotState {
+                    upper: UpperLayer {
+                        file: spelling.clone(),
+                        ..file.upper
+                    },
+                    ..file
+                });
 
-            let error = manifest.to_canonical_bytes().unwrap_err().to_string();
-            assert!(
-                error.contains("reserved filename"),
-                "unexpected error for {reserved}: {error}"
-            );
+                let error = manifest.to_canonical_bytes().unwrap_err().to_string();
+                assert!(
+                    error.contains("reserved filename")
+                        || error.contains("one relative normal filename"),
+                    "unexpected error for {spelling}: {error}"
+                );
+            }
         }
     }
 
