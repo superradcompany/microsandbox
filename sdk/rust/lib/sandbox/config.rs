@@ -1274,13 +1274,14 @@ impl SandboxConfig {
         });
     }
 
-    /// Guest defaults supply TERM when it is a secret placeholder.
+    /// The guest receives secret placeholders only when networking is enabled.
     pub(super) fn has_term_secret(&self) -> bool {
-        self.spec
-            .network
-            .secrets
-            .as_ref()
-            .is_some_and(|secrets| secrets.contains_env_var("TERM"))
+        let network = &self.spec.network;
+        network.enabled
+            && network
+                .secrets
+                .as_ref()
+                .is_some_and(|secrets| secrets.contains_env_var("TERM"))
     }
 
     #[cfg(feature = "net")]

@@ -1664,6 +1664,38 @@ mod tests {
         assert_eq!(super::select_tty_term(Some("dumb")), "xterm");
     }
 
+    #[cfg(feature = "net")]
+    #[test]
+    fn test_default_tty_term_with_network_disabled_and_saved_secret() {
+        let config = super::Sandbox::builder("offline")
+            .image("alpine")
+            .secret(|s| s.env("TERM").value("fixture").allow("api.example.com"))
+            .disable_network()
+            .finish(None, None)
+            .unwrap();
+        let secrets = config.spec.network.secrets.as_ref().unwrap();
+        assert!(secrets.contains_env_var("TERM"));
+
+        let request = super::build_exec_request_from_spec(super::ExecRequestSpec {
+            config: &config,
+            cmd: "sh".into(),
+            args: vec![],
+            cwd: None,
+            user: None,
+            env: &[],
+            rlimits: &[],
+            tty: true,
+            rows: 24,
+            cols: 80,
+        });
+
+        assert!(
+            request
+                .env
+                .contains(&format!("TERM={}", super::default_tty_term()))
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_shared_tty_fd_flags_are_shared_across_dups() {
