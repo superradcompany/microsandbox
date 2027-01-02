@@ -17,7 +17,7 @@
 //! inode is `fstat`'d first and real host symlinks are rejected before reopen.
 
 #[cfg(target_os = "linux")]
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::{collections::HashSet, fs::File};
 use std::{
@@ -1013,19 +1013,9 @@ fn open_vol_fd(dev: u64, ino: u64) -> io::Result<i32> {
 pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::Result<i32> {
     #[cfg(target_os = "linux")]
     {
-        let inode_fd = get_inode_fd(fs, inode)?;
-        let st = platform::fstat(inode_fd.raw())?;
-        if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
-            return Err(platform::eloop());
-        }
-        let mut buf = [0u8; 20];
-        let fd_str = format_fd_cstr(inode_fd.raw(), &mut buf);
-        let reopen_flags = (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
-        let fd = unsafe { libc::openat(fs.proc_self_fd.as_raw_fd(), fd_str, reopen_flags) };
-        if fd < 0 {
-            return Err(platform::linux_error(io::Error::last_os_error()));
-        }
-        Ok(fd)
+        open_non_symlink_inode_fd_linux(fs, inode, flags)?
+            .map(OwnedFd::into_raw_fd)
+            .ok_or_else(platform::eloop)
     }
 
     #[cfg(target_os = "macos")]
@@ -1051,6 +1041,30 @@ pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::R
 
         result
     }
+}
+
+/// Reopen the tracked inode with the requested access, or return `None` for a real host symlink.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_non_symlink_inode_fd_linux(
+    fs: &PassthroughFs,
+    inode: u64,
+    flags: i32,
+) -> io::Result<Option<OwnedFd>> {
+    let inode_fd = get_inode_fd(fs, inode)?;
+    let st = platform::fstat(inode_fd.raw())?;
+    if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        return Ok(None);
+    }
+
+    let mut buf = [0u8; 20];
+    let fd_str = format_fd_cstr(inode_fd.raw(), &mut buf);
+    let reopen_flags = (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(fs.proc_self_fd.as_raw_fd(), fd_str, reopen_flags) };
+    if fd < 0 {
+        return Err(platform::linux_error(io::Error::last_os_error()));
+    }
+
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 /// Recheck permissions, duplicate retained access, and truncate a detached inode if requested.
