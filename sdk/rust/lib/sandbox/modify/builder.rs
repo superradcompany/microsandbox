@@ -376,7 +376,11 @@ impl SandboxModificationBuilder {
     /// previous saved config is restored and tried when it differs and the
     /// sandbox still has the expected state. `apply` returns an error. On compatible local runtimes, adding a
     /// secret installs its placeholder for future commands. Existing processes keep
-    /// their environment. The runtime enables interception and updates guest trust
+    /// their environment. Removal clears the placeholder for future commands.
+    /// Rotation, removal and allowed-host changes apply to subsequent inspected
+    /// HTTP requests, including on pooled connections. Requests in progress keep
+    /// their original settings. Older runtimes may require a new connection.
+    /// The runtime enables interception and updates guest trust
     /// when the first TLS-dependent secret needs them. Older runtimes require
     /// `restart` or `next_start` for additions. Local configuration stores references
     /// to host environment variables or the host secret store, including for literals.
@@ -410,7 +414,7 @@ impl SandboxModificationBuilder {
     ///   change with `live` or fails with `ModificationNotConfirmed`. A crashed Local sandbox
     ///   counts as stopped, so a change to it reads `next start`.
     /// - A value from an environment-variable source is read once, when `apply` runs.
-    /// - On Local and Cloud, a connection that is already open keeps the value and settings
+    /// - On Cloud, a connection that is already open keeps the value and settings
     ///   it started with until it closes: a live rotation, narrowing of allowed hosts or
     ///   removal reaches only new connections, and revokes nothing on an open one.
     /// - The last request the server receives wins: if another caller's newer change arrives

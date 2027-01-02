@@ -20,7 +20,7 @@ When a change takes effect depends on the setting:
 | --- | --- | --- |
 | CPU and memory | Live, within the boot-time `max_*` ceilings | The VM and workload keep running |
 | Labels | Live | Host-side metadata; guest processes do not change |
-| [Add, rotate or remove a secret](/sandboxes/secrets#add-or-remove-secrets) | Live | New commands receive new placeholders. Changing an existing placeholder requires a restart |
+| [Add, rotate or remove a secret](/sandboxes/secrets#add-or-remove-secrets) | Live | New commands receive placeholders for added secrets and omit them for removed secrets. [Rotation](/sandboxes/secrets#rotate-secrets) and removal affect the next inspected HTTP request, even on an open connection. Changing or reassigning a placeholder requires a restart |
 | Environment and workdir | Live, for new commands | Running processes, PID 1 and its services, and the startup command keep their values |
 | Network policy, published ports, DNS, HTTP, TLS, limits, and proxy | Live (when supported) or restart / next start | Interface settings, rate limits, TCP accept queue size, and enabling or disabling networking require a restart |
 | `max_cpus` and `max_memory` | Restart or next start | These ceilings are fixed when the VM boots |

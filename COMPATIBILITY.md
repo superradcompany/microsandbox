@@ -219,12 +219,22 @@ interception requires generation 16 managed trust. Restored guests retain their
 captured generation. Older runtimes cannot resume a full-memory checkpoint that
 requires generation 16. Disk-only restore boots the selected runtime's guest.
 
-Older clients keep their existing secret operations. In the absence of installation
-support, new clients report restart-required for a running sandbox and allow explicit
-restart or next-start policies where supported. Neither existing processes nor open
-connections acquire new values. If publication cannot be confirmed after the catalog
-commit, the client reports an unknown outcome without retrying. New commands remain
-blocked while guest defaults are unconfirmed. Restart to reconcile the saved state.
+On compatible local runtimes the SDK also uses the installation transaction for
+removals, including a batch with no additions. This clears guest placeholders for
+future commands while preserving independent environment overrides. Running
+processes keep their environment. Older clients or runtimes use the existing proxy
+update for removal, which can leave placeholders in guest defaults. Without
+installation support, additions require a restart or next-start policy where supported.
+Removal adds no wire fields. If publication cannot be confirmed after the catalog commit,
+the client reports an unknown outcome without retrying. New commands remain blocked
+while guest defaults are unconfirmed. Restart to reconcile the saved state.
+
+The running host proxy selects secrets for each inspected HTTP/1 request and HTTP/2
+request stream, including on reused connections. Requests in progress keep their
+settings. The verified connection identity stays fixed. Opaque traffic and established
+WebSocket sessions do not gain HTTP inspection. Older runtimes keep connection-level
+settings until reconnect, even with a newer SDK. An older SDK using a new runtime
+gets the new request behavior through the existing secret update operation.
 
 ## 5. Launcher-to-Runtime Process Protocol
 

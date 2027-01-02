@@ -4,10 +4,10 @@
 //! with real secret values, but only when the destination host is allowed.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use httlib_hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
@@ -15,6 +15,7 @@ use percent_encoding::percent_decode;
 
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
+use super::handle::SecretsHandle;
 use super::hpack::check_header_block;
 use crate::engine::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
@@ -84,24 +85,13 @@ const HTTP2_FLAG_PRIORITY: u8 = 0x20;
 /// Created from [`SecretsConfig`] and the destination SNI. Determines which
 /// secrets are eligible for this connection based on host matching.
 pub struct SecretsHandler {
-    /// Secrets eligible for substitution on this connection.
-    eligible_for_substitution: Vec<EligibleSecret>,
-    /// Secret placeholders that should trigger an effective blocking action.
-    ineligible_for_substitution: Vec<IneligibleSecret>,
-    /// Whether this connection is TLS-intercepted (not bypass).
-    tls_intercepted: bool,
+    rules: RequestSecrets,
+    live: Option<LiveSecrets>,
+    identity: Option<SecretHostIdentity>,
     /// TLS SNI this handler was created for.
     sni: String,
     /// Original guest destination for this connection.
     guest_dst: Option<SocketAddr>,
-    /// Longest raw or encoded placeholder representation. Sizes the
-    /// sliding-window tail used for cross-write violation detection.
-    max_detection_window_len: usize,
-    /// Longest active body-substitution placeholder. Sizes the chunked body
-    /// substitution carry window.
-    max_body_placeholder_len: usize,
-    /// True when any configured placeholder exceeds the supported bound.
-    placeholder_limit_exceeded: bool,
     /// Trailing bytes carried over from the previous `substitute` call so a
     /// placeholder split across TCP writes still trips the violation check.
     /// Capped at `max_detection_window_len - 1` bytes.
@@ -132,6 +122,34 @@ pub struct SecretsHandler {
     http1_response_allowed: bool,
     /// Set only by an actual HTTP/1 placeholder violation, not parse failures.
     http1_violation: bool,
+}
+
+/// Compiled once per secret configuration and shared by concurrent requests.
+struct RequestSecrets {
+    /// Secrets eligible for substitution on this connection.
+    eligible_for_substitution: Vec<EligibleSecret>,
+    checks: Arc<PlaceholderChecks>,
+    /// Whether this connection is TLS-intercepted (not bypass).
+    tls_intercepted: bool,
+    /// Longest active body-substitution placeholder. Sizes the chunked body
+    /// substitution carry window.
+    max_body_placeholder_len: usize,
+    /// True when any configured placeholder exceeds the supported bound.
+    placeholder_limit_exceeded: bool,
+}
+
+/// HTTP/2 DATA and trailers only need to detect placeholders. Keep these
+/// checks separate so open streams never retain superseded credentials.
+struct PlaceholderChecks {
+    ineligible: Vec<IneligibleSecret>,
+    body_placeholders: Vec<String>,
+    max_detection_window_len: usize,
+}
+
+/// A weak reference detects replacement without keeping old host credentials alive.
+struct LiveSecrets {
+    handle: SecretsHandle,
+    snapshot: Weak<SecretsConfig>,
 }
 
 /// HTTP request framing state for the guest→server byte stream.
@@ -175,11 +193,17 @@ struct Http2State {
     /// Highest client-initiated stream id seen so far. New client streams must
     /// use strictly increasing ids; a reused id is a protocol violation.
     highest_client_stream_id: u32,
-    open_request_streams: HashSet<u32>,
-    data_tails: HashMap<u32, Vec<u8>>,
-    request_summaries: HashMap<u32, RequestSummary>,
+    open_request_streams: HashMap<u32, Http2Request>,
     decoder: HpackDecoder<'static>,
     encoder: HpackEncoder<'static>,
+}
+
+/// DATA and trailers must use the rules of their own HEADERS, even after
+/// another stream starts under a newer configuration.
+struct Http2Request {
+    checks: Arc<PlaceholderChecks>,
+    summary: RequestSummary,
+    tail: Vec<u8>,
 }
 
 /// Accumulated HEADERS/CONTINUATION block for one stream.
@@ -215,9 +239,10 @@ enum ChunkedPhase {
 }
 
 /// Evidence used to verify the destination of a proxied connection.
-struct SecretHostIdentity<'a> {
+struct SecretHostIdentity {
     guest_ip: IpAddr,
-    shared: &'a SharedState,
+    names: Arc<[String]>,
+    host_alias: bool,
 }
 
 /// Authority rule applied to inspected HTTP metadata.
@@ -232,8 +257,8 @@ enum HttpAuthorityValidator {
         live_policy: Option<NetworkPolicyHandle>,
         names: Arc<[String]>,
         shared: Arc<SharedState>,
-        /// Secret eligibility and passthrough are connection-scoped. Keep their
-        /// proven host identity even when network policy also permits another host.
+        /// Pin host-scoped secrets to the proven identity even when network
+        /// policy also permits another authority on this connection.
         secret_host: Option<String>,
     },
 }
@@ -524,11 +549,26 @@ impl Default for Http2State {
             buffer: Vec::new(),
             header_block: None,
             highest_client_stream_id: 0,
-            open_request_streams: HashSet::new(),
-            data_tails: HashMap::new(),
-            request_summaries: HashMap::new(),
+            open_request_streams: HashMap::new(),
             decoder: HpackDecoder::with_dynamic_size(4096),
             encoder: HpackEncoder::with_dynamic_size(4096),
+        }
+    }
+}
+
+impl SecretHostIdentity {
+    // Capture the evidence used to admit this connection. A later DNS lookup
+    // must not grant a new identity to a pooled socket.
+    fn capture(guest_ip: IpAddr, shared: &SharedState) -> Self {
+        Self {
+            guest_ip,
+            names: shared.flow_hostnames(guest_ip),
+            host_alias: shared
+                .gateway_ipv4()
+                .is_some_and(|ip| guest_ip == IpAddr::V4(ip))
+                || shared
+                    .gateway_ipv6()
+                    .is_some_and(|ip| guest_ip == IpAddr::V6(ip)),
         }
     }
 }
@@ -558,7 +598,7 @@ impl SecretsHandler {
             config,
             sni,
             true,
-            Some(SecretHostIdentity { guest_ip, shared }),
+            Some(SecretHostIdentity::capture(guest_ip, shared)),
             Some(HttpAuthorityValidator::Sni(sni.to_string())),
             false,
         )
@@ -594,7 +634,7 @@ impl SecretsHandler {
             config,
             host,
             false,
-            Some(SecretHostIdentity { guest_ip, shared }),
+            Some(SecretHostIdentity::capture(guest_ip, shared)),
             Some(HttpAuthorityValidator::Sni(host.to_string())),
             false,
         )
@@ -638,10 +678,12 @@ impl SecretsHandler {
         network_policy: Arc<NetworkPolicy>,
         shared: Arc<SharedState>,
     ) -> Self {
-        let identity = (!host.is_empty()).then_some(SecretHostIdentity {
-            guest_ip: guest_dst.ip(),
-            shared: shared.as_ref(),
-        });
+        let identity =
+            (!host.is_empty()).then(|| SecretHostIdentity::capture(guest_dst.ip(), &shared));
+        let names = identity.as_ref().map_or_else(
+            || shared.flow_hostnames(guest_dst.ip()),
+            |identity| identity.names.clone(),
+        );
         Self::new_inner(
             config,
             host,
@@ -651,7 +693,7 @@ impl SecretsHandler {
                 guest_dst,
                 network_policy,
                 live_policy: None,
-                names: shared.flow_hostnames(guest_dst.ip()),
+                names,
                 shared: shared.clone(),
                 secret_host: config.has_host_scoped_secrets().then(|| host.to_string()),
             }),
@@ -680,13 +722,14 @@ impl SecretsHandler {
     pub(crate) fn new_plain_http_untrusted_metadata(config: &SecretsConfig) -> Self {
         Self::new_inner(config, "", false, None, None, true)
     }
+}
 
-    fn new_inner(
+impl RequestSecrets {
+    fn new(
         config: &SecretsConfig,
         sni: &str,
         tls_intercepted: bool,
-        identity: Option<SecretHostIdentity<'_>>,
-        http_authority: Option<HttpAuthorityValidator>,
+        identity: Option<&SecretHostIdentity>,
         force_ineligible: bool,
     ) -> Self {
         let mut eligible_for_substitution = Vec::new();
@@ -703,8 +746,7 @@ impl SecretsHandler {
                 secret.placeholder.len().min(MAX_SECRET_PLACEHOLDER_BYTES),
             ));
 
-            let host_allowed =
-                !force_ineligible && secret_host_allowed(secret, sni, identity.as_ref());
+            let host_allowed = !force_ineligible && secret_host_allowed(secret, sni, identity);
 
             // A verified destination trusted with the credential may also receive
             // its placeholder unchanged outside enabled substitution locations.
@@ -730,7 +772,7 @@ impl SecretsHandler {
             if secret
                 .passthrough_hosts
                 .iter()
-                .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()))
+                .any(|pattern| host_pattern_allowed(pattern, sni, identity))
             {
                 continue;
             }
@@ -741,7 +783,7 @@ impl SecretsHandler {
                 && config.passthrough_hosts.as_ref().is_some_and(|hosts| {
                     hosts
                         .iter()
-                        .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()))
+                        .any(|pattern| host_pattern_allowed(pattern, sni, identity))
                 })
             {
                 continue;
@@ -767,15 +809,75 @@ impl SecretsHandler {
             })
         });
 
+        let body_placeholders = eligible_for_substitution
+            .iter()
+            .filter(|secret| {
+                secret.substitute_body && (!secret.require_tls_identity || tls_intercepted)
+            })
+            .map(|secret| secret.placeholder.clone())
+            .collect();
+
         Self {
             eligible_for_substitution,
-            ineligible_for_substitution,
+            checks: Arc::new(PlaceholderChecks {
+                ineligible: ineligible_for_substitution,
+                body_placeholders,
+                max_detection_window_len,
+            }),
             tls_intercepted,
-            sni: sni.to_string(),
-            guest_dst: None,
-            max_detection_window_len,
             max_body_placeholder_len,
             placeholder_limit_exceeded,
+        }
+    }
+
+    fn needs_body_substitution(&self) -> bool {
+        !self.checks.body_placeholders.is_empty()
+    }
+}
+
+impl PlaceholderChecks {
+    fn contains_eligible_body_placeholder(&self, prev_tail: &[u8], data: &[u8]) -> bool {
+        if self.body_placeholders.is_empty() {
+            return false;
+        }
+
+        let scan_buf: Cow<[u8]> = if prev_tail.is_empty() {
+            Cow::Borrowed(data)
+        } else {
+            let mut stitched = Vec::with_capacity(prev_tail.len() + data.len());
+            stitched.extend_from_slice(prev_tail);
+            stitched.extend_from_slice(data);
+            Cow::Owned(stitched)
+        };
+        let scan = scan_buf.as_ref();
+        self.body_placeholders.iter().any(|placeholder| {
+            !placeholder.is_empty() && contains_bytes(scan, placeholder.as_bytes())
+        })
+    }
+}
+
+impl SecretsHandler {
+    fn new_inner(
+        config: &SecretsConfig,
+        sni: &str,
+        tls_intercepted: bool,
+        identity: Option<SecretHostIdentity>,
+        http_authority: Option<HttpAuthorityValidator>,
+        force_ineligible: bool,
+    ) -> Self {
+        let rules = RequestSecrets::new(
+            config,
+            sni,
+            tls_intercepted,
+            identity.as_ref(),
+            force_ineligible,
+        );
+        Self {
+            rules,
+            live: None,
+            identity,
+            sni: sni.to_string(),
+            guest_dst: None,
             prev_tail: Vec::new(),
             http_state: HttpState::AwaitingHeaders,
             http_authority,
@@ -789,6 +891,43 @@ impl SecretsHandler {
             http1_response_allowed: false,
             http1_violation: false,
         }
+    }
+
+    /// Follow the runtime's secret store without resetting HTTP framing or HPACK.
+    pub(crate) fn follow_secrets(&mut self, handle: &SecretsHandle, snapshot: &Arc<SecretsConfig>) {
+        self.live = Some(LiveSecrets {
+            handle: handle.clone(),
+            snapshot: Arc::downgrade(snapshot),
+        });
+    }
+
+    fn begin_request(&mut self) -> Result<(), SecretViolationAction> {
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
+        let snapshot = live.handle.load();
+        let version = Arc::downgrade(&snapshot);
+        if Weak::ptr_eq(&live.snapshot, &version) {
+            return Ok(());
+        }
+
+        let scoped = snapshot.has_host_scoped_secrets();
+        if let Some(HttpAuthorityValidator::Policy { secret_host, .. }) = &mut self.http_authority {
+            *secret_host = scoped.then(|| self.sni.clone());
+        }
+        let rules = RequestSecrets::new(
+            &snapshot,
+            &self.sni,
+            self.rules.tls_intercepted,
+            self.identity.as_ref(),
+            self.sni.is_empty() && scoped,
+        );
+        if rules.placeholder_limit_exceeded {
+            return Err(SecretViolationAction::Block);
+        }
+        self.rules = rules;
+        live.snapshot = version;
+        Ok(())
     }
 
     /// Attach the original guest destination for structured violation logs.
@@ -827,7 +966,7 @@ impl SecretsHandler {
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
-        if self.placeholder_limit_exceeded {
+        if self.rules.placeholder_limit_exceeded {
             tracing::error!(
                 "secret configuration rejected: placeholder exceeds {} bytes",
                 MAX_SECRET_PLACEHOLDER_BYTES
@@ -870,6 +1009,9 @@ impl SecretsHandler {
         }
 
         if self.http_pending.is_empty() {
+            // Pin one snapshot from the first header byte through the last body
+            // fragment. Pipelined spillover enters substitute() again.
+            self.begin_request()?;
             if has_complete_http2_preface(data) {
                 if self.strict_upgrade.is_some() && self.http1_requests != 0 {
                     return Err(SecretViolationAction::Block);
@@ -962,7 +1104,7 @@ impl SecretsHandler {
         }
         self.opaque = true;
         let report = detect_blocking_action_with_tail(
-            &self.ineligible_for_substitution,
+            &self.rules.checks.ineligible,
             &self.prev_tail,
             data,
             "",
@@ -981,6 +1123,8 @@ impl SecretsHandler {
         scan.extend_from_slice(data);
 
         let base_len = self
+            .rules
+            .checks
             .max_detection_window_len
             .max(AUTHORIZATION_HEADER_NAME.len() + 2)
             .saturating_sub(1);
@@ -1114,13 +1258,13 @@ impl SecretsHandler {
             }
 
             let framing = next_state_after_headers(header_text.as_ref(), after_headers)?;
-            if self.needs_body_substitution()
+            if self.rules.needs_body_substitution()
                 && framing.body_substitution_allowed
                 && content_length_exceeds_buffer_limit(header_text.as_ref())?
             {
                 return Err(SecretViolationAction::Block);
             }
-            if self.needs_body_substitution()
+            if self.rules.needs_body_substitution()
                 && framing.body_substitution_allowed
                 && let HttpState::InBody { remaining } = &framing.state
             {
@@ -1162,7 +1306,7 @@ impl SecretsHandler {
                 update_tail_buffer(
                     &mut self.unsupported_body_tail,
                     body_bytes,
-                    self.max_body_placeholder_len.saturating_sub(1),
+                    self.rules.max_body_placeholder_len.saturating_sub(1),
                 );
             } else {
                 self.unsupported_body_tail.clear();
@@ -1178,7 +1322,7 @@ impl SecretsHandler {
             self.prev_tail.clear();
         }
 
-        if self.eligible_for_substitution.is_empty() {
+        if self.rules.eligible_for_substitution.is_empty() {
             // No substitution needed; pass this request through and let the
             // recursive call handle the spillover (if any).
             return self.append_pipelined_spillover(data, this_request, spillover);
@@ -1188,9 +1332,9 @@ impl SecretsHandler {
         let mut header_str = None;
         let mut body = None;
 
-        for secret in &self.eligible_for_substitution {
+        for secret in &self.rules.eligible_for_substitution {
             // Skip secrets that require TLS identity on non-intercepted connections.
-            if secret.require_tls_identity && !self.tls_intercepted {
+            if secret.require_tls_identity && !self.rules.tls_intercepted {
                 continue;
             }
 
@@ -1322,7 +1466,7 @@ impl SecretsHandler {
         after_headers: &'a [u8],
         headers: &str,
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
-        if self.needs_body_substitution() && !has_non_identity_content_encoding(headers) {
+        if self.rules.needs_body_substitution() && !has_non_identity_content_encoding(headers) {
             return self.substitute_chunked_rewrite_ready(header_bytes, after_headers, headers);
         }
 
@@ -1473,7 +1617,7 @@ impl SecretsHandler {
                 update_tail_buffer(
                     &mut self.unsupported_body_tail,
                     body_part,
-                    self.max_body_placeholder_len.saturating_sub(1),
+                    self.rules.max_body_placeholder_len.saturating_sub(1),
                 );
                 HttpState::InBody {
                     remaining: remaining - body_part.len(),
@@ -1544,14 +1688,8 @@ impl SecretsHandler {
             && self.http1_request_summary.is_none()
             && self.http2_state.is_none()
             && matches!(self.http_state, HttpState::AwaitingHeaders)
-            && self.eligible_for_substitution.is_empty()
-            && self.ineligible_for_substitution.is_empty()
-    }
-
-    fn needs_body_substitution(&self) -> bool {
-        self.eligible_for_substitution.iter().any(|secret| {
-            secret.substitute_body && (!secret.require_tls_identity || self.tls_intercepted)
-        })
+            && self.rules.eligible_for_substitution.is_empty()
+            && self.rules.checks.ineligible.is_empty()
     }
 
     fn block_unsupported_body_placeholder(
@@ -1559,7 +1697,11 @@ impl SecretsHandler {
         prev_tail: &[u8],
         data: &[u8],
     ) -> Result<(), SecretViolationAction> {
-        if self.contains_eligible_body_placeholder(prev_tail, data) {
+        if self
+            .rules
+            .checks
+            .contains_eligible_body_placeholder(prev_tail, data)
+        {
             tracing::warn!(
                 "secret substitution in this request body is unsupported; blocking placeholder"
             );
@@ -1568,31 +1710,9 @@ impl SecretsHandler {
         Ok(())
     }
 
-    fn contains_eligible_body_placeholder(&self, prev_tail: &[u8], data: &[u8]) -> bool {
-        if !self.needs_body_substitution() {
-            return false;
-        }
-
-        let scan_buf: Cow<[u8]> = if prev_tail.is_empty() {
-            Cow::Borrowed(data)
-        } else {
-            let mut stitched = Vec::with_capacity(prev_tail.len() + data.len());
-            stitched.extend_from_slice(prev_tail);
-            stitched.extend_from_slice(data);
-            Cow::Owned(stitched)
-        };
-        let scan = scan_buf.as_ref();
-        self.eligible_for_substitution.iter().any(|secret| {
-            secret.substitute_body
-                && !secret.placeholder.is_empty()
-                && (!secret.require_tls_identity || self.tls_intercepted)
-                && contains_bytes(scan, secret.placeholder.as_bytes())
-        })
-    }
-
     fn substitute_http2_headers(&self, headers: &mut [(Vec<u8>, Vec<u8>)]) {
-        for secret in &self.eligible_for_substitution {
-            if secret.require_tls_identity && !self.tls_intercepted {
+        for secret in &self.rules.eligible_for_substitution {
+            if secret.require_tls_identity && !self.rules.tls_intercepted {
                 continue;
             }
 
@@ -1632,8 +1752,8 @@ impl SecretsHandler {
 
     fn substitute_header_bytes(&self, header_bytes: &[u8]) -> Option<String> {
         let mut header_str: Option<String> = None;
-        for secret in &self.eligible_for_substitution {
-            if secret.require_tls_identity && !self.tls_intercepted {
+        for secret in &self.rules.eligible_for_substitution {
+            if secret.require_tls_identity && !self.rules.tls_intercepted {
                 continue;
             }
             if secret.may_substitute_in_headers(header_bytes) {
@@ -1668,7 +1788,7 @@ impl SecretsHandler {
                     update_tail_buffer(
                         &mut decoded_tail,
                         payload,
-                        self.max_detection_window_len.saturating_sub(1),
+                        self.rules.checks.max_detection_window_len.saturating_sub(1),
                     );
                 }
                 ChunkedBodyEvent::ZeroChunk => {}
@@ -1706,7 +1826,7 @@ impl SecretsHandler {
                     update_tail_buffer(
                         &mut decoded_tail,
                         payload,
-                        self.max_detection_window_len.saturating_sub(1),
+                        self.rules.checks.max_detection_window_len.saturating_sub(1),
                     );
                     self.append_rewritten_chunked_payload(
                         &mut substitution_tail,
@@ -1739,7 +1859,7 @@ impl SecretsHandler {
         output: &mut Vec<u8>,
     ) {
         substitution_tail.extend_from_slice(payload);
-        let carry_len = self.max_body_placeholder_len.saturating_sub(1);
+        let carry_len = self.rules.max_body_placeholder_len.saturating_sub(1);
         self.append_rewritten_chunked_prefix(substitution_tail, carry_len, output);
     }
 
@@ -1780,10 +1900,10 @@ impl SecretsHandler {
     }
 
     fn matching_body_secret_at(&self, data: &[u8]) -> Option<&EligibleSecret> {
-        self.eligible_for_substitution.iter().find(|secret| {
+        self.rules.eligible_for_substitution.iter().find(|secret| {
             secret.substitute_body
                 && !secret.placeholder.is_empty()
-                && (!secret.require_tls_identity || self.tls_intercepted)
+                && (!secret.require_tls_identity || self.rules.tls_intercepted)
                 && data.starts_with(secret.placeholder.as_bytes())
         })
     }
@@ -1882,7 +2002,7 @@ impl SecretsHandler {
         location_hint: RequestLocation,
     ) -> Option<SecretViolationReport> {
         let mut report = detect_blocking_action_with_tail(
-            &self.ineligible_for_substitution,
+            &self.rules.checks.ineligible,
             prev_tail,
             data,
             headers,
@@ -1933,7 +2053,7 @@ impl SecretsHandler {
         update_tail_buffer(
             &mut self.prev_tail,
             data,
-            self.max_detection_window_len.saturating_sub(1),
+            self.rules.checks.max_detection_window_len.saturating_sub(1),
         );
     }
 }
@@ -2016,6 +2136,9 @@ impl Http2State {
             return Err(SecretViolationAction::Block);
         }
 
+        if !self.open_request_streams.contains_key(&frame.stream_id) {
+            handler.begin_request()?;
+        }
         let fragment = http2_headers_fragment(frame.flags, frame.payload)?;
         if fragment.len() > MAX_HTTP2_HEADER_BLOCK_BYTES {
             return Err(SecretViolationAction::Block);
@@ -2067,20 +2190,23 @@ impl Http2State {
         frame: Http2Frame<'_>,
         output: &mut Vec<u8>,
     ) -> Result<(), SecretViolationAction> {
-        if frame.stream_id == 0 || !self.open_request_streams.contains(&frame.stream_id) {
-            return Err(SecretViolationAction::Block);
-        }
-
+        let request = self
+            .open_request_streams
+            .get_mut(&frame.stream_id)
+            .ok_or(SecretViolationAction::Block)?;
         let data = http2_data_payload(frame.flags, frame.payload)?;
-        let tail = self.data_tails.entry(frame.stream_id).or_default();
-        if handler.contains_eligible_body_placeholder(tail, data) {
+        let tail = &mut request.tail;
+        if request
+            .checks
+            .contains_eligible_body_placeholder(tail, data)
+        {
             tracing::warn!(
                 "secret substitution in HTTP/2 DATA frames is unsupported; blocking placeholder"
             );
             return Err(SecretViolationAction::Block);
         }
         let mut report = detect_blocking_action_with_tail(
-            &handler.ineligible_for_substitution,
+            &request.checks.ineligible,
             tail,
             data,
             "",
@@ -2088,21 +2214,17 @@ impl Http2State {
             RequestLocation::Body,
             Some(frame.stream_id),
         );
-        if let Some(report) = &mut report
-            && let Some(summary) = self.request_summaries.get(&frame.stream_id)
-        {
-            report.apply_request_summary(summary);
+        if let Some(report) = &mut report {
+            report.apply_request_summary(&request.summary);
         }
         handler.apply_blocking_action(report)?;
         update_tail_buffer(
             tail,
             data,
-            handler.max_detection_window_len.saturating_sub(1),
+            request.checks.max_detection_window_len.saturating_sub(1),
         );
         if frame.flags & HTTP2_FLAG_END_STREAM != 0 {
-            self.data_tails.remove(&frame.stream_id);
             self.open_request_streams.remove(&frame.stream_id);
-            self.request_summaries.remove(&frame.stream_id);
         }
         output.extend_from_slice(frame.raw);
         Ok(())
@@ -2115,8 +2237,8 @@ impl Http2State {
         output: &mut Vec<u8>,
     ) -> Result<(), SecretViolationAction> {
         let mut headers = self.decode_headers(&block.block)?;
-        let is_initial_request = !self.open_request_streams.contains(&block.stream_id);
-        if is_initial_request {
+        let existing = self.open_request_streams.get(&block.stream_id);
+        if existing.is_none() {
             // Client-initiated HTTP/2 stream ids must strictly increase. A
             // reused id would let a previously completed stream be presented
             // as a fresh request, so fail closed before substitution runs.
@@ -2127,51 +2249,49 @@ impl Http2State {
                 return Err(SecretViolationAction::Block);
             }
             self.highest_client_stream_id = block.stream_id;
-            self.open_request_streams.insert(block.stream_id);
         } else if !block.end_stream {
             return Err(SecretViolationAction::Block);
         }
 
         if let Some(validator) = handler.http_authority.as_ref() {
-            validate_http2_authority(&headers, validator, is_initial_request)?;
+            validate_http2_authority(&headers, validator, existing.is_none())?;
         }
 
         let detection_bytes = http2_header_detection_bytes(&headers);
         let detection_text = String::from_utf8_lossy(&detection_bytes);
         let request_summary = http2_request_summary(detection_text.as_ref());
-        if is_initial_request {
+        if let Some(request) = existing {
+            // Trailers are never substitution targets.
+            handler.apply_blocking_action(detect_blocking_action_in_fragments(
+                &request.checks.ineligible,
+                &[(&detection_bytes, RequestLocation::Trailer)],
+                RequestProtocol::Http2,
+                &request.summary,
+                Some(block.stream_id),
+            ))?;
+        } else {
             handler.apply_blocking_action(detect_http2_header_blocking_action(
-                &handler.ineligible_for_substitution,
+                &handler.rules.checks.ineligible,
                 &headers,
                 &request_summary,
                 block.stream_id,
             ))?;
             handler.substitute_http2_headers(&mut headers);
-        } else {
-            // Trailers are never substitution targets, in either HTTP version.
-            let summary = self
-                .request_summaries
-                .get(&block.stream_id)
-                .unwrap_or(&request_summary);
-
-            handler.apply_blocking_action(detect_blocking_action_in_fragments(
-                &handler.ineligible_for_substitution,
-                &[(&detection_bytes, RequestLocation::Trailer)],
-                RequestProtocol::Http2,
-                summary,
-                Some(block.stream_id),
-            ))?;
         }
 
         let encoded = self.encode_headers(&headers)?;
         append_http2_header_frames(output, block.stream_id, block.end_stream, &encoded)?;
         if block.end_stream {
-            self.data_tails.remove(&block.stream_id);
             self.open_request_streams.remove(&block.stream_id);
-            self.request_summaries.remove(&block.stream_id);
         } else {
-            self.request_summaries
-                .insert(block.stream_id, request_summary);
+            self.open_request_streams.insert(
+                block.stream_id,
+                Http2Request {
+                    checks: handler.rules.checks.clone(),
+                    summary: request_summary,
+                    tail: Vec::new(),
+                },
+            );
         }
         Ok(())
     }
@@ -2827,7 +2947,7 @@ fn authority_hostname(authority: &str) -> Option<&str> {
 fn secret_host_allowed(
     secret: &SecretEntry,
     sni: &str,
-    identity: Option<&SecretHostIdentity<'_>>,
+    identity: Option<&SecretHostIdentity>,
 ) -> bool {
     secret
         .allowed_hosts
@@ -2838,7 +2958,7 @@ fn secret_host_allowed(
 fn host_pattern_allowed(
     pattern: &HostPattern,
     sni: &str,
-    identity: Option<&SecretHostIdentity<'_>>,
+    identity: Option<&SecretHostIdentity>,
 ) -> bool {
     if !pattern.matches(sni) {
         return false;
@@ -2864,24 +2984,18 @@ fn host_pattern_allowed(
 
     host_alias_matches(pattern, sni, identity)
         || identity
-            .shared
-            .any_resolved_hostname(identity.guest_ip, |hostname| pattern.matches(hostname))
+            .names
+            .iter()
+            .any(|hostname| pattern.matches(hostname))
 }
 
-fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
+fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity) -> bool {
     let sni = sni.strip_suffix('.').unwrap_or(sni);
     if !sni.eq_ignore_ascii_case(crate::HOST_ALIAS) || !pattern.matches(crate::HOST_ALIAS) {
         return false;
     }
 
-    identity
-        .shared
-        .gateway_ipv4()
-        .is_some_and(|ip| identity.guest_ip == IpAddr::V4(ip))
-        || identity
-            .shared
-            .gateway_ipv6()
-            .is_some_and(|ip| identity.guest_ip == IpAddr::V6(ip))
+    identity.host_alias
 }
 
 /// Decode the credentials of a `Basic` `Authorization` header line. Returns
@@ -6896,6 +7010,146 @@ mod tests {
                 assert_eq!(result.unwrap_err(), SecretViolationAction::Block);
             }
         }
+    }
+
+    #[test]
+    fn live_http1_rotation_preserves_fragmented_request_and_refreshes_pipeline() {
+        let mut secret = make_secret("$KEY", "old", "api.example.com");
+        secret.substitution.body = true;
+        let handle = SecretsHandle::new(make_config(vec![secret]));
+        let config = handle.load();
+        let mut handler =
+            SecretsHandler::new_tls_intercepted_via_connect(&config, "api.example.com");
+        handler.follow_secrets(&handle, &config);
+        drop(config);
+
+        let start = b"POST / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $K";
+        assert!(handler.substitute(start).unwrap().is_empty());
+        handle.rotate_value("TEST_KEY", "next".into()).unwrap();
+        let body = b"EY\r\nContent-Length: 4\r\n\r\n$K";
+        assert!(handler.substitute(body).unwrap().is_empty());
+        handle.rotate_value("TEST_KEY", "latest".into()).unwrap();
+
+        let next = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\n\r\n";
+        let output = handler
+            .substitute(&[b"EY".as_slice(), next].concat())
+            .unwrap()
+            .into_owned();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Authorization: Bearer old\r\n"));
+        assert!(text.contains("\r\n\r\noldGET / HTTP/1.1"));
+        assert!(text.contains("Authorization: Bearer latest\r\n"));
+
+        handle.remove("TEST_KEY");
+        assert_eq!(handler.substitute(next).unwrap().as_ref(), next);
+    }
+
+    #[test]
+    fn live_plain_http_rechecks_allowed_hosts_on_the_same_connection() {
+        let mut secret = make_secret("$KEY", "first", "a.example");
+        secret.require_tls_identity = false;
+        let handle = SecretsHandle::new(make_config(vec![secret]));
+        let config = handle.load();
+        let mut handler = plain_http_policy_handler(&config);
+        handler.follow_secrets(&handle, &config);
+        let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
+
+        let first = handler.substitute(request).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("Auth: first"));
+        handle
+            .set_allowed_hosts("TEST_KEY", &["b.example".into()])
+            .unwrap();
+
+        assert!(handler.substitute(request).is_err());
+    }
+
+    #[test]
+    fn live_host_restriction_pins_authority_on_previously_unrestricted_connections() {
+        let mut secret = make_secret("$KEY", "first", "a.example");
+        secret.allowed_hosts = vec![HostPattern::Any];
+        secret.require_tls_identity = false;
+        let handle = SecretsHandle::new(make_config(vec![secret]));
+        let config = handle.load();
+        let mut handler = plain_http_policy_handler(&config);
+        handler.follow_secrets(&handle, &config);
+        let other = b"GET / HTTP/1.1\r\nHost: b.example\r\nAuth: $KEY\r\n\r\n";
+
+        let first = handler.substitute(other).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("Auth: first"));
+        handle
+            .set_allowed_hosts("TEST_KEY", &["a.example".into()])
+            .unwrap();
+
+        assert!(handler.substitute(other).is_err());
+    }
+
+    #[test]
+    fn live_rotation_does_not_grant_a_pooled_socket_later_dns_evidence() {
+        let ip = Ipv4Addr::new(203, 0, 113, 10);
+        let shared = SharedState::new(16);
+        let handle = SecretsHandle::new(make_config(vec![make_secret("$KEY", "old", "a.example")]));
+        let config = handle.load();
+        let mut handler =
+            SecretsHandler::new_tls_intercepted(&config, "a.example", ip.into(), &shared);
+        handler.follow_secrets(&handle, &config);
+        let first = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        assert_eq!(handler.substitute(first).unwrap().as_ref(), first);
+
+        cache_host(&shared, "a.example", ip);
+        handle.rotate_value("TEST_KEY", "rotated".into()).unwrap();
+
+        let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
+        assert!(handler.substitute(request).is_err());
+    }
+
+    #[test]
+    fn live_http2_rotation_refreshes_new_streams_and_pins_open_uploads() {
+        let mut secret = make_secret("$KEY", "old", "api.example.com");
+        secret.substitution.body = true;
+        let handle = SecretsHandle::new(make_config(vec![secret]));
+        let config = handle.load();
+        let mut handler =
+            SecretsHandler::new_tls_intercepted_via_connect(&config, "api.example.com");
+        handler.follow_secrets(&handle, &config);
+        let headers: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/"),
+            (b"authorization", b"Bearer $KEY"),
+        ];
+        let mut first = h2_request(headers, false);
+        append_http2_frame(&mut first, HTTP2_FRAME_DATA, 0, 1, b"$KE").unwrap();
+        let output = handler.substitute(&first).unwrap();
+        assert_eq!(
+            h2_header_value(&decode_first_h2_headers(&output), b"authorization"),
+            "Bearer old"
+        );
+
+        for (id, expected) in [(3, "Bearer rotated"), (5, "Bearer $KEY")] {
+            if id == 3 {
+                handle.rotate_value("TEST_KEY", "rotated".into()).unwrap();
+            } else {
+                handle.remove("TEST_KEY");
+            }
+            let mut request = Vec::new();
+            append_h2_headers(&mut request, id, headers, true);
+            let mut response = HTTP2_PREFACE.to_vec();
+            response.extend_from_slice(&handler.substitute(&request).unwrap());
+            assert_eq!(
+                h2_header_value(&decode_first_h2_headers(&response), b"authorization"),
+                expected
+            );
+        }
+
+        // DATA is never rewritten. The original stream still has to detect a
+        // split body placeholder even though new streams no longer know it.
+        let mut end = Vec::new();
+        append_http2_frame(&mut end, HTTP2_FRAME_DATA, HTTP2_FLAG_END_STREAM, 1, b"Y").unwrap();
+        assert_eq!(
+            handler.substitute(&end).unwrap_err(),
+            SecretViolationAction::Block
+        );
     }
 
     #[test]

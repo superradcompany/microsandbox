@@ -1,9 +1,7 @@
 //! Live-swappable view of the active secrets configuration.
 //!
-//! The proxy layers load the current [`SecretsConfig`] snapshot when they build a per-connection
-//! [`SecretsHandler`](super::handler::SecretsHandler), so swapping the snapshot here makes
-//! rotation, removal, and allowed-host updates take effect for all future guest connections
-//! without restarting the sandbox. In-flight connections keep the snapshot they started with.
+//! Inspected HTTP requests load the current configuration at request boundaries.
+//! In-flight requests keep their rules through body fragments and trailers.
 
 use std::sync::{Arc, RwLock};
 
@@ -48,8 +46,12 @@ pub enum SecretsUpdateError {
 impl SecretsHandle {
     /// Create a handle over the boot-time secrets configuration.
     pub fn new(config: SecretsConfig) -> Self {
+        Self::from_snapshot(Arc::new(config))
+    }
+
+    pub(crate) fn from_snapshot(config: Arc<SecretsConfig>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Arc::new(config))),
+            inner: Arc::new(RwLock::new(config)),
         }
     }
 
@@ -68,7 +70,7 @@ impl SecretsHandle {
     }
 
     /// Publish a validated batch under the runtime's serialized mutation authority.
-    /// Connections that already loaded a snapshot retain it.
+    /// Requests that already loaded a snapshot retain it.
     pub fn publish(&self, config: SecretsConfig) {
         *self.inner.write().expect("secrets lock poisoned") = Arc::new(config);
     }
@@ -81,7 +83,7 @@ impl SecretsHandle {
         })
     }
 
-    /// Stop resolving and injecting a secret for future connections. Removing
+    /// Stop resolving and injecting a secret for future requests. Removing
     /// an already-absent secret is a no-op: the goal state is reached.
     pub fn remove(&self, name: &str) {
         let mut guard = self.inner.write().expect("secrets lock poisoned");

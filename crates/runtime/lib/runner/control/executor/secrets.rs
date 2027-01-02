@@ -250,7 +250,12 @@ fn stage_entries(
     environment: &[EnvVar],
     owners: &PlaceholderOwners,
 ) -> Result<(), ControlError> {
-    if batch.additions.is_empty() {
+    if batch.additions.is_empty()
+        && !batch
+            .changes
+            .iter()
+            .any(|change| matches!(change, SecretChange::Remove { .. }))
+    {
         return Err(invalid());
     }
     // Removing the old binding below must not make its placeholder available.
@@ -264,7 +269,9 @@ fn stage_entries(
                 if target.contains_env_var(name) || batch.additions.contains_key(name) {
                     return Err(invalid());
                 }
-                if snapshot.contains_env_var(name)
+                // A combined TLS shutdown can already have withdrawn the
+                // proxy binding while its guest default is still installed.
+                if (recorded.contains_env_var(name) || snapshot.contains_env_var(name))
                     && !environment.iter().any(|var| var.key == *name)
                 {
                     defaults.env_set.retain(|assignment| {
@@ -483,6 +490,43 @@ mod tests {
         );
         assert!(snapshot.secrets[0].value.as_str() == "rotated-material");
         assert!(snapshot.secrets[1].value.as_str() == "new-material");
+    }
+
+    #[test]
+    fn removal_alone_retracts_only_secret_owned_defaults() {
+        let mut recorded = SecretsConfig {
+            secrets: vec![entry("DROP"), entry("OVERRIDE")],
+            ..Default::default()
+        };
+        let mut snapshot = recorded.clone();
+        let batch = SecretInstallBatch {
+            additions: Default::default(),
+            changes: vec![
+                SecretChange::Remove {
+                    name: "DROP".into(),
+                },
+                SecretChange::Remove {
+                    name: "OVERRIDE".into(),
+                },
+            ],
+        };
+        let mut defaults = ExecDefaultsUpdateRequest::default();
+
+        stage_entries(
+            &batch,
+            &SecretsConfig::default(),
+            &mut recorded,
+            &mut snapshot,
+            &mut defaults,
+            &[EnvVar::new("OVERRIDE", "user-value")],
+            &PlaceholderOwners::default(),
+        )
+        .unwrap();
+
+        assert_eq!(defaults.env_remove, ["DROP"]);
+        assert!(defaults.env_set.is_empty());
+        assert!(recorded.secrets.is_empty());
+        assert!(snapshot.secrets.is_empty());
     }
 
     #[test]

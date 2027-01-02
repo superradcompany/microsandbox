@@ -31,6 +31,7 @@ use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::{SecretViolationAction, SecretsConfig};
+use crate::secrets::handle::SecretsHandle;
 use crate::secrets::handler::{
     SecretsHandler, first_line_is_not_http_request, is_http2_preface_prefix,
     looks_like_http_request_prefix,
@@ -88,7 +89,7 @@ pub(crate) struct TcpProxy {
     to_smoltcp: mpsc::Sender<Bytes>,
     shared: Arc<SharedState>,
     network_policy: Arc<NetworkPolicy>,
-    secrets: Arc<SecretsConfig>,
+    secrets: SecretsHandle,
     tls_state: Option<Arc<TlsState>>,
     strict: bool,
     proxy_connect: Arc<ProxyConnectState>,
@@ -160,7 +161,7 @@ impl TcpProxy {
         to_smoltcp: mpsc::Sender<Bytes>,
         shared: Arc<SharedState>,
         network_policy: Arc<NetworkPolicy>,
-        secrets: Arc<SecretsConfig>,
+        secrets: SecretsHandle,
         tls_state: Option<Arc<TlsState>>,
         strict: bool,
         proxy_connect: Arc<ProxyConnectState>,
@@ -209,7 +210,7 @@ impl TcpProxy {
             to_smoltcp,
             shared,
             network_policy,
-            secrets,
+            secrets: secret_store,
             tls_state,
             strict,
             proxy_connect,
@@ -440,6 +441,7 @@ impl TcpProxy {
         // Keep per-request policy validation for secret-bearing flows. Unlike
         // the fixed-host handler, it permits any-host secrets across allowed
         // Host changes while still pinning host-scoped secrets to their host.
+        let secrets = secret_store.load();
         let inspect_secrets_with_policy =
             network_policy.has_domain_rules() && !secrets.secrets.is_empty();
         let want_headers = enforce_http_authority
@@ -551,11 +553,13 @@ impl TcpProxy {
         let mut first_flight = Some(Vec::new());
         name_from_first_flight(&mut first_flight, &initial_buf, &proxy_connect);
         if let Some(handler) = secrets_handler.as_mut() {
+            handler.follow_secrets(&secret_store, &secrets);
             handler.follow_network_policy(
                 proxy_connect.policy_handle(),
                 proxy_connect.flow_names_arc(guest_dst),
             );
         }
+        drop(secrets);
         let (denied, mut last_checked_gen) =
             connection_denied(&proxy_connect, &network_policy, guest_dst, &shared);
         if denied {
@@ -641,9 +645,11 @@ impl TcpProxy {
                                 && classify_http_request(&bytes) == Some(true)
                             {
                                 let host = extract_http_host(&bytes).unwrap_or_default();
+                                let secrets = secret_store.load();
                                 let mut handler = SecretsHandler::new_plain_http_policy(
                                     &secrets, &host, guest_dst, network_policy.clone(), shared.clone(),
                                 );
+                                handler.follow_secrets(&secret_store, &secrets);
                                 handler.follow_network_policy(
                                     proxy_connect.policy_handle(),
                                     proxy_connect.flow_names_arc(guest_dst),
@@ -824,7 +830,7 @@ pub fn spawn_tcp_proxy(
         to_smoltcp,
         shared,
         network_policy,
-        secrets,
+        SecretsHandle::from_snapshot(secrets),
         tls_state,
         strict,
         proxy_connect,
@@ -2050,7 +2056,7 @@ mod tests {
                 to_tx,
                 shared,
                 policy,
-                Arc::new(SecretsConfig::default()),
+                SecretsHandle::new(SecretsConfig::default()),
                 None,
                 false,
                 status.clone(),
@@ -2823,7 +2829,7 @@ mod tests {
             to_tx,
             Arc::new(SharedState::new(4)),
             Arc::new(NetworkPolicy::default()),
-            Arc::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
+            SecretsHandle::new(make_host_bound_secret("$KEY", "v", "api.example.com")),
             Some(intercepting_tls_state()),
             false,
             Arc::new(ProxyConnectState::new()),
@@ -2883,7 +2889,7 @@ mod tests {
     ) -> Vec<u8> {
         let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
         let (to_tx, _to_rx) = mpsc::channel::<Bytes>(8);
-        let secrets = Arc::new(secrets);
+        let secrets = SecretsHandle::new(secrets);
         let proxy_connect = Arc::new(ProxyConnectState::new());
 
         for chunk in chunks {
@@ -3159,7 +3165,7 @@ mod tests {
             to_tx,
             shared,
             policy,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             false,
             Arc::new(ProxyConnectState::new()),
@@ -3492,7 +3498,7 @@ mod tests {
             to_tx,
             shared,
             policy,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             true,
             proxy_connect.clone(),
@@ -3537,7 +3543,7 @@ mod tests {
                 to_tx,
                 shared,
                 policy.clone(),
-                Arc::new(SecretsConfig::default()),
+                SecretsHandle::new(SecretsConfig::default()),
                 None,
                 false,
                 status.clone(),
@@ -3586,7 +3592,7 @@ mod tests {
             to_tx,
             shared,
             policy,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             true,
             proxy_connect.clone(),
@@ -3716,7 +3722,7 @@ mod tests {
                 to_tx,
                 shared,
                 policy,
-                Arc::new(SecretsConfig::default()),
+                SecretsHandle::new(SecretsConfig::default()),
                 None,
                 true,
                 proxy_connect,
@@ -3766,7 +3772,7 @@ mod tests {
             to_tx,
             shared,
             policy,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             false,
             Arc::new(ProxyConnectState::new()),
@@ -3803,7 +3809,7 @@ mod tests {
             to_tx,
             shared,
             policy.clone(),
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             true,
             Arc::new(ProxyConnectState::new()),
@@ -3846,7 +3852,7 @@ mod tests {
             to_tx2,
             shared2,
             policy2,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             true,
             Arc::new(ProxyConnectState::new()),
@@ -3893,7 +3899,7 @@ mod tests {
             to_tx,
             shared,
             policy,
-            Arc::new(SecretsConfig::default()),
+            SecretsHandle::new(SecretsConfig::default()),
             None,
             true,
             Arc::new(ProxyConnectState::new()),
@@ -3994,7 +4000,7 @@ mod tests {
             to_tx,
             Arc::new(SharedState::new(4)),
             Arc::new(NetworkPolicy::default()),
-            Arc::new(secrets),
+            SecretsHandle::new(secrets),
             None,
             false,
             proxy_connect,
@@ -4069,7 +4075,7 @@ mod tests {
             to_tx,
             Arc::new(shared),
             Arc::new(NetworkPolicy::default()),
-            Arc::new(secrets),
+            SecretsHandle::new(secrets),
             None,
             false,
             proxy_connect,
@@ -4175,7 +4181,7 @@ mod tests {
             to_tx,
             Arc::new(SharedState::new(4)),
             Arc::new(NetworkPolicy::default()),
-            Arc::new(secrets),
+            SecretsHandle::new(secrets),
             None,
             false,
             proxy_connect,
@@ -4239,7 +4245,7 @@ mod tests {
                 to_tx,
                 Arc::new(SharedState::new(4)),
                 Arc::new(NetworkPolicy::default()),
-                Arc::new(SecretsConfig::default()),
+                SecretsHandle::new(SecretsConfig::default()),
                 None,
                 false,
                 proxy_connect,

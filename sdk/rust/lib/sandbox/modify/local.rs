@@ -818,12 +818,16 @@ pub(super) async fn apply(
         },
     }
 
+    // Removal must also update guest exec defaults. Older runtimes only
+    // support the original proxy update and cannot retract placeholders.
     let install_secrets = !restart_required
+        && live.secrets_install
+        && active.is_some()
         && plan.changes.iter().any(|row| {
             matches!(
                 row,
                 PlannedChange::Secret(change)
-                    if change.change == SecretChangeKind::Added
+                    if matches!(change.change, SecretChangeKind::Added | SecretChangeKind::Removed)
                         && change.disposition == ModificationDisposition::Live
             )
         });
@@ -1288,6 +1292,32 @@ pub(super) async fn apply(
             let active_ref = active
                 .as_mut()
                 .ok_or(MicrosandboxError::ControlStateChanged)?;
+
+            // The runtime refuses to disable interception while a TLS-bound
+            // secret is still in the proxy. Withdraw those bindings first.
+            // The installation transaction below also clears guest defaults
+            // and commits the removal against the recorded active config.
+            if let Some(batch) = &secret_install
+                && let Some(secrets) = &active_ref.spec.network.secrets
+                && builder.patch.network.as_ref()
+                    .and_then(|network| network.tls.as_ref())
+                    .and_then(|tls| tls.enabled) == Some(false)
+            {
+                let mut removals = Vec::new();
+                for change in &batch.changes {
+                    if let SecretChange::Remove { name } = change
+                        && secrets.secrets.iter().any(|entry| {
+                            entry.env_var == *name && entry.require_tls_identity
+                        })
+                    {
+                        removals.push(SecretLiveChange::Remove { name: name.clone() });
+                    }
+                }
+                if !removals.is_empty() {
+                    control_secrets_update(control, removals).await?;
+                    applied_live.push("secrets");
+                }
+            }
 
             // The runtime applies policy, ports, and settings together or not at all.
             live_network.send(control, active_ref).await?;
@@ -1766,7 +1796,7 @@ fn build_plan(
     if install {
         planner.warnings.push(ModificationWarning {
             field: secret_plan::SECRET_FIELD.to_string(),
-            message: "New commands receive secret placeholders. Existing processes keep their environment and open connections keep their previous secret settings.".into(),
+            message: "New commands receive secret placeholders. Existing processes keep their environment.".into(),
         });
     }
     planner.warnings.extend(secrets.warnings);

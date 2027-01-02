@@ -38,7 +38,7 @@ pub struct TlsState {
     /// TLS configuration.
     pub config: TlsConfig,
     /// Live-swappable secrets configuration for placeholder substitution.
-    /// Loaded per connection so live secret updates apply to future traffic.
+    /// Inspected HTTP requests refresh these settings on the same TLS connection.
     pub secrets: SecretsHandle,
     /// Pre-computed lowercased bypass patterns for efficient matching.
     bypass_patterns: Vec<DomainPattern>,
