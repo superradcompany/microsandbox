@@ -1,11 +1,13 @@
 //! Identity-bound agent connections for cloud sandbox objects.
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use microsandbox_types::CloudErrorBody;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
@@ -18,14 +20,117 @@ use tokio_tungstenite::{
         },
     },
 };
+use zeroize::Zeroizing;
 
 use super::{RemoteContext, cloud_agent_tls_connector, default_user_agent, http::cloud_http_error};
 use crate::context::{Context, ContextInfo, ContextKind, SandboxOps, ServiceOps, VolumeOps};
 use crate::{MicrosandboxError, MicrosandboxResult, timing};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const AGENT_TICKET: &str = "x-msb-agent-ticket";
+const AGENT_TICKET_TTL: Duration = Duration::from_secs(10);
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Only clones of the same bound identity share the one-shot credential.
+pub(super) struct AgentIdentity {
+    name: String,
+    pub(super) id: String,
+    ticket: Mutex<Option<Arc<AgentTicket>>>,
+}
+
+pub(super) struct AgentTicket {
+    value: Zeroizing<String>,
+    expires_at: Instant,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl AgentTicket {
+    pub(super) fn from_response(response: &mut reqwest::Response) -> Option<Self> {
+        let mut value = response.headers_mut().remove(AGENT_TICKET)?;
+        value.set_sensitive(true);
+        // Ignore malformed optional credentials so the bearer path stays usable.
+        let value = value.to_str().ok()?;
+        let sealed = value.strip_prefix("agent_tok_")?;
+        if sealed.is_empty() || sealed.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(Self {
+            value: Zeroizing::new(value.to_owned()),
+            expires_at: Instant::now() + AGENT_TICKET_TTL,
+        })
+    }
+}
+
+impl AgentIdentity {
+    pub(super) fn set_ticket(self: &Arc<Self>, ticket: Option<AgentTicket>) {
+        let mut slot = self.ticket.lock().unwrap();
+        *slot = ticket
+            .filter(|ticket| ticket.expires_at > Instant::now())
+            .map(Arc::new);
+        let Some(ticket) = slot.as_ref() else {
+            return;
+        };
+
+        // Neither the handle nor its credential should be kept alive by the timer.
+        let identity = Arc::downgrade(self);
+        let expires_at = ticket.expires_at;
+        let pending = Arc::downgrade(ticket);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires_at).await;
+            if let (Some(identity), Some(expired)) = (identity.upgrade(), pending.upgrade()) {
+                let mut slot = identity.ticket.lock().unwrap();
+                slot.take_if(|current| Arc::ptr_eq(current, &expired));
+            }
+        });
+    }
+
+    fn take_ticket(&self) -> Option<WsHeaderValue> {
+        let ticket = self.ticket.lock().unwrap().take()?;
+        // Enforce expiry even if the cleanup task has not run yet.
+        if Instant::now() >= ticket.expires_at {
+            return None;
+        }
+
+        let mut value = WsHeaderValue::from_str(&ticket.value).ok()?;
+        value.set_sensitive(true);
+        Some(value)
+    }
+}
+
+impl RemoteContext {
+    pub(super) fn clear_agent_ticket(&self, id: &str) {
+        if let Some(bound) = &self.agent_identity
+            && bound.id == id
+        {
+            bound.set_ticket(None);
+        }
+    }
+
+    pub(super) fn agent_identity_for_name(&self, name: &str) -> Option<&Arc<AgentIdentity>> {
+        self.agent_identity
+            .as_ref()
+            .filter(|bound| bound.name == name)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl fmt::Debug for AgentTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentTicket").finish_non_exhaustive()
+    }
+}
 
 impl Context for RemoteContext {
     fn clone_shared(&self) -> Arc<dyn Context> {
@@ -66,8 +171,21 @@ impl Context for RemoteContext {
     }
 
     fn with_agent_identity(&self, name: &str, id: &str) -> Option<Arc<dyn Context>> {
+        // A lazy start returns a new handle whose session is retained by the
+        // original receiver. Both must see (and consume) the same ticket.
+        if self
+            .agent_identity
+            .as_ref()
+            .is_some_and(|bound| bound.name == name && bound.id == id)
+        {
+            return Some(self.clone_shared());
+        }
         let mut bound = self.clone();
-        bound.agent_identity = Some((name.to_owned(), id.to_owned()));
+        bound.agent_identity = Some(Arc::new(AgentIdentity {
+            name: name.to_owned(),
+            id: id.to_owned(),
+            ticket: Mutex::new(None),
+        }));
         Some(Arc::new(bound))
     }
 
@@ -84,9 +202,10 @@ impl Context for RemoteContext {
             let result = tokio::time::timeout(timeout, async {
                 timing.stage("identity");
                 let lookup_started = std::time::Instant::now();
-                let id = match &self.agent_identity {
-                    Some((bound_name, id)) if bound_name == name => id.clone(),
-                    _ => self.get_sandbox(name).await?.id,
+                let bound = self.agent_identity_for_name(name);
+                let id = match bound {
+                    Some(identity) => identity.id.clone(),
+                    None => self.get_sandbox(name).await?.id,
                 };
                 tracing::trace!(
                     target: timing::TARGET,
@@ -115,6 +234,9 @@ impl Context for RemoteContext {
                 timing.stage("websocket");
                 let websocket_started = std::time::Instant::now();
                 let connector = cloud_agent_tls_connector()?;
+                if let Some(ticket) = bound.and_then(|identity| identity.take_ticket()) {
+                    request.headers_mut().insert(AGENT_TICKET, ticket);
+                }
                 let (socket, _) =
                     connect_cloud_agent_ws(request, connector)
                         .await
@@ -213,6 +335,81 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[test]
+    fn optional_ticket_is_redacted_and_malformed_values_are_ignored() {
+        use tokio_tungstenite::tungstenite::http::Response;
+
+        for value in [
+            "agent_tok_test",
+            "agent_tok_",
+            "other",
+            "agent_tok_bad value",
+        ] {
+            let mut response = reqwest::Response::from(
+                Response::builder()
+                    .header(AGENT_TICKET, value)
+                    .body("")
+                    .unwrap(),
+            );
+            let ticket = AgentTicket::from_response(&mut response);
+            assert!(!response.headers().contains_key(AGENT_TICKET));
+            assert_eq!(ticket.is_some(), value == "agent_tok_test");
+            assert!(!format!("{ticket:?}").contains(value));
+        }
+    }
+
+    fn identity_with_ticket() -> Arc<AgentIdentity> {
+        let identity = Arc::new(AgentIdentity {
+            name: "sandbox".into(),
+            id: "sandbox-id".into(),
+            ticket: Mutex::new(None),
+        });
+        identity.set_ticket(Some(test_ticket()));
+        identity
+    }
+
+    fn test_ticket() -> AgentTicket {
+        AgentTicket {
+            value: Zeroizing::new("agent_tok_test".into()),
+            expires_at: Instant::now() + AGENT_TICKET_TTL,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unused_ticket_is_evicted_without_a_dial() {
+        let identity = identity_with_ticket();
+        assert!(identity.ticket.lock().unwrap().is_some());
+
+        tokio::time::sleep(AGENT_TICKET_TTL + Duration::from_millis(1)).await;
+
+        assert!(identity.ticket.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previous_expiry_cannot_clear_a_replacement_ticket() {
+        let identity = identity_with_ticket();
+        tokio::time::sleep(AGENT_TICKET_TTL / 2).await;
+        identity.set_ticket(Some(test_ticket()));
+
+        tokio::time::sleep(AGENT_TICKET_TTL / 2 + Duration::from_millis(1)).await;
+
+        let value = identity.take_ticket().expect("replacement is still valid");
+        assert!(value.is_sensitive());
+        assert!(identity.take_ticket().is_none());
+    }
+
+    #[tokio::test]
+    async fn expiry_task_does_not_retain_identity_or_ticket() {
+        let identity = identity_with_ticket();
+        let owner = Arc::downgrade(&identity);
+        let ticket = Arc::downgrade(identity.ticket.lock().unwrap().as_ref().unwrap());
+
+        drop(identity);
+
+        assert!(owner.upgrade().is_none());
+        assert!(ticket.upgrade().is_none());
+    }
 
     #[tokio::test]
     async fn cloud_agent_ws_disables_nagle() {

@@ -300,6 +300,8 @@ export interface NapiRestoreBuilderSetters {
   disableNetwork(): this;
   /** Requires disk scope or diskOnly(); full execution rejects even explicit default. */
   security(profile: "default" | "restricted"): this;
+  /** Remove the restored sandbox when it stops. Defaults to false. */
+  ephemeral(ephemeral: boolean): this;
   maxDurationSeconds(secs: number): this;
   idleTimeoutSeconds(secs: number): this;
   cowMemory(): this;

@@ -1614,6 +1614,14 @@ fn guest_clock(mut self, policy: GuestClockPolicy) -> Self
 Override the snapshot's clock setting with `Sync` or `Off`. Supports full restores.
 
 
+#### <span className="msb-recv">restore.</span><span className="msb-hn">ephemeral()</span>
+
+```rust
+fn ephemeral(mut self, ephemeral: bool) -> Self
+```
+
+Set to `true` to remove the restored sandbox when it stops. Defaults to `false`. The source snapshot is unchanged.
+
 #### <span className="msb-recv">restore.</span><span className="msb-hn">max_duration()</span>
 
 ```rust

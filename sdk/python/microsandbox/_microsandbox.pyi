@@ -192,6 +192,7 @@ class Sandbox:
         security: SecurityProfile | None = None,
         max_duration: float | timedelta | None = None,
         idle_timeout: float | timedelta | None = None,
+        ephemeral: bool = False,
         guest_clock: Literal["sync", "off"] | None = None,
         cow_memory: bool = False,
         forked: bool = False,  # Deprecated: use cow_memory.
@@ -237,6 +238,7 @@ class Sandbox:
         security: SecurityProfile | None = None,
         max_duration: float | timedelta | None = None,
         idle_timeout: float | timedelta | None = None,
+        ephemeral: bool = False,
         guest_clock: Literal["sync", "off"] | None = None,
         cow_memory: bool = False,
         forked: bool = False,  # Deprecated: use cow_memory.

@@ -29,6 +29,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
 };
+use tokio_tungstenite::tungstenite::handshake::server::Request;
 
 use super::{RemoteContext, ws_io::WsByteStream};
 use crate::{
@@ -45,6 +46,7 @@ use crate::{
 struct FakeGateway {
     url: String,
     upgrades: Arc<AtomicUsize>,
+    ticketed_upgrades: Arc<AtomicUsize>,
     control_requests: Arc<AtomicUsize>,
     fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
     fs_read_bulk_windows: Arc<std::sync::Mutex<Vec<u64>>>,
@@ -69,6 +71,10 @@ impl FakeGateway {
     }
 
     async fn start_with_version(hello: Ready, version: Option<u8>) -> Self {
+        Self::start_with_options(hello, version, false).await
+    }
+
+    async fn start_with_options(hello: Ready, version: Option<u8>, restart_ticket: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let upgrades = Arc::new(AtomicUsize::new(0));
@@ -80,6 +86,8 @@ impl FakeGateway {
         let (close_tx, closes) = mpsc::unbounded_channel();
         let (signal_tx, signals) = mpsc::unbounded_channel();
 
+        let ticketed_upgrades = Arc::new(AtomicUsize::new(0));
+        let ticketed = Arc::clone(&ticketed_upgrades);
         let counted = Arc::clone(&upgrades);
         let control_counted = Arc::clone(&control_requests);
         let recorded_fs_ops = Arc::clone(&fs_ops);
@@ -89,6 +97,7 @@ impl FakeGateway {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = Arc::clone(&counted);
+                let ticketed = Arc::clone(&ticketed);
                 let control_counted = Arc::clone(&control_counted);
                 let recorded_fs_ops = Arc::clone(&recorded_fs_ops);
                 let recorded_fs_read_bulk_windows = Arc::clone(&recorded_fs_read_bulk_windows);
@@ -139,7 +148,25 @@ impl FakeGateway {
                             let _ = stream.write_all(response.as_bytes()).await;
                             return;
                         }
-                        let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+                        #[expect(
+                            clippy::result_large_err,
+                            reason = "tungstenite requires an HTTP error response by value"
+                        )]
+                        let capture = |request: &Request, response| {
+                            assert_eq!(request.headers()["authorization"], "Bearer test-key");
+                            if let Some(ticket) = request.headers().get("x-msb-agent-ticket") {
+                                let expected = if restart_ticket {
+                                    "agent_tok_restart"
+                                } else {
+                                    "agent_tok_test"
+                                };
+                                assert!(ticket == expected);
+                                ticketed.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(response)
+                        };
+                        let Ok(socket) = tokio_tungstenite::accept_hdr_async(stream, capture).await
+                        else {
                             return;
                         };
                         counted.fetch_add(1, Ordering::SeqCst);
@@ -150,7 +177,7 @@ impl FakeGateway {
                         let _ = close_tx.send(());
                     } else {
                         control_counted.fetch_add(1, Ordering::SeqCst);
-                        serve_http_control(stream, &stopped_state).await;
+                        serve_http_control(stream, &stopped_state, restart_ticket).await;
                     }
                 });
             }
@@ -159,6 +186,7 @@ impl FakeGateway {
         Self {
             url,
             upgrades,
+            ticketed_upgrades,
             control_requests,
             fs_ops,
             fs_read_bulk_windows,
@@ -201,6 +229,17 @@ impl FakeGateway {
             .unwrap();
     }
 
+    async fn create_with_ticket(&self) -> Sandbox {
+        let backend = crate::test_support::cloud_backend(self.url.clone(), "test-key").unwrap();
+        backend
+            .sandboxes()
+            .builder("sandbox")
+            .image("alpine")
+            .create()
+            .await
+            .unwrap()
+    }
+
     fn sandbox(&self) -> Sandbox {
         let backend = crate::test_support::cloud_backend(self.url.clone(), "test-key").unwrap();
         self.sandbox_on(backend)
@@ -224,7 +263,7 @@ impl FakeGateway {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool) {
+async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool, restart_ticket: bool) {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         let Ok(byte) = stream.read_u8().await else {
@@ -288,8 +327,25 @@ async fn serve_http_control(mut stream: TcpStream, stopped: &AtomicBool) {
         })
         .to_string()
     };
+    let requested_ticket = method == "POST"
+        && header_text
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("x-msb-request-agent-ticket: 1"));
+    let ticket = if requested_ticket && restart_ticket && path.ends_with("/restart") {
+        "x-msb-agent-ticket: agent_tok_restart\r\n"
+    } else if requested_ticket
+        && header_text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("wait_for=running")
+    {
+        "x-msb-agent-ticket: agent_tok_test\r\n"
+    } else {
+        ""
+    };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\n{ticket}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -531,6 +587,99 @@ async fn play_guest<S>(
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_and_start_supply_one_ticket_across_bound_clones() {
+    let gateway = FakeGateway::start().await;
+    let sandbox = gateway.create_with_ticket().await;
+    assert_eq!(gateway.control_requests(), 1);
+
+    let dial = |context: Arc<dyn Context>| async move {
+        context
+            .dial_agent("sandbox", Duration::from_secs(3))
+            .await
+            .unwrap()
+    };
+    // Rebinding the same name to a different ID must not transfer or consume the ticket.
+    let replacement = sandbox
+        .backend()
+        .with_agent_identity("sandbox", "new-id")
+        .unwrap();
+    let _replacement = dial(replacement).await;
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 0);
+    let _first = dial(sandbox.backend().clone_shared()).await;
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 1);
+    let _second = dial(sandbox.backend().clone()).await;
+    assert_eq!(gateway.upgrades(), 3);
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 1);
+
+    sandbox.stop().await.unwrap();
+    sandbox.ensure_running().await.unwrap();
+    let _restarted = dial(sandbox.backend().clone()).await;
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn restart_before_first_dial_uses_only_the_new_runs_ticket() {
+    for restart_ticket in [false, true] {
+        let gateway = FakeGateway::start_with_options(Ready::default(), None, restart_ticket).await;
+        let sandbox = gateway.create_with_ticket().await;
+
+        let restarted = sandbox.restart().await.unwrap();
+        let _client = restarted
+            .backend()
+            .dial_agent("sandbox", Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        assert_eq!(gateway.upgrades(), 1);
+        assert_eq!(
+            gateway.ticketed_upgrades.load(Ordering::SeqCst),
+            usize::from(restart_ticket)
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_before_first_dial_discards_the_unused_ticket() {
+    for wait in [false, true] {
+        let gateway = FakeGateway::start().await;
+        let sandbox = gateway.create_with_ticket().await;
+        let bound = sandbox.backend().clone_shared();
+
+        if wait {
+            sandbox.stop().await.unwrap();
+        } else {
+            sandbox.request_stop().await.unwrap();
+        }
+        // A different client starts the same sandbox without updating this handle.
+        gateway.stopped.store(false, Ordering::SeqCst);
+        let _client = bound
+            .dial_agent("sandbox", Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        assert_eq!(gateway.upgrades(), 1);
+        assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn expired_agent_ticket_is_omitted_on_first_dial() {
+    let gateway = FakeGateway::start().await;
+    let sandbox = gateway.create_with_ticket().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+
+    let _client = sandbox
+        .backend()
+        .dial_agent("sandbox", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(gateway.upgrades(), 1);
+    assert_eq!(gateway.ticketed_upgrades.load(Ordering::SeqCst), 0);
+}
 
 #[tokio::test]
 async fn sequential_commands_reuse_one_websocket() {

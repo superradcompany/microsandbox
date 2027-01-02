@@ -45,7 +45,12 @@ async fn serve(
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
-            let suffix = if method == "POST" { "/stop" } else { "" };
+            let (method, suffix) = match method {
+                "POST" => ("POST", "/stop?wait_for=stopped&wait_timeout=90"),
+                "POST plain" => ("POST", "/stop"),
+                "GET" => ("GET", ""),
+                _ => panic!("unexpected method"),
+            };
             assert_eq!(
                 line.trim(),
                 format!("{method} /v1/sandboxes/{ID}{suffix} HTTP/1.1")
@@ -88,7 +93,6 @@ async fn cloud_stop_accepts_only_confirmed_ephemeral_deletion() {
                     json!({"error":{"message":"test failure"}})
                 };
                 let (backend, server) = serve(vec![
-                    ("GET", 200, response(ephemeral, "running")),
                     ("POST", 200, response(ephemeral, "stopping")),
                     ("GET", 200, response(ephemeral, "stopping")),
                     ("GET", final_status, final_body),
@@ -124,7 +128,6 @@ async fn cloud_stop_accepts_only_confirmed_ephemeral_deletion() {
 async fn cloud_stop_waits_through_saving_state() {
     for handle_api in [false, true] {
         let (backend, server) = serve(vec![
-            ("GET", 200, response(false, "running")),
             ("POST", 200, response(false, "stopping")),
             ("GET", 200, response(false, "saving_state")),
             ("GET", 200, response(false, "stopped")),
@@ -153,9 +156,9 @@ async fn cloud_stop_waits_through_saving_state() {
 }
 
 #[tokio::test]
-async fn cloud_stop_waits_without_stop_request_while_saving_state() {
+async fn cloud_stop_polls_after_server_wait_expires_while_saving_state() {
     let (backend, server) = serve(vec![
-        ("GET", 200, response(false, "saving_state")),
+        ("POST", 200, response(false, "saving_state")),
         ("GET", 200, response(false, "stopped")),
     ])
     .await;
@@ -175,7 +178,6 @@ async fn cloud_stop_waits_without_stop_request_while_saving_state() {
 #[tokio::test]
 async fn cloud_stop_reports_recovery_decision_required() {
     let (backend, server) = serve(vec![
-        ("GET", 200, response(false, "running")),
         ("POST", 200, response(false, "stopping")),
         ("GET", 200, response(false, "recovery_decision_required")),
     ])
@@ -205,7 +207,6 @@ async fn cloud_stop_reports_recovery_decision_required() {
 #[tokio::test]
 async fn cloud_stop_reports_unrecognized_status() {
     let (backend, server) = serve(vec![
-        ("GET", 200, response(false, "running")),
         ("POST", 200, response(false, "stopping")),
         ("GET", 200, response(false, "not_a_real_status")),
     ])
@@ -233,30 +234,63 @@ async fn cloud_stop_reports_unrecognized_status() {
 }
 
 #[tokio::test]
-async fn cloud_stop_does_not_hide_missing_targets_or_failed_requests() {
-    for missing_before_stop in [false, true] {
-        let mut script = vec![];
-        if !missing_before_stop {
-            script.push(("GET", 200, response(true, "running")));
-        }
-        script.push((
-            if missing_before_stop { "GET" } else { "POST" },
-            404,
-            json!({"error":{"code":"sandbox_not_found","message":"missing"}}),
-        ));
-        let (backend, server) = serve(script).await;
+async fn cloud_stop_finishes_in_one_request_for_terminal_status() {
+    for status in ["stopped", "failed"] {
+        let (backend, server) = serve(vec![("POST", 200, response(false, status))]).await;
+        backend.as_cloud().unwrap().stop_complete(ID).await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cloud_request_stop_does_not_wait_for_completion() {
+    let (backend, server) = serve(vec![("POST plain", 200, response(false, "stopping"))]).await;
+    let cloud = serde_json::from_value(response(false, "running")).unwrap();
+    Sandbox::from_cloud(backend, cloud, SandboxConfig::default())
+        .request_stop()
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cloud_stop_retries_without_wait_only_on_bad_request() {
+    let (backend, server) = serve(vec![
+        (
+            "POST",
+            400,
+            json!({"error":{"code":"invalid_request","message":"unknown wait_for"}}),
+        ),
+        ("POST plain", 200, response(false, "stopping")),
+        ("GET", 200, response(false, "stopped")),
+    ])
+    .await;
+    backend.as_cloud().unwrap().stop_complete(ID).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cloud_stop_does_not_hide_missing_targets_or_superseded_runs() {
+    for (status, code) in [(404, "sandbox_not_found"), (409, "run_superseded")] {
+        let (backend, server) = serve(vec![(
+            "POST",
+            status,
+            json!({"error":{"code":code,"message":"stop rejected"}}),
+        )])
+        .await;
         let cloud = serde_json::from_value(response(true, "running")).unwrap();
-        let result = Sandbox::from_cloud(backend, cloud, SandboxConfig::default())
+        let error = Sandbox::from_cloud(backend, cloud, SandboxConfig::default())
             .stop_with_timeout(Duration::from_secs(3))
-            .await;
-        assert!(
-            matches!(result, Err(MicrosandboxError::SandboxNotFound(_))),
-            "{result:?}"
-        );
-        tokio::time::timeout(Duration::from_secs(1), server)
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap_err();
+        match status {
+            404 => assert!(matches!(error, MicrosandboxError::SandboxNotFound(_))),
+            _ => assert!(matches!(
+                error,
+                MicrosandboxError::CloudHttp { status: 409, .. }
+            )),
+        }
+        server.await.unwrap();
     }
 }
 

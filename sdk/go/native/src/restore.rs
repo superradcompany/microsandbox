@@ -46,6 +46,7 @@ pub(super) struct RestoreOptions {
     disable_network: bool,
     security_profile: Option<String>,
     guest_clock: Option<microsandbox::sandbox::GuestClockPolicy>,
+    ephemeral: Option<bool>,
     max_duration_secs: Option<u64>,
     idle_timeout_secs: Option<u64>,
     pub(super) creation_progress: Option<u64>,
@@ -117,6 +118,9 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     let mut builder = Sandbox::ctx(context.as_ref())
         .restore_ref(reference)
         .name(name);
+    if let Some(ephemeral) = opts.ephemeral {
+        builder = builder.ephemeral(ephemeral);
+    }
     if let Some(cpus) = opts.cpus {
         builder = builder.cpus(cpus);
     }
@@ -423,12 +427,13 @@ mod tests {
             "snapshot": "baseline", "cpus": 2, "memory_mib": 512,
             "network_policy": {"default_egress": "deny", "default_ingress": "deny", "rules": []},
             "max_connections": 0, "disable_network": true, "security_profile": "default",
-            "max_duration_secs": 0, "idle_timeout_secs": 0
+            "ephemeral": true, "max_duration_secs": 0, "idle_timeout_secs": 0
         }))
         .unwrap();
         assert_eq!(options.cpus, Some(2));
         assert_eq!(options.memory_mib, Some(512));
         assert_eq!(options.max_tcp_connections, Some(0));
+        assert_eq!(options.ephemeral, Some(true));
         assert_eq!(options.max_duration_secs, Some(0));
         assert_eq!(options.idle_timeout_secs, Some(0));
         assert!(builder("destination".into(), &options).is_ok());

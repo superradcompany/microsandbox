@@ -536,6 +536,7 @@ async fn dispatch(id: u64, request: Request, pending: &PendingObjects) -> Result
             "entrypoint",
             "cmd",
             "env",
+            "ephemeral",
             "dns_rebind_protection"
         ])),
         Request::InspectGroup => {

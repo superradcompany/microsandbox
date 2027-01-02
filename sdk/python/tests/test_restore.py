@@ -47,6 +47,22 @@ async def test_legacy_cow_memory_alias_warns(tmp_path, method, options):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["restore", "restore_with_progress"])
+@pytest.mark.parametrize("ephemeral", [True, False])
+async def test_ephemeral_restore_option(tmp_path, method, ephemeral):
+    with pytest.raises(TypeError):
+        getattr(Sandbox, method)("saved", name="restore-validation", ephemeral="yes")
+    with pytest.raises(FileNotFoundError):
+        result = getattr(Sandbox, method)(
+            tmp_path / "missing", name="restore-validation", ephemeral=ephemeral,
+        )
+        if method == "restore":
+            await result
+        else:
+            await result.result()
+
+
+@pytest.mark.asyncio
 @pytest.mark.filterwarnings("error::DeprecationWarning")
 async def test_restore_missing_artifact_does_not_boot(tmp_path):
     with pytest.raises(FileNotFoundError):

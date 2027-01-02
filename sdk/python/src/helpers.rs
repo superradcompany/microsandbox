@@ -371,6 +371,7 @@ pub(crate) fn restore_builder_from_reference(
             "security",
             "max_duration",
             "idle_timeout",
+            "ephemeral",
             "guest_clock",
             "cow_memory",
             "forked",
@@ -551,6 +552,9 @@ pub(crate) fn restore_builder_from_reference(
     }
     if let Some(duration) = lifetime_duration(kwargs, "idle_timeout")? {
         builder = builder.idle_timeout(duration);
+    }
+    if let Some(ephemeral) = extract_opt::<bool>(kwargs, "ephemeral")? {
+        builder = builder.ephemeral(ephemeral);
     }
     if let Some(policy) = extract_opt::<String>(kwargs, "guest_clock")? {
         builder = builder.guest_clock(match policy.as_str() {

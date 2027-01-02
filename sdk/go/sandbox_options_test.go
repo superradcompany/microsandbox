@@ -12,6 +12,18 @@ import (
 	"time"
 )
 
+func TestRestoreEphemeralWireOption(t *testing.T) {
+	if _, exists := marshalRestoreOptions(t, "saved")["ephemeral"]; exists {
+		t.Fatal("default restore should omit ephemeral")
+	}
+	for _, value := range []bool{false, true} {
+		payload := marshalRestoreOptions(t, "saved", WithRestoreEphemeral(value))
+		if payload["ephemeral"] != value {
+			t.Fatalf("ephemeral = %v, want %v", payload["ephemeral"], value)
+		}
+	}
+}
+
 // The largest whole-second duration fits on the wire even though adding a second would overflow.
 func TestLifecycleLimitWirePrecision(t *testing.T) {
 	limit := time.Duration(math.MaxInt64).Truncate(time.Second)
@@ -75,9 +87,13 @@ func mustField(t *testing.T, m map[string]any, key string) any {
 	return v
 }
 
-func marshalRestoreOptions[T SnapshotSeed](t *testing.T, snapshot T) map[string]any {
+func marshalRestoreOptions[T SnapshotSeed](t *testing.T, snapshot T, options ...RestoreOption) map[string]any {
 	t.Helper()
-	raw, err := json.Marshal(buildFFIRestoreOptions(snapshot, RestoreConfig{}))
+	var config RestoreConfig
+	for _, option := range options {
+		option(&config)
+	}
+	raw, err := json.Marshal(buildFFIRestoreOptions(snapshot, config))
 	if err != nil {
 		t.Fatal(err)
 	}

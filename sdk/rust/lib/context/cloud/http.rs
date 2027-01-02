@@ -15,7 +15,7 @@ use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use super::{RemoteContext, sandbox::CloudCreateBody, volume::CloudVolume};
+use super::{RemoteContext, agent::AgentTicket, sandbox::CloudCreateBody, volume::CloudVolume};
 use crate::context::sandbox::LogStream;
 use crate::error::{Operation, UnsupportedReason};
 use crate::logs::{LogCursor, LogEntry, LogOptions, LogSource, LogStreamOptions, LogStreamStart};
@@ -31,7 +31,9 @@ use microsandbox_types::{
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Server-held readiness budget requested for lifecycle start calls.
+const REQUEST_AGENT_TICKET: &str = "x-msb-request-agent-ticket";
+
+/// Server-held wait budget for create, start and stop.
 const CLOUD_READY_WAIT_TIMEOUT_SECS: u64 = 90;
 
 /// Network headroom beyond the server wait so the JSON response can arrive
@@ -44,6 +46,13 @@ const CLOUD_RESTART_HTTP_ALLOWANCE: Duration = Duration::from_secs(4 * 60);
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Keep transient response credentials out of the public, serializable sandbox record.
+#[derive(Debug)]
+pub(super) struct CloudLaunch {
+    pub(super) sandbox: CloudCreateSandboxResponse,
+    pub(super) ticket: Option<AgentTicket>,
+}
 
 #[derive(Debug, Deserialize)]
 struct CloudLogPayload {
@@ -141,11 +150,11 @@ impl RemoteContext {
     /// — mirrors the cloud API's create-and-start shorthand. The SDK also requests
     /// the opt-in server-side readiness barrier so a successful high-level
     /// create has the same immediately-usable contract as the local backend.
-    pub(in crate::context) async fn create_sandbox(
+    pub(super) async fn create_sandbox(
         &self,
         req: &CloudCreateBody,
         start: bool,
-    ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+    ) -> MicrosandboxResult<CloudLaunch> {
         let url = format!("{}/v1/sandboxes", self.inner.url);
         let mut request = self.request(Method::POST, &url).json(req);
         if start {
@@ -156,11 +165,33 @@ impl RemoteContext {
             };
             request = request.query(&query).timeout(CLOUD_READY_HTTP_TIMEOUT);
         }
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| cloud_io_error("POST /v1/sandboxes", e))?;
-        decode_json(resp, "POST /v1/sandboxes").await
+        Self::send_launch(request, "POST /v1/sandboxes", start).await
+    }
+
+    async fn send_launch(
+        mut request: RequestBuilder,
+        op: &str,
+        wait_for_running: bool,
+    ) -> MicrosandboxResult<CloudLaunch> {
+        if wait_for_running {
+            request = request.header(REQUEST_AGENT_TICKET, "1");
+        }
+        let response = request.send().await.map_err(|e| cloud_io_error(op, e))?;
+        Self::decode_launch(response, op, wait_for_running).await
+    }
+
+    async fn decode_launch(
+        mut response: Response,
+        op: &str,
+        requested_ticket: bool,
+    ) -> MicrosandboxResult<CloudLaunch> {
+        let ticket = if requested_ticket {
+            AgentTicket::from_response(&mut response)
+        } else {
+            None
+        };
+        let sandbox = decode_json(response, op).await?;
+        Ok(CloudLaunch { sandbox, ticket })
     }
 
     /// `GET /v1/sandboxes` — paginated.
@@ -220,31 +251,24 @@ impl RemoteContext {
         &self,
         name: &str,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+        Ok(self.start_sandbox_by_name(name).await?.sandbox)
+    }
+
+    pub(super) async fn start_sandbox_by_name(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<CloudLaunch> {
         let path = format!("/v1/sandboxes/by-name/{}/start", urlencoding(name));
-        let url = format!("{}{path}", self.inner.url);
-        let op = format!("POST {path}");
-        let query = CloudSandboxWaitQuery {
-            start: None,
-            wait_for: "running",
-            wait_timeout: CLOUD_READY_WAIT_TIMEOUT_SECS,
-        };
-        let resp = self
-            .request(Method::POST, &url)
-            .json(&serde_json::json!({}))
-            .query(&query)
-            .timeout(CLOUD_READY_HTTP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| cloud_io_error(&op, e))?;
-        decode_json(resp, &op).await
+        self.start_at_path(&path).await
     }
 
     /// `POST /v1/sandboxes/:id/start`, waiting for readiness.
-    pub(in crate::context) async fn start_sandbox_by_id(
-        &self,
-        id: &str,
-    ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+    pub(super) async fn start_sandbox_by_id(&self, id: &str) -> MicrosandboxResult<CloudLaunch> {
         let path = format!("/v1/sandboxes/{}/start", urlencoding(id));
+        self.start_at_path(&path).await
+    }
+
+    async fn start_at_path(&self, path: &str) -> MicrosandboxResult<CloudLaunch> {
         let url = format!("{}{path}", self.inner.url);
         let op = format!("POST {path}");
         let query = CloudSandboxWaitQuery {
@@ -252,24 +276,22 @@ impl RemoteContext {
             wait_for: "running",
             wait_timeout: CLOUD_READY_WAIT_TIMEOUT_SECS,
         };
-        let resp = self
+        let request = self
             .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .query(&query)
-            .timeout(CLOUD_READY_HTTP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| cloud_io_error(&op, e))?;
-        decode_json(resp, &op).await
+            .timeout(CLOUD_READY_HTTP_TIMEOUT);
+        Self::send_launch(request, &op, true).await
     }
 
     /// `POST /v1/sandboxes/:id/restart`.
-    pub(in crate::context) async fn restart_sandbox_by_id(
+    pub(super) async fn restart_sandbox_by_id(
         &self,
         id: &str,
         force: bool,
         timeout_secs: u64,
-    ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+    ) -> MicrosandboxResult<CloudLaunch> {
+        self.clear_agent_ticket(id);
         let url = format!(
             "{}/v1/sandboxes/{}/restart",
             self.inner.url,
@@ -285,12 +307,13 @@ impl RemoteContext {
             .request(Method::POST, &url)
             .json(&serde_json::json!({}))
             .query(&query)
+            .header(REQUEST_AGENT_TICKET, "1")
             .timeout(http_timeout)
             .send()
             .await
             .map_err(|e| cloud_io_error("POST /v1/sandboxes/:id/restart", e))?;
         if resp.status() != StatusCode::NOT_FOUND {
-            return decode_json(resp, "POST /v1/sandboxes/:id/restart").await;
+            return Self::decode_launch(resp, "POST /v1/sandboxes/:id/restart", true).await;
         }
 
         // A missing sandbox carries an error code; a bare 404 is an API
@@ -349,6 +372,9 @@ impl RemoteContext {
 
     /// `POST /v1/sandboxes/by-name/:name/stop`.
     pub async fn stop_sandbox(&self, name: &str) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+        if let Some(bound) = self.agent_identity_for_name(name) {
+            bound.set_ticket(None);
+        }
         let path = format!("/v1/sandboxes/by-name/{}/stop", urlencoding(name));
         let url = format!("{}{path}", self.inner.url);
         let op = format!("POST {path}");
@@ -365,16 +391,37 @@ impl RemoteContext {
     pub(in crate::context) async fn stop_sandbox_by_id(
         &self,
         id: &str,
+        wait: bool,
     ) -> MicrosandboxResult<CloudCreateSandboxResponse> {
+        self.clear_agent_ticket(id);
         let path = format!("/v1/sandboxes/{}/stop", urlencoding(id));
         let url = format!("{}{path}", self.inner.url);
         let op = format!("POST {path}");
-        let resp = self
-            .request(Method::POST, &url)
-            .json(&serde_json::json!({}))
-            .send()
-            .await
-            .map_err(|e| cloud_io_error(&op, e))?;
+        let request = || {
+            self.request(Method::POST, &url)
+                .json(&serde_json::json!({}))
+        };
+
+        if wait {
+            let query = CloudSandboxWaitQuery {
+                start: None,
+                wait_for: "stopped",
+                wait_timeout: CLOUD_READY_WAIT_TIMEOUT_SECS,
+            };
+            let resp = request()
+                .query(&query)
+                .timeout(CLOUD_READY_HTTP_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| cloud_io_error(&op, e))?;
+            // Older providers may reject the wait query. Never retry a conflict
+            // or an ambiguous transport failure against a potentially newer run.
+            if resp.status() != StatusCode::BAD_REQUEST {
+                return decode_json(resp, &op).await;
+            }
+        }
+
+        let resp = request().send().await.map_err(|e| cloud_io_error(&op, e))?;
         decode_json(resp, &op).await
     }
 
@@ -1163,7 +1210,10 @@ mod tests {
                     3 => backend.destroy_sandbox("team agent/one").await.unwrap_err(),
                     4 => backend.get_sandbox_by_id("sandbox-id").await.unwrap_err(),
                     5 => backend.start_sandbox_by_id("sandbox-id").await.unwrap_err(),
-                    6 => backend.stop_sandbox_by_id("sandbox-id").await.unwrap_err(),
+                    6 => backend
+                        .stop_sandbox_by_id("sandbox-id", false)
+                        .await
+                        .unwrap_err(),
                     _ => backend
                         .destroy_sandbox_by_id("sandbox-id")
                         .await

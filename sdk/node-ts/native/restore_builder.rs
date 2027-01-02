@@ -339,6 +339,13 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
+    /// Remove the restored sandbox when it stops. Defaults to false.
+    #[napi]
+    pub fn ephemeral(&mut self, ephemeral: bool) -> Result<&Self> {
+        self.inner = Some(self.take_inner()?.ephemeral(ephemeral));
+        Ok(self)
+    }
+
     /// Apply the destination host's maximum runtime in seconds; zero expires immediately.
     #[napi(js_name = "maxDurationSeconds")]
     pub fn max_duration(&mut self, secs: f64) -> Result<&Self> {

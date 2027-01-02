@@ -83,11 +83,11 @@ mod tests {
             .unwrap();
         assert!(context.agent_identity.is_none());
         assert_eq!(
-            a.as_cloud().unwrap().agent_identity.as_ref().unwrap().1,
+            a.as_cloud().unwrap().agent_identity.as_ref().unwrap().id,
             "identity-a"
         );
         assert_eq!(
-            b.as_cloud().unwrap().agent_identity.as_ref().unwrap().1,
+            b.as_cloud().unwrap().agent_identity.as_ref().unwrap().id,
             "identity-b"
         );
         assert!(Arc::ptr_eq(
@@ -113,9 +113,8 @@ mod tests {
             .unwrap()
             .with_selection_metadata(ContextSelectionSource::Profile, Some("original".into()));
         let retained = source.clone_shared();
-        let mut bound = source.clone();
-        bound.agent_identity = Some(("task".into(), "old-id".into()));
-        let builder = bound.to_builder();
+        let bound = source.with_agent_identity("task", "old-id").unwrap();
+        let builder = bound.as_cloud().unwrap().to_builder();
         // Neither profile/config changes nor a resource identity binding may leak into derivation.
         std::fs::write(&user, "invalid").unwrap();
         std::fs::write(&managed, "invalid").unwrap();

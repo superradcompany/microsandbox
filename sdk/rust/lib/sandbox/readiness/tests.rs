@@ -598,12 +598,6 @@ async fn config_returns_fresh_typed_remote_observations_without_preparation() {
 async fn remote_stop_waits_through_checkpoint_save() {
     let (context, server) = provider(vec![
         (
-            "GET",
-            "/v1/sandboxes/original",
-            200,
-            sandbox("original", "running"),
-        ),
-        (
             "POST",
             "/v1/sandboxes/original/stop",
             200,
@@ -640,12 +634,12 @@ async fn remote_stop_waits_through_checkpoint_save() {
 }
 
 #[tokio::test]
-async fn remote_stop_observes_in_progress_shutdown_without_resubmitting_stop() {
+async fn remote_stop_polls_in_progress_shutdown_without_resubmitting_stop() {
     for status in ["stopping", "saving_state"] {
         let (context, server) = provider(vec![
             (
-                "GET",
-                "/v1/sandboxes/original",
+                "POST",
+                "/v1/sandboxes/original/stop",
                 200,
                 sandbox("original", status),
             ),
@@ -671,8 +665,8 @@ async fn remote_stop_observes_in_progress_shutdown_without_resubmitting_stop() {
 async fn remote_save_failure_propagates_without_inventing_completion() {
     let (context, server) = provider(vec![
         (
-            "GET",
-            "/v1/sandboxes/original",
+            "POST",
+            "/v1/sandboxes/original/stop",
             200,
             sandbox("original", "saving_state"),
         ),

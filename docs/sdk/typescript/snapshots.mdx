@@ -1597,6 +1597,14 @@ security(profile: "default" | "restricted"): this
 
 Guest security profile. Disk boot only, including an explicit default profile.
 
+#### <span className="msb-recv">restore.</span><span className="msb-hn">ephemeral()</span>
+
+```typescript
+ephemeral(ephemeral: boolean): this
+```
+
+Set to `true` to remove the restored sandbox when it stops. Defaults to `false`. The source snapshot is unchanged.
+
 #### <span className="msb-recv">restore.</span><span className="msb-hn">maxDurationSeconds()</span>
 
 ```typescript
