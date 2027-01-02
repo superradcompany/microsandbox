@@ -8,7 +8,7 @@
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Strip ANSI escape sequences (CSI, OSC, two-byte C1).
+/// Strip ANSI escape sequences (CSI, OSC, charset selection, two-byte C1).
 ///
 /// Hand-rolled state machine. Avoids pulling the `regex` crate just
 /// for one fixed pattern. Handles:
@@ -16,6 +16,8 @@
 /// - `\x1b[…<final>` — CSI (SGR colors, cursor moves). Final byte is
 ///   in `0x40..=0x7e`.
 /// - `\x1b]…\x07` and `\x1b]…\x1b\\` — OSC (terminated by BEL or ST).
+/// - `\x1b<I…><F>` with intermediate bytes I in `0x20..=0x2f` — charset
+///   selection and similar. `tput sgr0` emits `\x1b(B` on xterm.
 /// - `\x1b<X>` for X in `0x40..=0x5f` — two-byte C1 controls.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -43,6 +45,10 @@ pub fn strip_ansi(input: &str) -> String {
                         break;
                     }
                 }
+            }
+            Some('\x20'..='\x2f') => {
+                while chars.next_if(|c| matches!(c, '\x20'..='\x2f')).is_some() {}
+                chars.next_if(|c| matches!(c, '\x30'..='\x7e'));
             }
             Some(_) => {}
             None => break,
@@ -117,6 +123,15 @@ mod tests {
     fn strip_ansi_removes_color_and_cursor() {
         let s = "\x1b[31merror\x1b[0m\x1b[2J\x1b[H text";
         assert_eq!(strip_ansi(s), "error text");
+    }
+
+    #[test]
+    fn strip_ansi_removes_charset_selection() {
+        // What `tput bold; printf error; tput sgr0` writes with TERM=xterm.
+        assert_eq!(strip_ansi("\x1b[1merror\x1b(B\x1b[m text"), "error text");
+        assert_eq!(strip_ansi("a\x1b)0b\x1b#8c\x1b $Bd"), "abcd");
+        // A cut-off sequence must not swallow the line break after it.
+        assert_eq!(strip_ansi("a\x1b(\nb\x1b("), "a\nb");
     }
 
     #[test]
