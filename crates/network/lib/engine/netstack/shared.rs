@@ -18,6 +18,7 @@ use microsandbox_types::HttpConfig;
 use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
+use tokio::sync::watch::{self, Receiver, Sender};
 
 use crate::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{
@@ -112,6 +113,9 @@ pub struct SharedState {
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
+
+    /// Host network routing generation; advanced when the host route changes.
+    host_network_changes: Sender<u64>,
 }
 
 /// Builder for [`SharedState`].
@@ -469,6 +473,24 @@ impl SharedState {
     pub fn rx_bytes(&self) -> u64 {
         self.metrics.rx_bytes.load(Ordering::Relaxed)
     }
+
+    /// Current host network routing generation.
+    pub(crate) fn host_network_generation(&self) -> u64 {
+        *self.host_network_changes.borrow()
+    }
+
+    /// Subscribe to host network routing generation changes.
+    pub(crate) fn subscribe_host_network_changes(&self) -> Receiver<u64> {
+        self.host_network_changes.subscribe()
+    }
+
+    /// Advance the host network routing generation and wake the poll loop.
+    pub(crate) fn notify_host_network_changed(&self) {
+        self.host_network_changes.send_modify(|generation| {
+            *generation += 1;
+        });
+        self.proxy_wake.wake();
+    }
 }
 
 impl SharedStateBuilder {
@@ -504,6 +526,7 @@ impl SharedStateBuilder {
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
             tcp_nagle: self.tcp_nagle,
+            host_network_changes: watch::channel(0).0,
         }
     }
 }
@@ -520,6 +543,21 @@ impl Default for NetworkMetrics {
     }
 }
 
+/// Wait until the host network generation differs from `start_generation`.
+///
+/// Returns immediately if the current generation already differs, and returns
+/// when the sender closes.
+pub(crate) async fn wait_for_host_network_change(
+    receiver: &mut Receiver<u64>,
+    start_generation: u64,
+) {
+    if *receiver.borrow_and_update() != start_generation {
+        return;
+    }
+
+    let _ = receiver.changed().await;
+}
+
 fn normalize_hostname(domain: &str) -> String {
     strip_fqdn_dot(domain)
         .unwrap_or(domain)
@@ -532,6 +570,9 @@ fn normalize_hostname(domain: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::spawn;
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -665,6 +706,37 @@ mod tests {
         state.clear_resolved_hostname("fonts.example", ResolvedHostnameFamily::Ipv4);
         assert!(!state.any_resolved_hostname(first, |h| h == "fonts.example"));
         assert!(!state.any_resolved_hostname(second, |h| h == "fonts.example"));
+    }
+
+    #[tokio::test]
+    async fn host_network_generation_advances_and_wakes_waiter() {
+        let state = SharedState::new(4);
+        assert_eq!(state.host_network_generation(), 0);
+        let mut rx = state.subscribe_host_network_changes();
+        let mut waiter = spawn(async move {
+            wait_for_host_network_change(&mut rx, 0).await;
+        });
+        let pending = timeout(Duration::from_millis(50), &mut waiter).await;
+        assert!(
+            pending.is_err(),
+            "waiter should stay pending until notified"
+        );
+        state.notify_host_network_changed();
+        waiter.await.unwrap();
+        assert_eq!(state.host_network_generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_waiter_returns_immediately() {
+        let state = SharedState::new(4);
+        state.notify_host_network_changed();
+        let mut rx = state.subscribe_host_network_changes();
+        let result = timeout(
+            Duration::from_millis(50),
+            wait_for_host_network_change(&mut rx, 0),
+        )
+        .await;
+        assert!(result.is_ok());
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
 use crate::engine::tls::state::TlsState;
-use crate::netstack::shared::SharedState;
+use crate::netstack::shared::{SharedState, wait_for_host_network_change};
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::{SecretViolationAction, SecretsConfig};
@@ -94,6 +94,7 @@ pub(crate) struct TcpProxy {
     proxy_connect: Arc<ProxyConnectState>,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
     dns_forwarder: DnsForwarderHandle,
+    network_generation: u64,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -166,6 +167,7 @@ impl TcpProxy {
         outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
         dns_forwarder: DnsForwarderHandle,
     ) -> Self {
+        let network_generation = shared.host_network_generation();
         Self {
             upstream,
             guest_dst,
@@ -180,21 +182,48 @@ impl TcpProxy {
             proxy_connect,
             outbound_proxy,
             dns_forwarder,
+            network_generation,
         }
+    }
+
+    /// Associate this proxy with the host network generation it was created for.
+    pub(crate) fn with_network_generation(mut self, generation: u64) -> Self {
+        self.network_generation = generation;
+        self
     }
 
     /// Run the TCP proxy task to completion.
     pub(crate) async fn run(self) {
         let guest_dst = self.guest_dst;
         let connect_dst = self.connect_target.primary();
+        let generation = self.network_generation;
+        let proxy_connect = self.proxy_connect.clone();
+        let shared = self.shared.clone();
+        let mut receiver = shared.subscribe_host_network_changes();
+        let inner = self.try_run();
+        tokio::pin!(inner);
 
-        if let Err(error) = self.try_run().await {
-            tracing::debug!(
-                dst = %connect_dst,
-                %guest_dst,
-                %error,
-                "TCP proxy task ended",
-            );
+        tokio::select! {
+            biased;
+            _ = wait_for_host_network_change(&mut receiver, generation) => {
+                proxy_connect.mark_upstream_connect_failed();
+                shared.proxy_wake.wake();
+                tracing::debug!(
+                    dst = %connect_dst,
+                    %guest_dst,
+                    "TCP proxy cancelled after host network change",
+                );
+            }
+            result = inner.as_mut() => {
+                if let Err(error) = result {
+                    tracing::debug!(
+                        dst = %connect_dst,
+                        %guest_dst,
+                        %error,
+                        "TCP proxy task ended",
+                    );
+                }
+            }
         }
     }
 
@@ -214,6 +243,7 @@ impl TcpProxy {
             proxy_connect,
             outbound_proxy,
             dns_forwarder,
+            network_generation: _,
         } = self;
 
         // Mirror the SYN-time policy walk so only flows that actually reached a
@@ -740,6 +770,7 @@ pub fn spawn_tcp_proxy(
     // This public low-level helper has no DNS configuration. Preserve its
     // existing behavior; the network engine supplies its actual forwarder.
     let (_sender, dns_forwarder) = tokio::sync::watch::channel(None);
+    let network_generation = shared.host_network_generation();
     let proxy = TcpProxy::new(
         None,
         guest_dst,
@@ -754,7 +785,8 @@ pub fn spawn_tcp_proxy(
         proxy_connect,
         outbound_proxy,
         dns_forwarder,
-    );
+    )
+    .with_network_generation(network_generation);
 
     handle.spawn(proxy.run());
 }
@@ -1503,6 +1535,10 @@ pub(crate) async fn peek_for_sni(
 
 #[cfg(test)]
 mod tests {
+    use tokio::spawn;
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+
     use super::*;
 
     /// Synthetic TLS ClientHello carrying SNI `example.com`. Bytes
@@ -1555,8 +1591,6 @@ mod tests {
 
     #[tokio::test]
     async fn connect_upstream_dials_target_directly_without_outbound_proxy() {
-        use tokio::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
@@ -3739,8 +3773,6 @@ mod tests {
 
     #[tokio::test]
     async fn server_first_http_like_binary_first_flight_is_forwarded() {
-        use tokio::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -4129,5 +4161,98 @@ mod tests {
         })
         .await
         .expect("proxy and server tasks did not finish after reply drain");
+    }
+
+    #[tokio::test]
+    async fn host_network_change_cancels_established_tcp_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let shared = Arc::new(SharedState::new(4));
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let proxy_connect = Arc::new(ProxyConnectState::new());
+        let task = spawn(
+            TcpProxy::new(
+                None,
+                dst,
+                UpstreamTcpTarget::direct(dst),
+                from_rx,
+                to_tx,
+                shared.clone(),
+                Arc::new(NetworkPolicy::allow_all()),
+                Arc::new(SecretsConfig::default()),
+                None,
+                false,
+                proxy_connect.clone(),
+                None,
+                watch::channel(None).1,
+            )
+            .with_network_generation(0)
+            .run(),
+        );
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        shared.notify_host_network_changed();
+        timeout(Duration::from_millis(100), task)
+            .await
+            .expect("proxy should cancel promptly")
+            .unwrap();
+        assert_eq!(
+            proxy_connect.status(),
+            ProxyConnectStatus::UpstreamConnectFailed
+        );
+        assert!(to_rx.recv().await.is_none(), "guest channel must close");
+        let mut buf = [0u8; 1];
+        let read = timeout(Duration::from_millis(100), accepted.read(&mut buf))
+            .await
+            .expect("host socket should close promptly")
+            .unwrap();
+        assert_eq!(read, 0, "host socket should reach EOF");
+        drop(from_tx);
+    }
+
+    #[tokio::test]
+    async fn stale_tcp_proxy_does_not_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let shared = Arc::new(SharedState::new(4));
+        shared.notify_host_network_changed(); // generation 1
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let proxy_connect = Arc::new(ProxyConnectState::new());
+        let task = spawn(
+            TcpProxy::new(
+                None,
+                dst,
+                UpstreamTcpTarget::direct(dst),
+                from_rx,
+                to_tx,
+                shared.clone(),
+                Arc::new(NetworkPolicy::allow_all()),
+                Arc::new(SecretsConfig::default()),
+                None,
+                false,
+                proxy_connect.clone(),
+                None,
+                watch::channel(None).1,
+            )
+            .with_network_generation(0)
+            .run(),
+        );
+        timeout(Duration::from_millis(100), task)
+            .await
+            .expect("stale proxy should cancel immediately")
+            .unwrap();
+        assert_eq!(
+            proxy_connect.status(),
+            ProxyConnectStatus::UpstreamConnectFailed
+        );
+        assert!(to_rx.recv().await.is_none(), "guest channel must close");
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "stale proxy must not dial upstream"
+        );
+        drop(from_tx);
     }
 }

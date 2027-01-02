@@ -47,6 +47,8 @@ use crate::udp::fragments::{
 };
 use crate::udp::relay::UdpRelay;
 
+#[cfg(not(test))]
+use super::host_route_monitor;
 use super::{device::SmoltcpDevice, shared::SharedState};
 
 //--------------------------------------------------------------------------------------------------
@@ -250,6 +252,9 @@ pub fn smoltcp_poll_loop(
     secrets: SecretsHandle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
 ) {
+    #[cfg(not(test))]
+    host_route_monitor::spawn_host_route_monitor(Arc::downgrade(&shared), &tokio_handle);
+
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
     let mut sockets = SocketSet::new(vec![]);
@@ -498,7 +503,13 @@ pub fn smoltcp_poll_loop(
                     // including when both packets arrive in the same batch.
                     conn_tracker.cleanup_closed(&mut sockets);
                     if !conn_tracker.has_socket_for(&src, &dst) {
-                        conn_tracker.create_tcp_socket(src, dst, &mut sockets, accept_mode);
+                        conn_tracker.create_tcp_socket_with_generation(
+                            src,
+                            dst,
+                            &mut sockets,
+                            accept_mode,
+                            shared.host_network_generation(),
+                        );
                         shared.set_outbound_tcp_rejected(conn_tracker.rejected_connections());
                     }
 
@@ -614,6 +625,7 @@ pub fn smoltcp_poll_loop(
         // Relay proxy data INTO smoltcp sockets first, then a single egress
         // pass flushes everything. This eliminates the former "Phase 2b"
         // double-egress pattern.
+        conn_tracker.reset_stale_connections(&mut sockets, shared.host_network_generation());
         conn_tracker.relay_data(&mut sockets);
         dns_interceptor.process(&mut sockets);
 
@@ -663,7 +675,8 @@ pub fn smoltcp_poll_loop(
                     conn.proxy_connect,
                     connection_outbound_proxy,
                     dns_forwarder_handle.clone(),
-                );
+                )
+                .with_network_generation(conn.network_generation);
                 tokio_handle.spawn(proxy.run());
                 continue;
             }
@@ -740,7 +753,8 @@ pub fn smoltcp_poll_loop(
                 conn.proxy_connect,
                 connection_outbound_proxy,
                 dns_forwarder_handle.clone(),
-            );
+            )
+            .with_network_generation(conn.network_generation);
             tokio_handle.spawn(proxy.run());
         }
 
@@ -1312,7 +1326,10 @@ fn classify_transport(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::process::Command;
     use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -1326,8 +1343,8 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
-    use tokio::runtime::Handle;
-    use tokio::time::timeout;
+    use tokio::runtime::{Builder, Handle};
+    use tokio::time::{sleep, timeout};
 
     use crate::HOST_ALIAS;
     use crate::dns::Nameserver;
@@ -1342,6 +1359,27 @@ mod tests {
     use super::*;
 
     const UDP_HOSTNAME: &str = "quic.example";
+
+    /// Re-run the current test in an isolated subprocess because the real poll
+    /// loop has no shutdown API. Returns `true` in the parent after the child
+    /// succeeds; the child sees `child_env` set and returns `false` to run its body.
+    fn run_in_poll_loop_child(child_env: &str, test_name: &str) -> bool {
+        if env::var_os(child_env).is_some() {
+            return false;
+        }
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(child_env, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "poll-loop child {test_name} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        true
+    }
 
     struct UdpEgressFixture {
         config: PollLoopConfig,
@@ -1640,22 +1678,10 @@ mod tests {
     #[test]
     fn strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns() {
         const CHILD_ENV: &str = "MSB_TEST_STRICT_UDP_POLL_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "poll-loop child failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns",
+        ) {
             return;
         }
 
@@ -2645,22 +2671,10 @@ mod tests {
     #[test]
     fn reset_before_guest_ack_requires_a_fresh_host_connection() {
         const CHILD_ENV: &str = "MSB_TEST_RESET_PRECONNECTED_HANDSHAKE";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::reset_before_guest_ack_requires_a_fresh_host_connection",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::reset_before_guest_ack_requires_a_fresh_host_connection",
+        ) {
             return;
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2777,26 +2791,140 @@ mod tests {
         );
     }
 
+    #[test]
+    fn host_network_change_resets_established_guest_flow() {
+        const CHILD_ENV: &str = "MSB_TEST_HOST_NETWORK_CHANGE_RESET_CHILD";
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::host_network_change_resets_established_guest_flow",
+        ) {
+            return;
+        }
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            timeout(Duration::from_secs(10), check_host_network_change_reset())
+                .await
+                .expect("host network change reset test timed out");
+        });
+    }
+
+    async fn check_host_network_change_reset() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(SharedState::new(256));
+        let loop_shared = shared.clone();
+        let handle = Handle::current();
+        thread::spawn(move || {
+            smoltcp_poll_loop(
+                loop_shared,
+                leak_poll_config(),
+                NetworkPolicy::allow_all(),
+                None,
+                DnsConfig::default(),
+                None,
+                BoundPublishedPorts::default(),
+                false,
+                None,
+                None,
+                None,
+                handle,
+                SecretsHandle::new(Default::default()),
+                None,
+            );
+        });
+        let send = |guest_port, control, seq, ack, payload: &[u8]| {
+            let mut frame = build_tcp_frame(guest_port, port, control, seq, ack, payload);
+            let guest = IpAddress::Ipv4(Ipv4Addr::from(GUEST_IP));
+            let gateway = IpAddress::Ipv4(Ipv4Addr::from(GATEWAY_IP));
+            let mut ip = Ipv4Packet::new_unchecked(&mut frame[14..34]);
+            ip.set_dst_addr(Ipv4Addr::from(GATEWAY_IP));
+            ip.fill_checksum();
+            TcpPacket::new_unchecked(&mut frame[34..]).fill_checksum(&guest, &gateway);
+            shared.tx_ring.push(frame).unwrap();
+        };
+        shared
+            .tx_ring
+            .push(build_arp_request_frame(GUEST_MAC, GUEST_IP, GATEWAY_IP))
+            .unwrap();
+        send(40000, TcpControl::Syn, 1000, None, &[]);
+        shared.tx_wake.wake();
+        let (mut upstream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("upstream dial timed out")
+            .unwrap();
+        let server_isn = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((seq, ack, syn, _, rst)) = last_tcp_reply(&shared) {
+                    assert!(!rst, "unexpected reset during handshake");
+                    if syn {
+                        assert_eq!(ack, 1001);
+                        break seq;
+                    }
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("guest handshake timed out");
+        send(
+            40000,
+            TcpControl::None,
+            1001,
+            Some(server_isn.wrapping_add(1)),
+            b"ping",
+        );
+        shared.tx_wake.wake();
+        let mut ping = [0; 4];
+        timeout(Duration::from_secs(5), upstream.read_exact(&mut ping))
+            .await
+            .expect("established flow did not reach upstream")
+            .unwrap();
+        assert_eq!(&ping, b"ping");
+
+        shared.notify_host_network_changed();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, _, _, fin, rst)) = last_tcp_reply(&shared)
+                    && rst
+                {
+                    assert!(!fin, "host network change must emit RST, not FIN");
+                    break;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("guest did not receive RST after host network change");
+
+        send(40001, TcpControl::Syn, 2000, None, &[]);
+        shared.tx_wake.wake();
+        let (_fresh, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("fresh SYN after reset was not dialed")
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, ack, syn, _, rst)) = last_tcp_reply(&shared) {
+                    assert!(!rst, "fresh SYN was unexpectedly reset");
+                    if syn && ack == 2001 {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("fresh handshake timed out");
+    }
+
     /// Run the real OS-thread loop in a subprocess because it has no shutdown API.
     #[test]
     fn stalled_drain_wakes_poll_loop_without_network_events() {
         const CHILD_ENV: &str = "MSB_TEST_STALLED_DRAIN_WAKE_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::stalled_drain_wakes_poll_loop_without_network_events",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "poll-loop child failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::stalled_drain_wakes_poll_loop_without_network_events",
+        ) {
             return;
         }
 
