@@ -224,3 +224,121 @@ fn test_write_efbig() {
     let result = sb.fuse_write(entry.inode, handle, b"x", huge_offset);
     MemFsTestSandbox::assert_errno(result, LINUX_EFBIG);
 }
+
+#[test]
+fn test_concurrent_striped_read_write_and_scratch_shrink() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let fs = Arc::new(MemFs::builder().build().unwrap());
+    fs.init(FsOptions::empty()).unwrap();
+
+    let ctx = MemFsTestSandbox::ctx();
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for tid in 0..threads {
+        let fs = Arc::clone(&fs);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let name = std::ffi::CString::new(format!("stripe_{tid}.bin")).unwrap();
+            let (entry, fh, _) = fs
+                .create(
+                    ctx,
+                    ROOT_INODE,
+                    &name,
+                    0o644,
+                    false,
+                    libc::O_RDWR as u32,
+                    0,
+                    Extensions::default(),
+                )
+                .unwrap();
+            let fh = fh.unwrap();
+
+            // Exercise both a large (>1 MiB) write (triggers scratch shrink) and small writes.
+            let big_len = 1024 * 1024 + 4096;
+            let mut big_payload = vec![0u8; big_len];
+            for (i, byte) in big_payload.iter_mut().enumerate() {
+                *byte = ((i + tid * 17) & 0xFF) as u8;
+            }
+            let mut reader = MockZeroCopyReader::new(big_payload.clone());
+            let n = fs
+                .write(
+                    ctx,
+                    entry.inode,
+                    fh,
+                    &mut reader,
+                    big_len as u32,
+                    0,
+                    None,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(n, big_len);
+
+            let tail = vec![0xABu8; 4096];
+            let mut tail_reader = MockZeroCopyReader::new(tail.clone());
+            let n2 = fs
+                .write(
+                    ctx,
+                    entry.inode,
+                    fh,
+                    &mut tail_reader,
+                    tail.len() as u32,
+                    big_len as u64,
+                    None,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(n2, tail.len());
+
+            barrier.wait();
+
+            // Read back concurrently across all threads and verify exact byte integrity.
+            let mut writer = MockZeroCopyWriter::new();
+            let r1 = fs
+                .read(
+                    ctx,
+                    entry.inode,
+                    fh,
+                    &mut writer,
+                    big_len as u32,
+                    0,
+                    None,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(r1, big_len);
+            assert_eq!(writer.into_data(), big_payload);
+
+            let mut tail_writer = MockZeroCopyWriter::new();
+            let r2 = fs
+                .read(
+                    ctx,
+                    entry.inode,
+                    fh,
+                    &mut tail_writer,
+                    tail.len() as u32,
+                    big_len as u64,
+                    None,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(r2, tail.len());
+            assert_eq!(tail_writer.into_data(), tail);
+
+            fs.release(ctx, entry.inode, 0, fh, false, false, None)
+                .unwrap();
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+}

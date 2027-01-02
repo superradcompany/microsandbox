@@ -83,8 +83,7 @@ pub(crate) fn do_lseek(
         return lseek_init(offset, whence);
     }
 
-    let handles = fs.file_handles.read().unwrap();
-    let fh = handles.get(&handle).ok_or_else(platform::ebadf)?;
+    let fh = inode::get_file_handle(fs, handle)?;
 
     let data = match &fh.node.content {
         InodeContent::RegularFile { data } => data.read().unwrap(),
@@ -139,8 +138,7 @@ pub(crate) fn do_fallocate(
         return Err(platform::eacces());
     }
 
-    let handles = fs.file_handles.read().unwrap();
-    let fh = handles.get(&handle).ok_or_else(platform::ebadf)?;
+    let fh = inode::get_file_handle(fs, handle)?;
 
     if fh.node.kind != platform::MODE_REG {
         return Err(platform::enodev());

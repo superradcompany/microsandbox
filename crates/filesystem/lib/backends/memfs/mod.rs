@@ -18,23 +18,25 @@ pub mod types;
 mod xattr_ops;
 
 use std::{
-    collections::BTreeMap,
     ffi::CStr,
     fs::File,
     io,
     sync::{
-        Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use types::{DirHandle, FileHandle, MemNode, ROOT_INODE};
+use types::{
+    DirHandle, FastHashMap, FileHandle, InodeContent, MemNode, ROOT_INODE, ShardedMap, StagingPool,
+};
 
 use crate::{
     AddDirEntry, AddDirEntryPlus, Context, DirEntry, DynFileSystem, Entry, Extensions, FsOptions,
     GetxattrReply, ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
-    backends::shared::init_binary, stat64, statvfs64,
+    backends::shared::{init_binary, platform},
+    stat64, statvfs64,
 };
 
 // Guest Linux open flag constants. MemFs interprets flags directly instead of
@@ -54,14 +56,17 @@ pub(crate) const GUEST_O_APPEND: u32 = 0x400;
 /// Implements [`DynFileSystem`] with all data stored in process memory.
 /// No host filesystem interaction occurs (except for the embedded init binary).
 pub struct MemFs {
+    /// Pinned reference to the immutable root node (skips `nodes` lookup on root ops).
+    pub(crate) root: Arc<MemNode>,
+
     /// Inode table: FUSE inode → MemNode.
-    pub(crate) nodes: RwLock<BTreeMap<u64, std::sync::Arc<MemNode>>>,
+    pub(crate) nodes: RwLock<FastHashMap<u64, Arc<MemNode>>>,
 
-    /// Open file handle table.
-    pub(crate) file_handles: RwLock<BTreeMap<u64, std::sync::Arc<FileHandle>>>,
+    /// Sharded open file handle table.
+    pub(crate) file_handles: ShardedMap<Arc<FileHandle>>,
 
-    /// Open directory handle table.
-    pub(crate) dir_handles: RwLock<BTreeMap<u64, std::sync::Arc<DirHandle>>>,
+    /// Sharded open directory handle table.
+    pub(crate) dir_handles: ShardedMap<Arc<DirHandle>>,
 
     /// Next FUSE inode number to allocate (starts at 3: 1=root, 2=init).
     pub(crate) next_inode: AtomicU64,
@@ -78,8 +83,8 @@ pub struct MemFs {
     /// Whether writeback caching is negotiated.
     pub(crate) writeback: AtomicBool,
 
-    /// Staging file for ZeroCopy I/O (memfd on Linux, tmpfile on macOS).
-    pub(crate) staging_file: Mutex<File>,
+    /// Striped staging pool for concurrent ZeroCopy I/O (memfd on Linux, tmpfile on macOS).
+    pub(crate) staging_pool: StagingPool,
 
     /// File containing the init binary bytes.
     pub(crate) init_file: File,
@@ -163,37 +168,42 @@ impl DynFileSystem for MemFs {
     }
 
     fn destroy(&self) {
-        self.file_handles.write().unwrap().clear();
-        self.dir_handles.write().unwrap().clear();
+        self.file_handles.clear();
+        self.dir_handles.clear();
         self.nodes.write().unwrap().clear();
     }
 
     fn lookup(&self, _ctx: Context, parent: u64, name: &CStr) -> io::Result<Entry> {
         crate::backends::shared::name_validation::validate_memfs_name(name)?;
 
-        if parent == ROOT_INODE && init_binary::is_init_name(name.to_bytes()) {
+        let name_bytes = name.to_bytes();
+        if parent == ROOT_INODE && init_binary::is_init_name(name_bytes) {
             return Ok(init_binary::init_entry(
                 self.cfg.entry_timeout,
                 self.cfg.attr_timeout,
             ));
         }
 
-        let parent_node = inode::get_node(self, parent)?;
-        let name_bytes = name.to_bytes();
-
-        let child_ino = match &parent_node.content {
-            types::InodeContent::Directory { children, .. } => {
-                let ch = children.read().unwrap();
-                *ch.get(name_bytes)
-                    .ok_or_else(crate::backends::shared::platform::enoent)?
-            }
-            _ => return Err(crate::backends::shared::platform::enotdir()),
+        // Resolve parent dentry and child inode under a single `nodes.read()`
+        // critical section without Arc refcount churn.
+        let nodes = self.nodes.read().unwrap();
+        let parent_node = if parent == ROOT_INODE {
+            &self.root
+        } else {
+            nodes.get(&parent).ok_or_else(platform::ebadf)?
         };
 
-        let child = inode::get_node(self, child_ino)?;
-        inode::inc_lookup(&child);
-        let entry = inode::build_entry(self, &child);
-        Ok(entry)
+        let child_ino = match &parent_node.content {
+            InodeContent::Directory { children, .. } => {
+                let ch = children.read().unwrap();
+                *ch.get(name_bytes).ok_or_else(platform::enoent)?
+            }
+            _ => return Err(platform::enotdir()),
+        };
+
+        let child = nodes.get(&child_ino).ok_or_else(platform::ebadf)?;
+        inode::inc_lookup(child);
+        Ok(inode::build_entry(self, child))
     }
 
     fn forget(&self, _ctx: Context, ino: u64, count: u64) {
@@ -204,12 +214,7 @@ impl DynFileSystem for MemFs {
     }
 
     fn batch_forget(&self, _ctx: Context, requests: Vec<(u64, u64)>) {
-        for (ino, count) in requests {
-            if ino == init_binary::INIT_INODE {
-                continue;
-            }
-            inode::forget_one(self, ino, count);
-        }
+        inode::batch_forget(self, &requests);
     }
 
     fn getattr(

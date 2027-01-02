@@ -3,7 +3,7 @@
 //! Xattrs are stored entirely in memory as raw byte key-value pairs.
 //! No internal xattrs are used — MemFs stores metadata directly.
 
-use std::{ffi::CStr, io};
+use std::{collections::BTreeMap, ffi::CStr, io};
 
 use super::{MemFs, inode};
 use crate::{
@@ -40,16 +40,17 @@ pub(crate) fn do_setxattr(
 
     let node = inode::get_node(fs, ino)?;
     let mut xattrs = node.xattrs.write().unwrap();
-    let key = name.to_bytes().to_vec();
+    let key = name.to_bytes();
 
-    if flags & XATTR_CREATE != 0 && xattrs.contains_key(&key) {
+    if flags & XATTR_CREATE != 0 && xattrs.as_ref().is_some_and(|m| m.contains_key(key)) {
         return Err(platform::eexist());
     }
-    if flags & XATTR_REPLACE != 0 && !xattrs.contains_key(&key) {
+    if flags & XATTR_REPLACE != 0 && xattrs.as_ref().is_none_or(|m| !m.contains_key(key)) {
         return Err(platform::enodata());
     }
 
-    xattrs.insert(key, value.to_vec());
+    let map = xattrs.get_or_insert_with(|| Box::new(BTreeMap::new()));
+    map.insert(key.to_vec(), value.to_vec());
     Ok(())
 }
 
@@ -69,7 +70,7 @@ pub(crate) fn do_getxattr(
     let xattrs = node.xattrs.read().unwrap();
     let key = name.to_bytes();
 
-    match xattrs.get(key) {
+    match xattrs.as_deref().and_then(|m| m.get(key)) {
         Some(value) => {
             if size == 0 {
                 Ok(GetxattrReply::Count(value.len() as u32))
@@ -100,9 +101,18 @@ pub(crate) fn do_listxattr(
     let node = inode::get_node(fs, ino)?;
     let xattrs = node.xattrs.read().unwrap();
 
-    // Build NUL-separated list of xattr names.
-    let mut buf = Vec::new();
-    for key in xattrs.keys() {
+    let Some(map) = xattrs.as_deref() else {
+        return if size == 0 {
+            Ok(ListxattrReply::Count(0))
+        } else {
+            Ok(ListxattrReply::Names(Vec::new()))
+        };
+    };
+
+    // Build NUL-separated list of xattr names with exact pre-allocation.
+    let total_len: usize = map.keys().map(|k| k.len() + 1).sum();
+    let mut buf = Vec::with_capacity(total_len);
+    for key in map.keys() {
         buf.extend_from_slice(key);
         buf.push(0);
     }
@@ -126,8 +136,14 @@ pub(crate) fn do_removexattr(fs: &MemFs, _ctx: Context, ino: u64, name: &CStr) -
     let mut xattrs = node.xattrs.write().unwrap();
     let key = name.to_bytes();
 
-    if xattrs.remove(key).is_none() {
+    let Some(map) = xattrs.as_deref_mut() else {
         return Err(platform::enodata());
+    };
+    if map.remove(key).is_none() {
+        return Err(platform::enodata());
+    }
+    if map.is_empty() {
+        *xattrs = None;
     }
 
     Ok(())

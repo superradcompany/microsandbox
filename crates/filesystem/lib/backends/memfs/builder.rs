@@ -10,7 +10,7 @@
 //! ```
 
 use std::{
-    collections::BTreeMap,
+    array,
     fs::File,
     io,
     sync::{
@@ -24,7 +24,10 @@ use microsandbox_utils::size::Bytes;
 
 use super::{
     MemFs, inode,
-    types::{CachePolicy, InodeContent, InodeMeta, MemFsConfig, MemNode, ROOT_INODE},
+    types::{
+        CachePolicy, FastHashMap, InodeContent, InodeMeta, MemFsConfig, MemNode,
+        NUM_STAGING_STRIPES, ROOT_INODE, ShardedMap, StagingPool, StagingSlot,
+    },
 };
 use crate::backends::shared::{init_binary, platform};
 
@@ -108,8 +111,6 @@ impl MemFsBuilder {
         let now = inode::current_time();
 
         let root = Arc::new(MemNode {
-            inode: ROOT_INODE,
-            kind: platform::MODE_DIR,
             lookup_refs: AtomicU64::new(u64::MAX / 2),
             meta: RwLock::new(InodeMeta {
                 uid: 0,
@@ -122,18 +123,25 @@ impl MemFsBuilder {
                 mtime: now,
                 ctime: now,
             }),
+            inode: ROOT_INODE,
+            kind: platform::MODE_DIR,
             content: InodeContent::Directory {
-                children: RwLock::new(BTreeMap::new()),
+                children: RwLock::new(FastHashMap::default()),
                 parent: AtomicU64::new(ROOT_INODE),
             },
-            xattrs: RwLock::new(BTreeMap::new()),
+            xattrs: RwLock::new(None),
         });
 
-        let mut nodes = BTreeMap::new();
-        nodes.insert(ROOT_INODE, root);
+        let mut nodes = FastHashMap::default();
+        nodes.insert(ROOT_INODE, Arc::clone(&root));
 
         let init_file = init_binary::create_init_file()?;
-        let staging_file = create_staging_file()?;
+        let mut stripes: [Mutex<Option<StagingSlot>>; NUM_STAGING_STRIPES] =
+            array::from_fn(|_| Mutex::new(None));
+        stripes[0] = Mutex::new(Some(StagingSlot {
+            file: create_staging_file()?,
+            scratch: Vec::new(),
+        }));
 
         let cfg = MemFsConfig {
             capacity: self.capacity,
@@ -145,15 +153,16 @@ impl MemFsBuilder {
         };
 
         Ok(MemFs {
+            root,
             nodes: RwLock::new(nodes),
-            file_handles: RwLock::new(BTreeMap::new()),
-            dir_handles: RwLock::new(BTreeMap::new()),
+            file_handles: ShardedMap::new(),
+            dir_handles: ShardedMap::new(),
             next_inode: AtomicU64::new(3),  // 1=root, 2=init
             next_handle: AtomicU64::new(1), // 0=init handle
             used_bytes: AtomicU64::new(0),
             inode_count: AtomicU64::new(1), // root
             writeback: AtomicBool::new(false),
-            staging_file: Mutex::new(staging_file),
+            staging_pool: StagingPool { stripes },
             init_file,
             cfg,
         })
@@ -165,7 +174,7 @@ impl MemFsBuilder {
 //--------------------------------------------------------------------------------------------------
 
 /// Create a staging file for ZeroCopy I/O data transfer.
-fn create_staging_file() -> io::Result<File> {
+pub(crate) fn create_staging_file() -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::FromRawFd;
