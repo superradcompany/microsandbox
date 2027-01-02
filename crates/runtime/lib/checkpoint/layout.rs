@@ -519,7 +519,9 @@ fn reject_advanced_legacy_storage(
             }
             if name.starts_with(".compact-")
                 || name.starts_with(".grow-")
-                || ((name.starts_with("upper-") || name.starts_with("root-"))
+                || ((name.starts_with("upper-")
+                    || name.starts_with("root-")
+                    || name.starts_with("layer_"))
                     && name.ends_with(".qcow2"))
             {
                 return Err(recovery(format!(
@@ -1326,22 +1328,23 @@ mod tests {
 
     #[test]
     fn missing_or_rewound_journal_cannot_hide_advanced_storage() {
-        for missing in [false, true] {
-            let (temporary, runtime, binding) = legacy();
-            if missing {
-                fs::remove_file(runtime.join("root-disk.json")).unwrap();
+        for filename in [
+            "upper-sealed.qcow2",
+            "layer_0123456789abcdef0123456789abcdef.qcow2",
+        ] {
+            for missing in [false, true] {
+                let (temporary, runtime, binding) = legacy();
+                if missing {
+                    fs::remove_file(runtime.join("root-disk.json")).unwrap();
+                }
+                fs::write(temporary.path().join(filename), b"advanced chain").unwrap();
+                assert!(
+                    prepare(&runtime, Some(&binding))
+                        .unwrap_err()
+                        .contains("cannot be authenticated")
+                );
+                assert!(!temporary.path().join(MARKER).exists());
             }
-            fs::write(
-                temporary.path().join("upper-sealed.qcow2"),
-                b"advanced chain",
-            )
-            .unwrap();
-            assert!(
-                prepare(&runtime, Some(&binding))
-                    .unwrap_err()
-                    .contains("cannot be authenticated")
-            );
-            assert!(!temporary.path().join(MARKER).exists());
         }
     }
 
