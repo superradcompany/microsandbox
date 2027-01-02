@@ -62,13 +62,15 @@ pub use execution::captured_nested_virt;
 pub use external_mounts::ExternalMountAuthorization;
 pub use local::LocalBranchState;
 pub use local_memory::{LocalMemory, LocalMemoryPin, LocalMemoryReservation};
-pub use memory_cache::{CachedMemory, CachedMemoryRegion, MemoryCache};
+pub use memory_cache::{CachedMemory, CachedMemoryRegion, MAX_MEMORY_OBJECT_BYTES, MemoryCache};
 pub use network::captured_gateway_mac;
 pub use owned_disk::{
     capture_stopped_owned_disk, load_runtime_owned_disk_chain, seed_runtime_owned_disk_chain,
 };
 #[cfg(feature = "runner")]
-pub(crate) use restore::{ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState};
+pub(crate) use restore::{
+    DurableMemoryRestore, ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Functions

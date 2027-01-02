@@ -126,6 +126,18 @@ pub(crate) enum SnapshotRestoreMode {
     DiskOnly,
 }
 
+/// Memory loading strategy for a full checkpoint snapshot restore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RestoreMemoryMode {
+    /// Read and verify closure objects directly into private anonymous guest RAM.
+    #[default]
+    Eager,
+    /// Copy verified RAM from the host memory cache into private anonymous guest RAM.
+    CachedCopy,
+    /// Map verified RAM from the host memory cache copy-on-write across children.
+    CopyOnWrite,
+}
+
 /// Configuration for a sandbox.
 ///
 /// The durable task description lives in [`SandboxSpec`]. This type keeps
@@ -359,9 +371,9 @@ pub struct SandboxConfig {
     pub(crate) branch_memory:
         Option<std::sync::Arc<microsandbox_runtime::checkpoint::LocalMemoryPin>>,
 
-    /// Restore captured RAM through private CoW mappings; never a cold-boot policy.
+    /// Transient memory loading policy for a full snapshot restore; never persisted.
     #[serde(skip)]
-    pub(crate) forked: bool,
+    pub(crate) restore_memory_mode: RestoreMemoryMode,
 
     /// Transient checkpoint materialization policy selected by the caller.
     #[serde(skip)]
@@ -911,8 +923,8 @@ impl SandboxConfig {
             {
                 config.branch_memory = None;
             }
-            config.forked = false;
         }
+        config.restore_memory_mode = RestoreMemoryMode::Eager;
         config.snapshot_restore_mode = SnapshotRestoreMode::Full;
         config.restore_resources = Default::default();
         config.resumed_from_full_snapshot = false;
@@ -1611,7 +1623,7 @@ impl Default for SandboxConfig {
             branch_source: None,
             #[cfg(all(feature = "local", target_os = "linux"))]
             branch_memory: None,
-            forked: false,
+            restore_memory_mode: RestoreMemoryMode::Eager,
             snapshot_restore_mode: SnapshotRestoreMode::Full,
             external_mount_policy: microsandbox_types::ExternalMountRestorePolicy::Strict,
             restore_resources: Default::default(),
@@ -2724,6 +2736,7 @@ mod tests {
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    memory_mode: None,
                     closure: PathBuf::from("/tmp/checkpoint"),
                     checkpoint_root:
                         "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

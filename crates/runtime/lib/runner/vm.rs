@@ -3062,18 +3062,13 @@ fn build_vm(
         prepared
             .seed_root_disk(&config.runtime_dir, &config.vm)
             .map_err(RuntimeError::Custom)?;
-        let cache_root = restore
-            .forked
-            .then(|| {
-                config.vm.memory_cache_dir.clone().ok_or_else(|| {
-                    RuntimeError::Custom(
-                        "CoW memory requires its backend-resolved cache directory".into(),
-                    )
-                })
-            })
-            .transpose()?;
+        let memory = crate::checkpoint::DurableMemoryRestore::from_wire(
+            restore,
+            config.vm.memory_cache_dir.clone(),
+        )
+        .map_err(RuntimeError::Custom)?;
         let mut restored = prepared
-            .install(&mut vm, cache_root, startup_progress)
+            .install(&mut vm, memory, startup_progress)
             .map_err(RuntimeError::Custom)?;
         restored.external_mount_reports = external_mount_reports;
         Some(restored)

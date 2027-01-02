@@ -489,7 +489,7 @@ fn open_relative(directory: &fs::File, name: &Path, writable: bool) -> io::Resul
     cap_fs::open(directory, name, &options)
 }
 
-fn same_file(first: &fs::File, second: &fs::File) -> io::Result<bool> {
+pub(super) fn same_file(first: &fs::File, second: &fs::File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

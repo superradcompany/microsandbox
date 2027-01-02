@@ -107,10 +107,18 @@ impl SandboxConfig {
                     ));
                 }
 
-                if self.forked {
-                    return Err(MicrosandboxError::InvalidConfig(
-                        "copy-on-write memory requires a full snapshot restore".into(),
-                    ));
+                match self.restore_memory_mode {
+                    crate::sandbox::RestoreMemoryMode::Eager => {}
+                    crate::sandbox::RestoreMemoryMode::CopyOnWrite => {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "copy-on-write memory requires a full snapshot restore".into(),
+                        ));
+                    }
+                    crate::sandbox::RestoreMemoryMode::CachedCopy => {
+                        return Err(MicrosandboxError::InvalidConfig(
+                            "cached copy memory requires a full snapshot restore".into(),
+                        ));
+                    }
                 }
             }
             _ => {

@@ -867,7 +867,7 @@ esac
         // A disk archive has no checkpoint, so CoW memory must fail before replacement.
         let request = SandboxBuilder::new("replaceable")
             .with_snapshot_reference(SnapshotReference::path(archive.to_string_lossy()))
-            .forked()
+            .restore_memory_mode(crate::sandbox::RestoreMemoryMode::CopyOnWrite)
             .replace();
 
         assert_request_preserves_target(

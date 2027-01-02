@@ -821,6 +821,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         multi_tenant: cfg!(feature = "net"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        cached_copy_memory: true,
     }
 }
 
