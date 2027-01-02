@@ -298,7 +298,7 @@ fn test_rename_and_exchange_allow_eviction_of_singly_linked_files() {
             &DualFsTestSandbox::cstr("src.txt"),
             ROOT_INODE,
             &DualFsTestSandbox::cstr("dst.txt"),
-            libc::RENAME_EXCHANGE as u32,
+            RENAME_EXCHANGE,
         )
         .unwrap();
 
