@@ -113,6 +113,9 @@ struct DesiredResources {
     max_memory_mib: u32,
 }
 
+/// Cross-process advisory lock serializing config changes for one sandbox name.
+struct LiveModifyLock(std::fs::File);
+
 /// One planned mount change, with the guest path as its identity.
 struct MountDelta {
     kind: ChangeKind,
@@ -426,6 +429,12 @@ impl From<LiveControl> for SecretPlanCapability {
             live: live.secrets,
             restart: true,
         }
+    }
+}
+
+impl Drop for LiveModifyLock {
+    fn drop(&mut self) {
+        let _ = microsandbox_utils::process_lock::unlock(&self.0);
     }
 }
 
@@ -1707,15 +1716,6 @@ async fn label_update_owner(
             .await
             .map_err(MicrosandboxError::ControlClient),
         None => Ok(None),
-    }
-}
-
-/// Cross-process advisory lock serializing config changes for one sandbox name.
-struct LiveModifyLock(std::fs::File);
-
-impl Drop for LiveModifyLock {
-    fn drop(&mut self) {
-        let _ = microsandbox_utils::process_lock::unlock(&self.0);
     }
 }
 

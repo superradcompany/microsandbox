@@ -339,29 +339,6 @@ impl ExecOptionsBuilder {
     }
 }
 
-/// Validates every per-exec environment variable pair.
-pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
-    for var in env {
-        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
-    }
-    Ok(())
-}
-
-/// Validates that every rlimit has `soft <= hard`.
-pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
-    for rlimit in rlimits {
-        if rlimit.soft > rlimit.hard {
-            return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "rlimit {}: soft ({}) must not exceed hard ({})",
-                rlimit.resource.as_str(),
-                rlimit.soft,
-                rlimit.hard
-            )));
-        }
-    }
-    Ok(())
-}
-
 impl ExecOutput {
     /// Exit code and success flag of the completed process.
     pub fn status(&self) -> ExitStatus {
@@ -775,6 +752,33 @@ impl ExecSink {
             .await?;
         Ok(())
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Validates every per-exec environment variable pair.
+pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
+    for var in env {
+        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+    }
+    Ok(())
+}
+
+/// Validates that every rlimit has `soft <= hard`.
+pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
+    for rlimit in rlimits {
+        if rlimit.soft > rlimit.hard {
+            return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                "rlimit {}: soft ({}) must not exceed hard ({})",
+                rlimit.resource.as_str(),
+                rlimit.soft,
+                rlimit.hard
+            )));
+        }
+    }
+    Ok(())
 }
 
 //--------------------------------------------------------------------------------------------------

@@ -29,7 +29,7 @@ use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::transport::relay_client_slot;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::serial::InputCharge;
@@ -101,6 +101,7 @@ enum FsHandleEntry {
         owner_id: u32,
         file: Arc<Mutex<tokio::fs::File>>,
         meta_fd: Arc<std::fs::File>,
+        fsetstat_tail: Option<oneshot::Receiver<()>>,
         read: bool,
         write: bool,
         append: bool,
@@ -248,6 +249,7 @@ impl FsState {
                 owner_id,
                 file: Arc::new(Mutex::new(tokio::fs::File::from_std(file))),
                 meta_fd,
+                fsetstat_tail: None,
                 read,
                 write,
                 append,
@@ -645,30 +647,65 @@ pub async fn handle_fs_request(
             Ok(None)
         }
         FsOp::FSetStat { handle, attrs } => {
-            if attrs.size.is_some()
-                && let Some(entry @ FsHandleEntry::File { file, meta_fd, .. }) =
-                    state.handles.get(&handle)
-            {
+            if let Some(entry @ FsHandleEntry::File { .. }) = state.handles.get_mut(&handle) {
                 if let Err(e) = entry.ensure_owner(handle, id) {
                     encode_response(id, error_response(format!("fsetstat: {e}")), out_buf)?;
                     return Ok(None);
                 }
-                let file = Arc::clone(file);
-                let meta_fd = Arc::clone(meta_fd);
-                let write_guard =
-                    InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
-                let tx = session_tx.clone();
-                let task = tokio::spawn(async move {
-                    let _write_guard = write_guard;
-                    let resp = apply_file_fsetstat(file, meta_fd, attrs).await;
-                    send_raw_response(id, resp.ok, resp.error, resp.data, &tx).await;
-                });
-                return Ok(Some(FsStreamSession::Read(FsReadSession {
-                    owner_id: id,
-                    handle,
-                    task,
-                    credit_tx: None,
-                })));
+                let FsHandleEntry::File {
+                    file,
+                    meta_fd,
+                    fsetstat_tail,
+                    ..
+                } = entry
+                else {
+                    unreachable!("matched File variant above");
+                };
+                // Clear completed tail so metadata-only calls stay on the fast inline path.
+                let has_pending = match fsetstat_tail.as_mut() {
+                    Some(rx) => match rx.try_recv() {
+                        Err(oneshot::error::TryRecvError::Empty) => true,
+                        Ok(()) | Err(oneshot::error::TryRecvError::Closed) => {
+                            *fsetstat_tail = None;
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if attrs.size.is_some() || has_pending {
+                    let prev = fsetstat_tail.take();
+                    let (done_tx, done_rx) = oneshot::channel();
+                    *fsetstat_tail = Some(done_rx);
+                    let (resp_tx, resp_rx) = oneshot::channel();
+                    let file = Arc::clone(file);
+                    let meta_fd = Arc::clone(meta_fd);
+                    let write_guard =
+                        InlineWriteGuard::acquire(Arc::clone(&state.active_inline_writes));
+                    // Run the mutation in an unaborted worker so relay disconnect cleanup
+                    // cannot drop `write_guard` while a resize/metadata syscall is still
+                    // executing, and serialize per-handle `FSetStat` calls in FIFO order.
+                    tokio::spawn(async move {
+                        let _write_guard = write_guard;
+                        if let Some(prev) = prev {
+                            let _ = prev.await;
+                        }
+                        let resp = apply_file_fsetstat(file, meta_fd, attrs).await;
+                        let _ = done_tx.send(());
+                        let _ = resp_tx.send(resp);
+                    });
+                    let tx = session_tx.clone();
+                    let task = tokio::spawn(async move {
+                        if let Ok(resp) = resp_rx.await {
+                            send_raw_response(id, resp.ok, resp.error, resp.data, &tx).await;
+                        }
+                    });
+                    return Ok(Some(FsStreamSession::Read(FsReadSession {
+                        owner_id: id,
+                        handle,
+                        task,
+                        credit_tx: None,
+                    })));
+                }
             }
             let resp = handle_fsetstat(id, state, handle, attrs).await;
             encode_response(id, resp, out_buf)?;

@@ -69,6 +69,13 @@ pub struct ImagePruneReport {
     pub skipped_in_use: u32,
 }
 
+struct PreparedIsolatedBatch {
+    cleanup: Cleanup,
+    journal: Option<Journal>,
+    skipped_in_use: u32,
+    metadata_map: HashMap<PathBuf, Option<CachedImageMetadata>>,
+}
+
 #[derive(Clone, Default)]
 struct Cleanup {
     files: Vec<PathBuf>,
@@ -1440,13 +1447,6 @@ pub(super) fn isolated_cache_manifest_layers_on_disk(
         }
     }
     Ok((manifests, layers, any_unreadable))
-}
-
-struct PreparedIsolatedBatch {
-    cleanup: Cleanup,
-    journal: Option<Journal>,
-    skipped_in_use: u32,
-    metadata_map: HashMap<PathBuf, Option<CachedImageMetadata>>,
 }
 
 fn prepare_isolated_batch(

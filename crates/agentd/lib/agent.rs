@@ -82,6 +82,9 @@ use crate::{clock, fs, handoff, heartbeat, serial, tls};
 /// can be enforced without multi-second scheduling drift.
 const HEARTBEAT_INTERVAL_SECS: u64 = 1;
 
+/// Bounded wait for older hosts that discard fatal init-failure reports.
+const LEGACY_INIT_FAILURE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Read buffer size for the serial port.
 /// Control-only serial reads stay cache-friendly because their frames are small.
 const CONTROL_SERIAL_READ_BUF_SIZE: usize = 64 * 1024;
@@ -1931,8 +1934,6 @@ pub fn report_init_context(
     write_all_to_fd(fd, &out, Some(deadline))?;
     wait_for_init_ack(fd, boot_console, deadline)
 }
-
-const LEGACY_INIT_FAILURE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Reports a fatal startup error before exiting the guest.
 ///

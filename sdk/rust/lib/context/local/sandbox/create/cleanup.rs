@@ -13,6 +13,12 @@ use crate::db::entity::sandbox as sandbox_entity;
 use crate::runtime::ProcessHandle;
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const LIFECYCLE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -96,8 +102,6 @@ impl CreationCleanup {
         error
     }
 }
-
-const LIFECYCLE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl CleanupState {
     async fn cleanup(&self) -> crate::MicrosandboxResult<()> {
