@@ -165,7 +165,6 @@ fn capabilities_response_serializes_flags() {
             disk_checkpoint_create: true,
             network_modify: false,
             network_guest_trust: false,
-            secrets_install: false,
         }),
         ..Default::default()
     };

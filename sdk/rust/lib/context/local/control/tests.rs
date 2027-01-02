@@ -187,6 +187,10 @@ mod unix {
     }
 
     async fn fixture(legacy: bool, stale: bool) -> Fixture {
+        fixture_with_generation(legacy, stale, 3).await
+    }
+
+    async fn fixture_with_generation(legacy: bool, stale: bool, generation: u8) -> Fixture {
         let root = tempfile::Builder::new()
             .prefix("msb-reg-")
             .tempdir_in("/tmp")
@@ -279,7 +283,8 @@ mod unix {
                     } else {
                         let hello = codec::read_raw_frame(&mut socket).await.unwrap();
                         let hello = Envelope::decode(&hello.body).unwrap().payload().unwrap();
-                        let welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+                        let mut welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+                        welcome.generation = welcome.generation.min(generation);
                         codec::write_raw_frame(
                             socket.get_mut(),
                             &Envelope::new(1, "control.welcome", &welcome)
@@ -408,18 +413,22 @@ mod unix {
                                 continue;
                             }
                             assert_eq!(request.t, "control.capabilities");
-                            let caps = microsandbox_protocol::control::Capabilities {
-                                root_disk_grow: false,
+                            let caps = microsandbox_protocol::control::RuntimeCapabilities {
                                 cpu_resize: true,
                                 memory_resize: true,
-                                secrets_update: false,
+                                secrets_install: welcome.generation >= 3,
+                                ..Default::default()
                             };
                             let _ = codec::write_raw_frame(
                                 socket.get_mut(),
-                                &Envelope::new(1, "control.capabilities.result", &caps)
-                                    .unwrap()
-                                    .frame(frame.id, 1)
-                                    .unwrap(),
+                                &Envelope::new(
+                                    welcome.generation,
+                                    "control.capabilities.result",
+                                    &caps,
+                                )
+                                .unwrap()
+                                .frame(frame.id, 1)
+                                .unwrap(),
                             )
                             .await;
                         }
@@ -1198,6 +1207,31 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn secret_install_support_comes_only_from_the_negotiated_session() {
+        for generation in [2, 3] {
+            let fixture = fixture_with_generation(false, false, generation).await;
+            let session = fixture
+                .backend
+                .control_session("control-fixture")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!session.capabilities().secrets_install);
+            for _ in 0..2 {
+                assert_eq!(
+                    session.supports_secret_install().await.unwrap(),
+                    generation == 3
+                );
+            }
+            assert_eq!(fixture.probes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.frames.load(Ordering::SeqCst),
+                usize::from(generation == 3)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn reading_discovery_capabilities_never_opens_another_json_exchange() {
         let fixture = fixture(true, false).await;
         for _ in 0..12 {
@@ -1208,6 +1242,7 @@ mod unix {
                 .unwrap()
                 .unwrap();
             assert!(session.capabilities().cpu_resize);
+            assert!(!session.supports_secret_install().await.unwrap());
             assert_eq!(
                 session.mode(),
                 microsandbox_control_client::ControlMode::Json

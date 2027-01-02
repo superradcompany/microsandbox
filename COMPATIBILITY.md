@@ -209,7 +209,10 @@ read the live policy first and can overwrite an unrecorded runtime change.
 ### Adding secrets to a running local sandbox
 
 The SDK uses framed control generation 3 and the `secrets_install` capability to send
-`control.secrets.install` and receive `control.secrets.installed`. The runtime binds
+`control.secrets.install` and receive `control.secrets.installed`. The SDK checks for
+installation on the negotiated connection when planning a secret edit. Legacy JSON
+discovery and generations 1 and 2 omit this capability. The request omits absent
+`exec_defaults` and accepts unknown optional top-level fields. The runtime binds
 the update to the current boot and checks both configuration versions and caller
 overrides. New local values travel separately from the existing environment and
 host-store references saved in the catalog. No catalog migration is required.

@@ -42,7 +42,8 @@ async fn live_framed_client_and_native_raw_paths() {
         .await
         .unwrap();
     assert_eq!(message.t, "control.capabilities.result");
-    let envelope = Envelope::new(1, "control.cpu.state", &Empty {}).unwrap();
+    let generation = client.ready().welcome.generation;
+    let envelope = Envelope::new(generation, "control.cpu.state", &Empty {}).unwrap();
     let response = client
         .request_raw(0, envelope.encode().unwrap())
         .await

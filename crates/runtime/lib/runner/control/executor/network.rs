@@ -1752,6 +1752,7 @@ mod tests {
         use microsandbox_network::identity::generate_dedicated_ca;
         use microsandbox_network::network::SmoltcpNetwork;
         use microsandbox_protocol::core::{Pong, Ready, WORKLOAD_TRANSPORT_BARRIER_VERSION};
+        use microsandbox_protocol::restore_transport::GuestReady;
         use microsandbox_types::DeploymentProfile;
 
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1775,9 +1776,13 @@ mod tests {
         let workload = WorkloadControl::new();
         workload.install_ready(
             MessageType::TlsTrustUpdate.min_protocol_version(),
-            Ready {
-                workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-                ..Ready::default()
+            GuestReady {
+                private_exec_defaults: true,
+                public: Ready {
+                    workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
+                    ..Ready::default()
+                },
+                ..GuestReady::default()
             },
             false,
         );
@@ -1799,7 +1804,7 @@ mod tests {
         let executor = Arc::new(
             RuntimeControlExecutor::new(
                 vm.control_handle(),
-                None,
+                Some(network.secrets_handle()),
                 &root.path().join("run"),
                 &config,
                 &GuestBootstrap {
@@ -1841,6 +1846,14 @@ mod tests {
         let control_ctx = crate::runner::control::ControlContext {
             executor: Arc::clone(&executor),
         };
+        let legacy = crate::runner::control::legacy::respond_to_line(
+            r#"{"op":"capabilities"}"#,
+            &control_ctx,
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy["capabilities"]["secrets_update"], true);
+        assert!(legacy["capabilities"].get("secrets_install").is_none());
+
         let gen2_env = crate::runner::control::handler::Handler::handle(
             &control_ctx,
             microsandbox_protocol::control::ControlOperation::GenerationOne(
@@ -1852,6 +1865,7 @@ mod tests {
         .envelope(2)
         .unwrap();
         let gen2_fields: std::collections::BTreeMap<String, bool> = gen2_env.payload().unwrap();
+        assert!(!gen2_fields.contains_key("secrets_install"));
         assert!(!gen2_fields.contains_key("network_modify"));
         assert!(!gen2_fields.contains_key("network_guest_trust"));
 
@@ -1866,6 +1880,7 @@ mod tests {
         .envelope(3)
         .unwrap();
         let gen3_fields: std::collections::BTreeMap<String, bool> = gen3_env.payload().unwrap();
+        assert_eq!(gen3_fields.get("secrets_install"), Some(&true));
         assert_eq!(gen3_fields.get("network_modify"), Some(&true));
         assert_eq!(gen3_fields.get("network_guest_trust"), Some(&true));
 

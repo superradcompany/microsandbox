@@ -1448,6 +1448,7 @@ async fn network_updates_refuse_older_generations_without_sending_or_falling_bac
     let peer = tokio::spawn(async move {
         let mut capabilities: serde_json::Value = serde_json::from_slice(FRAMED_CAPS).unwrap();
         capabilities["capabilities"]["network_modify"] = true.into();
+        capabilities["capabilities"]["secrets_install"] = true.into();
 
         json_peer(
             discovery,
@@ -1488,6 +1489,7 @@ async fn network_updates_refuse_older_generations_without_sending_or_falling_bac
         .unwrap();
 
     assert!(connection.runtime_capabilities().network_modify);
+    assert!(!connection.runtime_capabilities().secrets_install);
 
     let request = ModifyNetwork(NetworkModify {
         modification: serde_json::from_value(serde_json::json!({

@@ -487,7 +487,8 @@ compatible_v2!(
     |_: &GetRuntimeCapabilities| serde_json::json!({
         "op": "capabilities",
     }),
-    |reply| decode_json_field(reply, "capabilities")
+    |reply: JsonReply| reply
+        .checked(|value| crate::json_reply::capabilities(value.get("capabilities")?))
 );
 
 compatible_v2!(

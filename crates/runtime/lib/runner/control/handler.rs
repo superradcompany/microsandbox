@@ -358,7 +358,7 @@ impl Handler for ControlContext {
                 disk_checkpoint_create: caps.disk_checkpoint_create,
                 network_modify: self.executor.network_modify_supported(),
                 network_guest_trust: self.executor.network_guest_trust_supported(),
-                secrets_install: caps.secrets_install,
+                secrets_install: generation >= 3 && self.executor.secrets_install_supported(),
             };
             if generation >= 3 {
                 Reply::RuntimeCapabilities(capabilities)

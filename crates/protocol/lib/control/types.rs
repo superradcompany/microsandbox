@@ -403,7 +403,6 @@ pub struct SecretInstallBatch {
 
 /// Install secrets and commit the matching configuration for one identified runtime.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SecretsInstall {
     /// Boot identity returned by runtime discovery.
     pub runtime_boot_id: String,
@@ -422,6 +421,7 @@ pub struct SecretsInstall {
     /// Labels to remove in the same transaction.
     pub remove: Vec<String>,
     /// Other changes to command defaults in the same transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_defaults: Option<crate::labels::ExecDefaultsUpdate>,
 }
 

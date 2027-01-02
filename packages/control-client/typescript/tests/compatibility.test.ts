@@ -76,7 +76,7 @@ function framed(): Transport {
 it("preserves discovered network support regardless of the selected transport", async () => {
   for (const generation of [0, 2, 3]) {
     const discovery = JSON.stringify({ ok: true,
-      capabilities: { ...caps, network_modify: true },
+      capabilities: { ...caps, network_modify: true, secrets_install: true },
       ...(generation === 0 ? {} : { control_protocols: ["json", "cbor"] }),
     }) + "\n";
     const dialer = new Dialer(index => new Transport((data, transport) => {
@@ -92,6 +92,7 @@ it("preserves discovered network support regardless of the selected transport", 
     }));
     const client = await ControlConnection.connectConnector(dialer);
     expect(client.runtimeCapabilities.network_modify).toBe(true);
+    expect(client.runtimeCapabilities.secrets_install).toBe(false);
     await client.close();
   }
 });

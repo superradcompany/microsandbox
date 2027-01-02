@@ -2092,6 +2092,11 @@ async fn live_control(
         )));
     }
     let caps = session.capabilities();
+    let secrets_install = (!patch.secrets.is_empty() || !patch.secrets_remove.is_empty())
+        && session
+            .supports_secret_install()
+            .await
+            .map_err(MicrosandboxError::ControlClient)?;
     Ok((
         LiveControl {
             root_disk_grow: caps.root_disk_grow,
@@ -2100,7 +2105,7 @@ async fn live_control(
             secrets: caps.secrets_update,
             network: caps.network_modify,
             guest_trust: caps.network_modify && caps.network_guest_trust,
-            secrets_install: caps.secrets_install,
+            secrets_install,
         },
         Some(session),
     ))

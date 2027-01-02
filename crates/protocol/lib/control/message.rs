@@ -161,7 +161,20 @@ impl ControlOperation {
         let operation = match envelope.t.as_str() {
             "control.secrets.install" if generation >= 3 => {
                 let value = decode_value(&envelope.p)?;
-                Self::validate_nested_records(&value)?;
+                // Only known records have text-keyed maps. Future top-level
+                // extensions can contain arbitrary CBOR values.
+                validate_record(&value)?;
+                let Value::Map(fields) = &value else {
+                    unreachable!()
+                };
+                for (key, field) in fields {
+                    if matches!(
+                        key.as_text(),
+                        Some("caller_overrides" | "batch" | "set" | "exec_defaults")
+                    ) {
+                        Self::validate_nested_records(field)?;
+                    }
+                }
                 Self::SecretsInstall(Box::new(
                     value.deserialized().map_err(|_| WireError::InvalidRecord)?,
                 ))
