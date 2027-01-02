@@ -163,6 +163,45 @@ fn test_rename_overwrite() {
 }
 
 #[test]
+fn test_rename_rejects_unknown_flags() {
+    let sb = TestSandbox::new();
+    sb.fuse_create_root("source.txt").unwrap();
+
+    let result = sb.fs.rename(
+        sb.ctx(),
+        ROOT_INODE,
+        &TestSandbox::cstr("source.txt"),
+        ROOT_INODE,
+        &TestSandbox::cstr("renamed.txt"),
+        0x8,
+    );
+
+    TestSandbox::assert_errno(result, LINUX_EINVAL);
+    sb.lookup_root("source.txt").unwrap();
+    TestSandbox::assert_errno(sb.lookup_root("renamed.txt"), LINUX_ENOENT);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_rename_rejects_whiteout_flag() {
+    let sb = TestSandbox::new();
+    sb.fuse_create_root("source.txt").unwrap();
+
+    let result = sb.fs.rename(
+        sb.ctx(),
+        ROOT_INODE,
+        &TestSandbox::cstr("source.txt"),
+        ROOT_INODE,
+        &TestSandbox::cstr("renamed.txt"),
+        0x4,
+    );
+
+    TestSandbox::assert_errno(result, LINUX_EINVAL);
+    sb.lookup_root("source.txt").unwrap();
+    TestSandbox::assert_errno(sb.lookup_root("renamed.txt"), LINUX_ENOENT);
+}
+
+#[test]
 fn test_rename_noreplace() {
     let sb = TestSandbox::new();
     sb.fuse_create_root("exist.txt").unwrap();
