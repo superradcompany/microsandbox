@@ -13,6 +13,16 @@ use crate::snapshot::SnapshotReference;
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, SandboxConfigPatch};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Generation 1: base portable sandbox construction document (`v0.9.0-rc.1`/`v0.9.0-rc.2`).
+pub(crate) const SANDBOX_SPEC_GENERATION_BASE: u32 = 1;
+/// Generation 2: `linux-jail-v1` sandbox construction requesting TLS (rejected by `v0.9.0-rc.2`
+/// executors on both admission and crash recovery before replacement can stop an existing target).
+pub(crate) const SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA: u32 = 2;
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -22,6 +32,7 @@ use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, SandboxConfigP
 pub fn supervisor_construction_document(
     config: &SandboxConfig,
     source: Option<SnapshotReference>,
+    jailed: bool,
 ) -> MicrosandboxResult<VersionedDocument> {
     let restore = source
         .map(|mut reference| {
@@ -74,7 +85,14 @@ pub fn supervisor_construction_document(
             MicrosandboxError::InvalidConfig("too many init workload arguments".into())
         })?,
     };
-    super::document(&payload)
+    let mut document = super::document(&payload)?;
+    if jailed
+        && (super::config_requests_tls(config)
+            || (payload.restore.is_some() && super::restore_may_enable_tls(config)))
+    {
+        document.schema_generation = SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA;
+    }
+    Ok(document)
 }
 
 /// Restore the typed operation inputs, never a caller's precomputed runtime capabilities.
@@ -83,7 +101,10 @@ pub fn supervisor_construction_config(
     document: &VersionedDocument,
     restoring: bool,
 ) -> MicrosandboxResult<SandboxConfig> {
-    if document.schema_generation != 1 {
+    let supported = document.schema_generation == SANDBOX_SPEC_GENERATION_BASE
+        || (cfg!(feature = "net")
+            && document.schema_generation == SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA);
+    if !supported {
         return Err(MicrosandboxError::InvalidConfig(
             "unsupported supervisor construction schema".into(),
         ));
@@ -342,7 +363,7 @@ mod tests {
         config.launch_cmd_before_override = Some(None);
         config.init_owns_workload = true;
         config.init_workload_arg_count = 3;
-        let wire = supervisor_construction_document(&config, None).unwrap();
+        let wire = supervisor_construction_document(&config, None, false).unwrap();
         let decoded = supervisor_construction_config(&wire, false).unwrap();
         assert_eq!(
             decoded.spec.network.interface,
@@ -367,6 +388,7 @@ mod tests {
         let wire = supervisor_construction_document(
             &config,
             Some(SnapshotReference::Id("snap:one".into())),
+            false,
         )
         .unwrap();
         let decoded = supervisor_construction_config(&wire, true).unwrap();
@@ -379,15 +401,79 @@ mod tests {
         assert!(decoded.snapshot_upper_source.is_none());
         assert!(decoded.snapshot_lease.is_none());
         assert!(supervisor_construction_config(&wire, false).is_err());
-        let fresh = supervisor_construction_document(&config, None).unwrap();
+        let fresh = supervisor_construction_document(&config, None, false).unwrap();
         assert!(supervisor_construction_config(&fresh, true).is_err());
     }
 
     #[test]
     fn unsupported_construction_schema_is_not_interpreted_as_defaults() {
-        let mut wire = supervisor_construction_document(&SandboxConfig::default(), None).unwrap();
+        let mut wire =
+            supervisor_construction_document(&SandboxConfig::default(), None, false).unwrap();
         wire.schema_generation = 99;
         assert!(supervisor_construction_config(&wire, false).is_err());
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn jailed_tls_create_and_restore_use_generation_two_while_unjailed_stays_base() {
+        let mut config = SandboxConfig {
+            snapshot_restore_mode: SnapshotRestoreMode::DiskOnly,
+            ..Default::default()
+        };
+        config.spec.network.enabled = true;
+        config.spec.network.tls = Some(microsandbox_types::TlsConfig {
+            enabled: true,
+            ..Default::default()
+        });
+
+        let jailed_create = supervisor_construction_document(&config, None, true).unwrap();
+        assert_eq!(
+            jailed_create.schema_generation,
+            SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA
+        );
+        assert!(supervisor_construction_config(&jailed_create, false).is_ok());
+        assert!(supervisor_construction_config(&jailed_create, true).is_err());
+
+        let jailed_restore = supervisor_construction_document(
+            &config,
+            Some(SnapshotReference::Id("snap:tls-cold".into())),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            jailed_restore.schema_generation,
+            SANDBOX_SPEC_GENERATION_JAILED_MANAGED_TLS_CA
+        );
+        let decoded = supervisor_construction_config(&jailed_restore, true).unwrap();
+        assert_eq!(decoded.snapshot_restore_mode, SnapshotRestoreMode::DiskOnly);
+        assert!(supervisor_construction_config(&jailed_restore, false).is_err());
+
+        // Plain `--supervised` (`none`) create and restore stay on generation 1 so existing
+        // workflows remain compatible with running `v0.9.0-rc.2` supervisors.
+        let unjailed_restore = supervisor_construction_document(
+            &config,
+            Some(SnapshotReference::Id("snap:tls-unjailed".into())),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            unjailed_restore.schema_generation,
+            SANDBOX_SPEC_GENERATION_BASE
+        );
+
+        let unjailed_create = supervisor_construction_document(&config, None, false).unwrap();
+        assert_eq!(
+            unjailed_create.schema_generation,
+            SANDBOX_SPEC_GENERATION_BASE
+        );
+
+        // Non-TLS jailed launches also remain on generation 1.
+        let non_tls_jailed =
+            supervisor_construction_document(&SandboxConfig::default(), None, true).unwrap();
+        assert_eq!(
+            non_tls_jailed.schema_generation,
+            SANDBOX_SPEC_GENERATION_BASE
+        );
     }
 
     #[test]
@@ -396,6 +482,7 @@ mod tests {
         let wire = supervisor_construction_document(
             &config,
             Some(SnapshotReference::Auto("parity:disk".into())),
+            false,
         )
         .unwrap();
         let decoded = supervisor_construction_config(&wire, true).unwrap();

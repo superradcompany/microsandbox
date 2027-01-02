@@ -97,6 +97,11 @@ impl SandboxConfig {
                     )?;
                 } else {
                     crate::sandbox::apply_checkpoint_restore_constraints(self, state, &checkpoint)?;
+                    self.restore_resources.archive_restores_intercept_ca =
+                        checkpoint.resources.iter().any(|resource| {
+                            resource.kind == "network"
+                                && resource.binding.contains_key("intercept_ca_sha256")
+                        });
                     self.suppress_launch_for_full_restore();
                 }
             }

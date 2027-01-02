@@ -35,6 +35,15 @@ fn main() -> std::io::Result<()> {
         let identity = microsandbox_jailer::JailerBundleIdentity::current()?.encode()?;
         return std::io::stdout().lock().write_all(&identity);
     }
+    if args == ["--supports-managed-tls-ca"] {
+        return if cfg!(feature = "net") {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "managed per-sandbox TLS interception requires networking support",
+            ))
+        };
+    }
     if args == ["--jailed-recovery-broker"] {
         // The broker adopts its exact inherited capabilities; a failed adoption is terminal.
         return unsafe { microsandbox_cli::broker_cmd::serve() };

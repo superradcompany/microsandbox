@@ -7,7 +7,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "net")]
+use microsandbox_network::host_resources::PreparedNetworkResources;
 use microsandbox_runtime::checkpoint::PreparedRestoreMemory;
+#[cfg(feature = "net")]
+use microsandbox_runtime::checkpoint::tls_identity::ManagedIdentity;
 use microsandbox_runtime::checkpoint::{HostMemoryReservation, MemoryReservationHolder};
 use microsandbox_runtime::cpu::PlacementRequest;
 use microsandbox_runtime::execution_launch::ExecutionLaunch;
@@ -15,6 +19,8 @@ use microsandbox_runtime::handle_recovery::PreparedLogRecovery;
 use microsandbox_runtime::ipc::RuntimeSocketPaths;
 use microsandbox_runtime::launch::LaunchConfig;
 use microsandbox_runtime::prepared_launch::{self, PreparedLaunch, PreparedWritebackMode};
+#[cfg(feature = "net")]
+use microsandbox_runtime::prepared_network::PreparedNetwork;
 use microsandbox_runtime::supervised_host::PreparedHostRun;
 
 use crate::{
@@ -93,6 +99,7 @@ impl PreparedHandoff {
         recovery: &mut PreparedLogRecovery,
         lifecycle_fd: i32,
         jailed: bool,
+        #[cfg(feature = "net")] jailed_managed_ca: Option<ManagedIdentity>,
     ) -> MicrosandboxResult<(Self, Vec<u8>)> {
         let (mut execution, host) = launch.into_execution();
         let identity = execution.runtime_supervision.ok_or_else(|| {
@@ -117,36 +124,45 @@ impl PreparedHandoff {
             .as_ref()
             .filter(|network| network.config().enabled)
         {
-            if jailed && network.config().tls.enabled {
-                return Err(MicrosandboxError::InvalidConfig(
-                    "TLS interception is not yet supported under linux-jail-v1 because CA signing keys cannot enter the jail"
-                        .into(),
-                ));
-            }
-            let resources =
-                microsandbox_network::host_resources::PreparedNetworkResources::prepare_with_operator_dns(
-                    network.config(),
-                    &local.config().home(),
-                    (execution.deployment_profile == microsandbox_types::DeploymentProfile::MultiTenant).then_some(&execution.multi_tenant),
-                )
-                .await?;
-            let prepared = if jailed {
-                let (prepared, signer) =
-                    microsandbox_runtime::prepared_network::PreparedNetwork::create_jailed(
-                        identity.runtime_boot_id,
-                        resources,
-                    )?;
-                if signer.is_some() {
+            let operator = (execution.deployment_profile
+                == microsandbox_types::DeploymentProfile::MultiTenant)
+                .then_some(&execution.multi_tenant);
+            let prepared = if let Some(managed_ca) = jailed_managed_ca {
+                if !jailed || !network.config().tls.enabled {
                     return Err(MicrosandboxError::Runtime(
-                        "jailed network handoff unexpectedly produced a host CA signer".into(),
+                        "managed jailed TLS identity supplied for a non-TLS or unjailed launch"
+                            .into(),
                     ));
                 }
-                prepared
-            } else {
-                microsandbox_runtime::prepared_network::PreparedNetwork::create(
+                let resources = PreparedNetworkResources::prepare_with_operator_dns_without_ca(
+                    network.config(),
+                    operator,
+                )
+                .await?;
+                PreparedNetwork::create_jailed_with_managed_ca(
                     identity.runtime_boot_id,
-                    &resources,
+                    resources,
+                    managed_ca,
                 )?
+            } else {
+                let resources = PreparedNetworkResources::prepare_with_operator_dns(
+                    network.config(),
+                    &local.config().home(),
+                    operator,
+                )
+                .await?;
+                if jailed {
+                    let (prepared, signer) =
+                        PreparedNetwork::create_jailed(identity.runtime_boot_id, resources)?;
+                    if signer.is_some() {
+                        return Err(MicrosandboxError::Runtime(
+                            "jailed network handoff unexpectedly produced a host CA signer".into(),
+                        ));
+                    }
+                    prepared
+                } else {
+                    PreparedNetwork::create(identity.runtime_boot_id, &resources)?
+                }
             };
             Some(prepared)
         } else {

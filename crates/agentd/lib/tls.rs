@@ -85,11 +85,17 @@ pub fn install_ca_cert() -> AgentdResult<()> {
         ca_path.display()
     );
 
-    // Copy to distro-specific trust directories.
-    copy_to_trust_dirs(&ca_pem, CA_CERT_FILENAMES);
+    // Capture any previously installed managed CA before overwriting the trust directories
+    // so cold-boot restores with a fresh per-sandbox CA revoke the source sandbox's CA.
+    let previous_pems = read_existing_trust_pems(CA_TRUST_DIRS, CA_CERT_FILENAMES);
 
-    // Append to the system CA bundle.
-    let bundle_path = append_to_bundle(&ca_pem)?;
+    // Replace any superseded managed CA in the system bundle first; if this fails or
+    // the guest reboots mid-update, the trust directories still record the old CA so
+    // the next boot's retry can still strip it.
+    let bundle_path = replace_in_bundle(&ca_pem, &previous_pems)?;
+
+    // Copy to distro-specific trust directories after the bundle is atomically updated.
+    copy_to_trust_dirs(&ca_pem, CA_CERT_FILENAMES);
 
     // Set environment variables for common runtimes.
     // SAFETY: agentd is PID 1, single-threaded at this point in init.
@@ -203,25 +209,71 @@ fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
     missing
 }
 
+fn read_existing_trust_pems(dirs: &[&str], filenames: &[&str]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut pems = Vec::new();
+    for &dir in dirs {
+        for &filename in filenames {
+            let path = Path::new(dir).join(filename);
+            if let Ok(contents) = fs::read_to_string(path)
+                && !contents.is_empty()
+                && seen.insert(contents.clone())
+            {
+                pems.push(contents);
+            }
+        }
+    }
+    pems
+}
+
 /// Appends the CA PEM to the first found CA bundle, or creates a fallback.
 /// Only the PEM blocks the bundle does not already hold are appended, so a
 /// bundle that holds them all is left unchanged.
 ///
 /// Returns the path to the bundle that was modified.
 fn append_to_bundle(ca_pem: &str) -> AgentdResult<String> {
-    append_to_bundle_at(ca_pem, CA_BUNDLE_PATHS, FALLBACK_BUNDLE_PATH)
+    replace_in_bundle_at(ca_pem, &[], CA_BUNDLE_PATHS, FALLBACK_BUNDLE_PATH)
 }
 
+/// Replaces any superseded PEM blocks from `previous_pems` and appends missing
+/// blocks from `ca_pem` to the first found CA bundle, or creates a fallback.
+fn replace_in_bundle(ca_pem: &str, previous_pems: &[String]) -> AgentdResult<String> {
+    replace_in_bundle_at(ca_pem, previous_pems, CA_BUNDLE_PATHS, FALLBACK_BUNDLE_PATH)
+}
+
+#[cfg(test)]
 fn append_to_bundle_at(
     ca_pem: &str,
     bundle_paths: &[&str],
     fallback_path: &str,
 ) -> AgentdResult<String> {
+    replace_in_bundle_at(ca_pem, &[], bundle_paths, fallback_path)
+}
+
+fn replace_in_bundle_at(
+    ca_pem: &str,
+    previous_pems: &[String],
+    bundle_paths: &[&str],
+    fallback_path: &str,
+) -> AgentdResult<String> {
+    let current_blocks: HashSet<&str> = pem_blocks(ca_pem).into_iter().map(str::trim_end).collect();
+    let stale_blocks: HashSet<&str> = previous_pems
+        .iter()
+        .flat_map(|pem| pem_blocks(pem))
+        .map(str::trim_end)
+        .filter(|block| !current_blocks.contains(block))
+        .collect();
+
     for &path in bundle_paths {
         if Path::new(path).exists() {
-            let mut contents = fs::read_to_string(path)?;
+            let existing = fs::read_to_string(path)?;
+            let (mut contents, stripped) = if stale_blocks.is_empty() {
+                (existing, false)
+            } else {
+                strip_pem_blocks(&existing, &stale_blocks)
+            };
             let missing = missing_pem_blocks(&contents, ca_pem);
-            if missing.is_empty() {
+            if !stripped && missing.is_empty() {
                 return Ok(path.to_string());
             }
             for block in missing {
@@ -240,6 +292,45 @@ fn append_to_bundle_at(
     // No existing bundle found — create the fallback.
     replace_file(Path::new(fallback_path), ca_pem)?;
     Ok(fallback_path.to_string())
+}
+
+/// Removes every `-----BEGIN ...-----` / `-----END ...-----` block whose
+/// trailing-whitespace-trimmed text appears in `remove`, preserving all other
+/// certificates and comments verbatim.
+fn strip_pem_blocks(bundle: &str, remove: &HashSet<&str>) -> (String, bool) {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+
+    let mut out = String::with_capacity(bundle.len());
+    let mut removed = false;
+    let mut block_start: Option<usize> = None;
+    let mut offset = 0;
+
+    for line in bundle.split_inclusive('\n') {
+        if line.starts_with(BEGIN) {
+            if let Some(prev) = block_start.replace(offset) {
+                out.push_str(&bundle[prev..offset]);
+            }
+        } else if line.starts_with(END)
+            && let Some(start) = block_start.take()
+        {
+            let block = &bundle[start..offset + line.len()];
+            if remove.contains(block.trim_end()) {
+                removed = true;
+            } else {
+                out.push_str(block);
+            }
+        } else if block_start.is_none() {
+            out.push_str(line);
+        }
+        offset += line.len();
+    }
+
+    if let Some(start) = block_start {
+        out.push_str(&bundle[start..]);
+    }
+
+    (out, removed)
 }
 
 /// The PEM blocks of `pem` that `bundle` does not already contain, in order
@@ -506,6 +597,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&bundle).unwrap(), "NEW CERTS\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "UNTOUCHED");
         assert!(fs::symlink_metadata(&temp).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_in_bundle_strips_previous_managed_ca_on_restore() {
+        let root = bundle_test_root("replace-managed-ca");
+        let trust_dir = root.join("usr/local/share/ca-certificates");
+        let bundle = root.join("ca-certificates.crt");
+        let system = cert("MOZILLA");
+        let old_ca = cert("SOURCE-SANDBOX-CA");
+        let new_ca = cert("CHILD-SANDBOX-CA");
+
+        copy_to_trust_dir(&trust_dir, &old_ca, CA_CERT_FILENAMES);
+        fs::write(&bundle, format!("# system bundle\n{system}{old_ca}")).unwrap();
+
+        let previous = read_existing_trust_pems(&[trust_dir.to_str().unwrap()], CA_CERT_FILENAMES);
+        assert_eq!(previous, vec![old_ca.clone()]);
+
+        let path = bundle.to_str().unwrap();
+        let fallback = root.join("fallback.crt");
+        replace_in_bundle_at(&new_ca, &previous, &[path], fallback.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&bundle).unwrap(),
+            format!("# system bundle\n{system}{new_ca}")
+        );
+
+        // Re-running with the same CA after trust dirs are updated must leave the inode untouched.
+        copy_to_trust_dir(&trust_dir, &new_ca, CA_CERT_FILENAMES);
+        let current = read_existing_trust_pems(&[trust_dir.to_str().unwrap()], CA_CERT_FILENAMES);
+        let inode_before = fs::metadata(&bundle).unwrap().ino();
+        replace_in_bundle_at(&new_ca, &current, &[path], fallback.to_str().unwrap()).unwrap();
+        assert_eq!(fs::metadata(&bundle).unwrap().ino(), inode_before);
         let _ = fs::remove_dir_all(&root);
     }
 }

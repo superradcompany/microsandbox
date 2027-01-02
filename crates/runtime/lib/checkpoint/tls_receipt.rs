@@ -226,6 +226,22 @@ pub fn seal_import(
     seal(home, root, bytes)
 }
 
+/// Verify that a full checkpoint carries a decryptable, authenticated local signer sidecar
+/// without mutating host storage. Returns `Ok(false)` when no local sidecar is present (for
+/// example, a plaintext snapshot import).
+pub fn verify_available(
+    home: &Path,
+    artifact: &Path,
+    resources: &[ResourceDescriptor],
+    root: &str,
+) -> Result<bool, String> {
+    let Some(bytes) = open_local(home, artifact, root)? else {
+        return Ok(false);
+    };
+    verified(&bytes, resources)?;
+    Ok(true)
+}
+
 /// Install the authenticated signer as a child-owned credential before full restore.
 pub fn restore(
     home: &Path,

@@ -860,6 +860,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         bounded_runtime_state: cfg!(target_os = "linux"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        jailed_managed_tls_ca: cfg!(all(target_os = "linux", feature = "net")),
     }
 }
 

@@ -271,6 +271,10 @@ impl SupervisorStore {
         self.isolation.profiles()
     }
 
+    pub(crate) fn managed_tls_ca_feature(&self) -> Option<&'static str> {
+        self.isolation.managed_tls_ca_feature()
+    }
+
     pub(crate) fn with_isolation(mut self, isolation: IsolationSupport) -> Self {
         self.isolation = isolation;
         self
@@ -492,7 +496,8 @@ impl SupervisorStore {
             &durable.mutation.intent.isolation_profile,
             durable.mutation.intent.create_options.jail_limits,
         )?;
-        if !durable.validate()
+        if !supported_construction_schema(durable.mutation.intent.spec.schema_generation)
+            || !durable.validate()
             || !validate_create_input_requirements(
                 &durable.input_requirements,
                 &durable.mutation.intent.spec,
@@ -613,7 +618,8 @@ impl SupervisorStore {
             &durable.mutation.intent.isolation_profile,
             durable.mutation.intent.create_options.jail_limits,
         )?;
-        if !durable.validate()
+        if !supported_construction_schema(durable.mutation.intent.options.schema_generation)
+            || !durable.validate()
             || !validate_create_input_requirements(
                 &durable.input_requirements,
                 &durable.mutation.intent.options,
@@ -742,14 +748,15 @@ impl SupervisorStore {
             ));
         }
         if mutation.intent.children.is_empty()
-            || mutation
-                .intent
-                .children
-                .iter()
-                .any(|child| child.name.is_empty())
+            || mutation.intent.children.iter().any(|child| {
+                child.name.is_empty()
+                    || child.patch.as_ref().is_some_and(|patch| {
+                        !supported_construction_schema(patch.schema_generation)
+                    })
+            })
         {
             return Err(SupervisorServiceError::InvalidRequest(
-                "fork requires at least one non-empty child name".into(),
+                "fork requires valid child specs and at least one non-empty child name".into(),
             ));
         }
         let fingerprint = request_fingerprint("sandbox.fork", exact_payload);
@@ -3186,6 +3193,10 @@ async fn persist_replacement(
         ))
         .await?;
     Ok(())
+}
+
+fn supported_construction_schema(schema_generation: u32) -> bool {
+    schema_generation == 1 || (cfg!(feature = "net") && schema_generation == 2)
 }
 
 fn validate_create_input_requirements(
@@ -5675,5 +5686,142 @@ mod tests {
             .unwrap();
         assert_eq!(stopped.observed_state, ObservedSandboxState::Stopped);
         assert!(store.active_runtime_monitors().await.unwrap().is_empty());
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn jailed_tls_create_and_restore_persist_generation_two_for_downgraded_recovery() {
+        let dir = crate::test_home::private_home();
+        let db_path = dir.path().join("msb.db");
+        let pools = DbPools::open(&db_path, 2, Duration::from_secs(5), Duration::from_secs(5))
+            .await
+            .unwrap();
+        Migrator::up(pools.write().inner(), None).await.unwrap();
+        let store = SupervisorStore::from_pools(&pools);
+
+        let mut config = microsandbox::SandboxConfig::default();
+        config.spec.name = "tls-jailed-create".into();
+        config.spec.network.enabled = true;
+        config.spec.network.tls = Some(microsandbox_types::TlsConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let create_spec =
+            microsandbox::supervisor_construction_document(&config, None, true).unwrap();
+        assert_eq!(create_spec.schema_generation, 2);
+
+        let create = DurableMutation {
+            mutation: Mutation {
+                supervisor_request_id: request_id(90),
+                expected_catalog_revision: None,
+                intent: CreateSandboxIntent {
+                    sandbox_lineage_id: SandboxLineageId([90; 16]),
+                    name: "tls-jailed-create".into(),
+                    spec: create_spec.clone(),
+                    create_options:
+                        microsandbox_protocol::supervisor::SandboxCreateOptions::default(),
+                    isolation_profile: "none".into(),
+                },
+            },
+            input_requirements: Vec::new(),
+        };
+        store.accept_create(&create).await.unwrap();
+
+        let mut restore_config = config.clone();
+        restore_config.spec.name = "tls-disk-restore".into();
+        let options = microsandbox::supervisor_construction_document(
+            &restore_config,
+            Some(microsandbox::snapshot::SnapshotReference::Id(
+                "snap:cold".into(),
+            )),
+            true,
+        )
+        .unwrap();
+        assert_eq!(options.schema_generation, 2);
+
+        let restore = DurableMutation {
+            mutation: Mutation {
+                supervisor_request_id: request_id(91),
+                expected_catalog_revision: None,
+                intent: RestoreSnapshotIntent {
+                    sandbox_lineage_id: SandboxLineageId([91; 16]),
+                    name: "tls-disk-restore".into(),
+                    options: options.clone(),
+                    create_options:
+                        microsandbox_protocol::supervisor::SandboxCreateOptions::default(),
+                    isolation_profile: "none".into(),
+                },
+            },
+            input_requirements: Vec::new(),
+        };
+        store.accept_restore(&restore).await.unwrap();
+        drop(store);
+        drop(pools);
+
+        // Simulate supervisor crash & replacement between acceptance and execution: a freshly
+        // opened store claims both durable operations and still sees `schema_generation == 2`,
+        // which `v0.9.0-rc.2` rejects before `prepare_create_target` can stop a `--replace` target.
+        let reopened_pools =
+            DbPools::open(&db_path, 2, Duration::from_secs(5), Duration::from_secs(5))
+                .await
+                .unwrap();
+        let replacement_store = SupervisorStore::from_pools(&reopened_pools);
+
+        let first = replacement_store
+            .claim_next_operation()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.kind, "sandbox.create");
+        let persisted_create: Mutation<CreateSandboxIntent> =
+            wire::decode_record(&first.canonical_intent).unwrap();
+        assert_eq!(persisted_create.intent.spec.schema_generation, 2);
+        let decoded_create =
+            microsandbox::supervisor_construction_config(&persisted_create.intent.spec, false)
+                .unwrap();
+        assert_eq!(decoded_create.spec.name, "tls-jailed-create");
+
+        let second = replacement_store
+            .claim_next_operation()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.kind, "snapshot.restore");
+        let persisted_restore: Mutation<RestoreSnapshotIntent> =
+            wire::decode_record(&second.canonical_intent).unwrap();
+        assert_eq!(persisted_restore.intent.options.schema_generation, 2);
+        let decoded_restore =
+            microsandbox::supervisor_construction_config(&persisted_restore.intent.options, true)
+                .unwrap();
+        assert_eq!(decoded_restore.spec.name, "tls-disk-restore");
+
+        // Future unknown generations are rejected at admission on both create and restore.
+        let mut unsupported_create = create;
+        unsupported_create.mutation.supervisor_request_id = request_id(92);
+        unsupported_create.mutation.intent.sandbox_lineage_id = SandboxLineageId([92; 16]);
+        unsupported_create.mutation.intent.name = "tls-jailed-create-v3".into();
+        unsupported_create.mutation.intent.spec.schema_generation = 3;
+        assert!(
+            replacement_store
+                .accept_create(&unsupported_create)
+                .await
+                .is_err()
+        );
+
+        let mut unsupported_restore = restore;
+        unsupported_restore.mutation.supervisor_request_id = request_id(93);
+        unsupported_restore.mutation.intent.sandbox_lineage_id = SandboxLineageId([93; 16]);
+        unsupported_restore.mutation.intent.name = "tls-disk-restore-v3".into();
+        unsupported_restore
+            .mutation
+            .intent
+            .options
+            .schema_generation = 3;
+        assert!(
+            replacement_store
+                .accept_restore(&unsupported_restore)
+                .await
+                .is_err()
+        );
     }
 }

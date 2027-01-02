@@ -31,6 +31,8 @@ pub(super) struct PreparedBundle {
     pub stage1: File,
     pub stage1_digest: [u8; 32],
     pub members: Vec<BundleFile>,
+    #[cfg(feature = "net")]
+    pub supports_managed_tls_ca: bool,
 }
 
 pub(super) struct BundleFile {
@@ -270,6 +272,8 @@ pub(super) fn prepare_bundle(
         ));
     }
     let mut members = BTreeMap::<PathBuf, BundleFile>::new();
+    #[cfg(feature = "net")]
+    let mut supports_managed_tls_ca = false;
     let mut queue = VecDeque::from([
         // A missing jail-specific sibling is an installation error, not permission to use msb.
         (
@@ -298,12 +302,16 @@ pub(super) fn prepare_bundle(
         }
         admit_bytes(&mut budget, fs::metadata(&source)?.len())?;
         let member = store.publish_path(&source, &target)?;
-        if target == Path::new("/bundle/msb")
-            && probe_identity(&member.file, &["machine", "--jail-runtime-identity"])? != expected
-        {
-            return Err(invalid(
-                "selected runtime version or compiled jail policies differ from the admitted bundle",
-            ));
+        if target == Path::new("/bundle/msb") {
+            if probe_identity(&member.file, &["machine", "--jail-runtime-identity"])? != expected {
+                return Err(invalid(
+                    "selected runtime version or compiled jail policies differ from the admitted bundle",
+                ));
+            }
+            #[cfg(feature = "net")]
+            {
+                supports_managed_tls_ca = probe_managed_tls_ca_file(&member.file);
+            }
         }
         let elf = parse_elf(&member.file)?;
         if let Some(interpreter) = elf.interpreter {
@@ -380,7 +388,53 @@ pub(super) fn prepare_bundle(
         stage1: helper.file,
         stage1_digest: helper.digest,
         members: members.into_values().collect(),
+        #[cfg(feature = "net")]
+        supports_managed_tls_ca,
     })
+}
+
+/// Probe the configured `msb-jail-runtime` companion before launch/replace/modify so older
+/// companions (such as `v0.9.0-rc.2`) fail closed before stopping a running sandbox.
+#[cfg(feature = "net")]
+pub(super) fn companion_supports_managed_tls_ca(
+    msb_path: &Path,
+    policy: &crate::config::JailerConfig,
+) -> bool {
+    let stage1 = policy
+        .executable
+        .clone()
+        .unwrap_or_else(|| msb_path.with_file_name("msb-jailer"));
+    let companion = stage1.with_file_name("msb-jail-runtime");
+    let Ok(file) = File::open(&companion) else {
+        return false;
+    };
+    probe_managed_tls_ca_file(&file)
+}
+
+#[cfg(feature = "net")]
+fn probe_managed_tls_ca_file(file: &File) -> bool {
+    let Ok(mut child) = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .args(["machine", "--supports-managed-tls-ca"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn probe_identity(file: &File, arguments: &[&str]) -> io::Result<JailerBundleIdentity> {

@@ -206,7 +206,7 @@ msb create python --name worker --supervised --require-running --isolation-profi
 ```
 </CodeGroup>
 
-The jailer requires one-time Linux host setup (`fs-verity`, delegated cgroup v2 via `systemd --user`, and an AppArmor `userns` profile on Ubuntu 24.04+). Note that TLS interception and `--secret` substitution are disabled under `linux-jail-v1` so signing CA keys never enter a confined VMM process; use ordinary `--supervised` (profile `none`) or direct mode for credential-injecting workloads. See the [Jailer guide](/operations/jailer).
+The jailer requires one-time Linux host setup (`fs-verity`, delegated cgroup v2 via `systemd --user`, and an AppArmor `userns` profile on Ubuntu 24.04+). TLS interception and `--secret` substitution work under `linux-jail-v1` using a managed per-sandbox CA delivered over a sealed `memfd`, while custom or shared host CAs remain rejected (use ordinary `--supervised` profile `none` or direct mode if you need a custom CA). See the [Jailer guide](/operations/jailer).
 
 ## Mount least privilege
 
@@ -238,7 +238,7 @@ The jailer requires one-time Linux host setup (`fs-verity`, delegated cgroup v2 
 | Trusted internal tool | Default public egress | Root is fine | Optional | Mounts as needed |
 | Untrusted code / AI agent with internet | Default, or deny-by-default allowlist | Non-root + restricted | Recommended (`linux-jail-v1`) | Read-only mounts |
 | Multi-tenant / per-user | Deny-by-default allowlist | Non-root + restricted | Recommended (`linux-jail-v1`) | No shared writable volumes, one sandbox per tenant |
-| Credential-handling egress | Deny-by-default + TLS inspection | Non-root + restricted | Ordinary `--supervised` or direct (TLS CA keys stay out of jailed VMMs) | Minimal and read-only, with narrow secret allow lists |
+| Credential-handling egress | Deny-by-default + TLS inspection | Non-root + restricted | Recommended (`linux-jail-v1` with managed per-sandbox CA; use ordinary `--supervised` or direct for custom/shared CAs) | Minimal and read-only, with narrow secret allow lists |
 | Fully offline / compute-only | `--no-net` | Non-root + restricted | Recommended (`linux-jail-v1`) | Read-only or none |
 
 ## Where hardening stops

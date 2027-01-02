@@ -128,6 +128,22 @@ impl IsolationSupport {
         profiles
     }
 
+    pub(crate) fn managed_tls_ca_feature(&self) -> Option<&'static str> {
+        if !cfg!(all(target_os = "linux", feature = "net")) {
+            return None;
+        }
+        let receiver = self.jailer.as_ref()?;
+        match receiver.borrow().clone() {
+            JailProbeState::Pending => Some("jailed_managed_tls_ca_pending"),
+            JailProbeState::Ready(proof)
+                if proof.revalidate().is_ok() && proof.supports_managed_tls_ca() =>
+            {
+                Some("jailed_managed_tls_ca")
+            }
+            JailProbeState::Ready(_) | JailProbeState::Failed(_) => None,
+        }
+    }
+
     pub(crate) fn validate_request(
         &self,
         profile: &str,

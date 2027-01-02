@@ -14,6 +14,8 @@ mod local;
 
 pub use builder::SandboxModificationResult;
 pub use builder::{SandboxModificationBuilder, SecretPatchBuilder};
+#[cfg(feature = "local")]
+pub(crate) use local::secret_patch_requires_tls_enable;
 pub use microsandbox_types::modify::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
     ModificationPolicy, ModificationWarning, PlannedChange, PublishedPortKey,

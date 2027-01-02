@@ -965,6 +965,7 @@ fn load_prepared_launch(args: &MachineArgs) -> Result<(ExecutionLaunch, LaunchOw
         .clone()
         .map(|descriptor| {
             use microsandbox_runtime::prepared_launch::NETWORK_FD;
+            use microsandbox_runtime::prepared_network::PreparedNetwork;
             validate_regular_file_fd(NETWORK_FD, NETWORK_FD, "prepared-network")?;
             let file = unsafe { File::from_raw_fd(NETWORK_FD) };
             let boot_id = prepared
@@ -972,26 +973,22 @@ fn load_prepared_launch(args: &MachineArgs) -> Result<(ExecutionLaunch, LaunchOw
                 .runtime_supervision
                 .expect("decoded identity")
                 .runtime_boot_id;
-            let resources = if args.jailed_host {
-                microsandbox_runtime::prepared_network::PreparedNetwork::adopt_jailed_without_ca(
-                    descriptor, boot_id, file,
-                )
-                .map_err(|error| error.to_string())?
+            let network_config = prepared
+                .execution
+                .network
+                .as_ref()
+                .ok_or("prepared networking configuration is absent")?
+                .config();
+
+            let resources = if args.jailed_host && !network_config.tls.enabled {
+                PreparedNetwork::adopt_jailed_without_ca(descriptor, boot_id, file)
             } else {
-                microsandbox_runtime::prepared_network::PreparedNetwork::adopt(
-                    descriptor, boot_id, file,
-                )
-                .map_err(|error| error.to_string())?
-            };
+                PreparedNetwork::adopt(descriptor, boot_id, file)
+            }
+            .map_err(|error| error.to_string())?;
+
             resources
-                .validate_for(
-                    prepared
-                        .execution
-                        .network
-                        .as_ref()
-                        .ok_or("prepared networking configuration is absent")?
-                        .config(),
-                )
+                .validate_for(network_config)
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>(std::sync::Arc::new(resources))
         })

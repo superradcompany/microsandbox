@@ -564,6 +564,120 @@ pub(super) async fn dry_run(
         return Ok(plan);
     }
 
+    // Dry-run runs outside the supervisor effect; mirror apply's read-only jailed TLS admission
+    // checks without provisioning any new CA files or requiring a running supervisor for
+    // unrelated non-TLS modifications.
+    let prospective_requests_tls = crate::supervisor::config_requests_tls(&prospective);
+    let is_jailed = if !prospective_requests_tls {
+        false
+    } else if crate::supervisor::jailed_effect_identity().is_some() {
+        true
+    } else {
+        let expected_id = match handle.identity() {
+            SandboxIdentity::Local(id) => Some(id),
+            SandboxIdentity::Cloud(_) => None,
+        };
+        crate::supervisor::sandbox_isolation_profile(local, handle.name(), expected_id)
+            .await?
+            .as_deref()
+            == Some(microsandbox_protocol::supervisor::HostIsolationProfile::LinuxJailV1.as_str())
+    };
+    if is_jailed {
+        if crate::supervisor::current_effect_lineage().is_none()
+            && let Err(error) =
+                crate::supervisor::require_jailed_managed_tls_ca_if_running(local).await
+        {
+            match error {
+                MicrosandboxError::Runtime(_) | MicrosandboxError::InvalidConfig(_) => {
+                    plan.conflicts.push(ModificationConflict {
+                        field: RUNTIME_FIELD.to_string(),
+                        message: error.to_string(),
+                    });
+                    return Ok(plan);
+                }
+                other => return Err(other),
+            }
+        }
+        let enables_tls = secret_patch_requires_tls_enable(&config, &builder.patch);
+        let needs_jailed_tls_runtime_check =
+            runtime_check_required(&builder.patch, restart_required) || enables_tls;
+        #[cfg(feature = "net")]
+        let needs_jailed_tls_ca_check = restart_required || enables_tls;
+        #[cfg(feature = "net")]
+        if prospective.spec.network.enabled
+            && let Some(tls) = prospective.spec.network.tls.as_ref()
+            && tls.enabled
+        {
+            if needs_jailed_tls_runtime_check {
+                let runtime = match crate::setup::resolve_runtime(local.config()) {
+                    Ok(runtime) => runtime,
+                    Err(
+                        error @ (MicrosandboxError::Runtime(_)
+                        | MicrosandboxError::RuntimeNotInstalled(_)
+                        | MicrosandboxError::Unsupported { .. }
+                        | MicrosandboxError::InvalidConfig(_)),
+                    ) => {
+                        plan.conflicts.push(ModificationConflict {
+                            field: RUNTIME_FIELD.to_string(),
+                            message: error.to_string(),
+                        });
+                        return Ok(plan);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) =
+                    crate::runtime::launch_contract::require_jailed_managed_tls_ca_runtime(
+                        &runtime.msb_path,
+                        local.config(),
+                    )
+                    .await
+                {
+                    plan.conflicts.push(ModificationConflict {
+                        field: RUNTIME_FIELD.to_string(),
+                        message: error.to_string(),
+                    });
+                    return Ok(plan);
+                }
+            }
+            if needs_jailed_tls_ca_check
+                && let SandboxIdentity::Local(sandbox_id) = handle.identity()
+            {
+                let ca_result = if tls.intercept_ca.cert_path.is_none()
+                    && tls.intercept_ca.key_path.is_none()
+                {
+                    microsandbox_runtime::checkpoint::tls_identity::verify_existing_managed_for_sandbox(
+                        &local.config().home(),
+                        sandbox_id,
+                    )
+                    .map(|_| ())
+                } else {
+                    microsandbox_runtime::checkpoint::tls_identity::verify_managed_for_sandbox(
+                        &local.config().home(),
+                        sandbox_id,
+                        &tls.intercept_ca,
+                    )
+                };
+                if let Err(message) = ca_result {
+                    plan.conflicts.push(ModificationConflict {
+                        field: RUNTIME_FIELD.to_string(),
+                        message,
+                    });
+                    return Ok(plan);
+                }
+            }
+        }
+        #[cfg(not(feature = "net"))]
+        if needs_jailed_tls_runtime_check && prospective_requests_tls {
+            plan.conflicts.push(ModificationConflict {
+                field: RUNTIME_FIELD.to_string(),
+                message:
+                    "linux-jail-v1 TLS interception requires networking support (`net` feature)"
+                        .into(),
+            });
+            return Ok(plan);
+        }
+    }
+
     // Only apply reserves disks through the restart. Deferred changes validate
     // attachment identities and access without probing for contention.
     let backing_check = if restart_required {
@@ -707,6 +821,49 @@ pub(super) async fn apply(
         let prospective = prospective_config(&config, &builder.patch)?;
         validate_prospective_runtime(local, &prospective, &builder.patch, restart_required).await?;
         Some(prospective)
+    } else {
+        None
+    };
+    // Validate or provision a managed per-sandbox CA BEFORE stopping a healthy running sandbox or
+    // persisting deferred TLS enablement, while leaving live operations on an already-booted VM
+    // (such as live secret removal) independent of launch-time CA files on disk.
+    #[cfg(feature = "net")]
+    let needs_jailed_tls_launch_check =
+        restart_required || secret_patch_requires_tls_enable(&config, &builder.patch);
+    #[cfg(feature = "net")]
+    let provisioned_jailed_ca = if jailed_owner.is_some()
+        && needs_jailed_tls_launch_check
+        && let (Some(local), Some(prospective), SandboxIdentity::Local(sandbox_id)) =
+            (local, prospective.as_ref(), handle.identity())
+        && prospective.spec.network.enabled
+        && let Some(tls) = prospective.spec.network.tls.as_ref()
+        && tls.enabled
+    {
+        if !runtime_check_required(&builder.patch, restart_required) {
+            let runtime = crate::setup::resolve_runtime(local.config())?;
+            crate::runtime::launch_contract::require_jailed_managed_tls_ca_runtime(
+                &runtime.msb_path,
+                local.config(),
+            )
+            .await?;
+        }
+        if tls.intercept_ca.cert_path.is_none() && tls.intercept_ca.key_path.is_none() {
+            Some(
+                microsandbox_runtime::checkpoint::tls_identity::ensure_managed_for_sandbox(
+                    &local.config().home(),
+                    sandbox_id,
+                )
+                .map_err(MicrosandboxError::Runtime)?,
+            )
+        } else {
+            microsandbox_runtime::checkpoint::tls_identity::verify_managed_for_sandbox(
+                &local.config().home(),
+                sandbox_id,
+                &tls.intercept_ca,
+            )
+            .map_err(MicrosandboxError::InvalidConfig)?;
+            None
+        }
     } else {
         None
     };
@@ -1088,6 +1245,15 @@ pub(super) async fn apply(
         let saved_mounts = config.spec.mounts.clone();
         config.apply_modification(&builder.patch);
         config.update_secrets(&builder.patch)?;
+        #[cfg(feature = "net")]
+        if let Some(ca) = provisioned_jailed_ca.clone()
+            && let Some(tls) = config.spec.network.tls.as_mut()
+            && tls.enabled
+            && tls.intercept_ca.cert_path.is_none()
+            && tls.intercept_ca.key_path.is_none()
+        {
+            tls.intercept_ca = ca;
+        }
         apply_mount_patch_to_config(&mut config, &builder.patch)?;
         match live_spec_commit {
             LiveSpecCommit::Runtime {
@@ -4210,7 +4376,7 @@ fn secret_settings(_config: &SandboxConfig) -> Vec<SecretSettings> {
 /// without copying or resolving any secret material.
 /// Without `net`, secret changes are already unsupported and this returns
 /// `false` rather than adding a second planned change.
-fn secret_patch_requires_tls_enable(
+pub(crate) fn secret_patch_requires_tls_enable(
     config: &SandboxConfig,
     patch: &SandboxModificationPatch,
 ) -> bool {
