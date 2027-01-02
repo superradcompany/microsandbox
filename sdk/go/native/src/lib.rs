@@ -557,7 +557,14 @@ struct FfiError {
     resize_status: Option<Box<Vec<microsandbox::sandbox::ResourceResizeStatus>>>,
     resize_wait: Option<Box<microsandbox::ResizeWaitError>>,
     service: Option<Box<service::ServiceErrorDetails>>,
+    volume_error: Option<Box<VolumeError>>,
+}
+
+/// Optional host-OS details for confined local volume failures.
+struct VolumeError {
     os_error: Option<i32>,
+    volume_path: Option<String>,
+    bytes_written: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -6346,6 +6353,44 @@ pub unsafe extern "C" fn msb_volume_fs_op(
             })?;
         Ok(Box::pin(async move {
             volume_fs::dispatch(&target, &op, &args).await
+        }))
+    })
+}
+
+/// Dispatch a metadata volume filesystem operation with an exact-size response.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_volume_fs_op_owned(
+    cancel_id: u64,
+    resource_handle: u64,
+    name: *const c_char,
+    op: *const c_char,
+    args_json: *const c_char,
+    out_ptr: *mut *mut c_uchar,
+    out_len: *mut usize,
+) -> *mut c_char {
+    owned_response::run_c_owned(cancel_id, out_ptr, out_len, || {
+        let op = unsafe { cstr(op) }?;
+        let args: serde_json::Value =
+            serde_json::from_str(&unsafe { cstr(args_json) }?).map_err(|error| {
+                FfiError::invalid_argument(format!("invalid volume fs args: {error}"))
+            })?;
+        let base_op = op.strip_prefix("local_").unwrap_or(&op).to_owned();
+        if !matches!(base_op.as_str(), "list" | "stat") {
+            return Err(FfiError::invalid_argument("unknown volume fs operation"));
+        }
+        let name = if resource_handle == 0 {
+            Some(unsafe { cstr(name) }?)
+        } else {
+            None
+        };
+        Ok(Box::pin(async move {
+            if resource_handle != 0 {
+                let volume = persistent_resource::volume(resource_handle)?;
+                volume_fs::dispatch_volume(&volume, &base_op, &args).await
+            } else {
+                let name = name.expect("name is parsed for bare targets");
+                volume_fs::dispatch(&name, &op, &args).await
+            }
         }))
     })
 }

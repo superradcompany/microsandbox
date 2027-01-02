@@ -81,6 +81,17 @@ pub(super) fn checkpoint(handle: Handle) -> Result<Snapshot, FfiError> {
     }
 }
 
+/// Borrow a retained volume so its captured context and cloud identity survive later lookups.
+pub(super) fn volume(handle: Handle) -> Result<Volume, FfiError> {
+    let registry = registry()
+        .read()
+        .map_err(|_| FfiError::internal("persistent resource registry lock poisoned"))?;
+    match registry.get(&handle).map(Arc::as_ref) {
+        Some(Resource::Volume(volume)) => Ok(volume.clone()),
+        _ => Err(FfiError::invalid_handle(handle)),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_resource_release(handle: Handle) {
     if let Ok(mut registry) = registry().write() {

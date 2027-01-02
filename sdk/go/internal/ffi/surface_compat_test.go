@@ -30,6 +30,34 @@ func TestFsListOwnedAbsentFromOlderNativeLibrary(t *testing.T) {
 	}
 }
 
+func TestVolumeFsOpOwnedAbsentFromOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	if defaultLibrary().hasVolumeFsOpOwned() {
+		t.Fatal("older native library unexpectedly exports msb_volume_fs_op_owned")
+	}
+}
+
+func TestVolumeFsStreamsAbsentFromOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	if defaultLibrary().hasVolumeFsStreamSymbols() {
+		t.Fatal("older native library unexpectedly exports volume filesystem stream symbols")
+	}
+}
+
+func TestVolumeFsStreamsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, defaultLibrary().requireVolumeFsStreams())
+	ctx := context.Background()
+	expectUnsupported(t, func() error {
+		_, err := OpenVolumeFsReadStream(ctx, nil, "volume-stream-compat", "file", "file")
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := OpenVolumeFsWriteStream(ctx, nil, "volume-stream-compat", "file", "file")
+		return err
+	}())
+}
+
 func expectUnsupported(t *testing.T, err error) {
 	t.Helper()
 	var nativeError *Error
@@ -273,6 +301,15 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
+	}
+	if !library.hasVolumeFsOpOwned() {
+		t.Error("msb_volume_fs_op_owned symbol missing from current native library")
+	}
+	if err := library.requireVolumeFsStreams(); err != nil {
+		t.Errorf("volume fs streams marker missing: %v", err)
+	}
+	if !library.hasVolumeFsStreamSymbols() {
+		t.Error("volume fs stream symbols missing from current native library")
 	}
 	if err := library.requireHostSecretStore(); err != nil {
 		t.Errorf("host secret-store marker missing: %v", err)
