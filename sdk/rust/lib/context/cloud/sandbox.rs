@@ -108,19 +108,6 @@ pub(in crate::context) enum CloudRegistrySelection {
     },
 }
 
-impl std::fmt::Debug for CloudRegistrySelection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CloudRegistrySelection::Anonymous => f.write_str("Anonymous"),
-            CloudRegistrySelection::Inline { username, .. } => f
-                .debug_struct("Inline")
-                .field("username", username)
-                .field("password", &"[redacted]")
-                .finish(),
-        }
-    }
-}
-
 /// Fields used by SDK operations from the sandbox's spec as returned by the API.
 ///
 /// Declared here rather than reusing the shared spec types so decoding stays
@@ -346,6 +333,19 @@ impl RemoteContext {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl std::fmt::Debug for CloudRegistrySelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudRegistrySelection::Anonymous => f.write_str("Anonymous"),
+            CloudRegistrySelection::Inline { username, .. } => f
+                .debug_struct("Inline")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .finish(),
+        }
+    }
+}
 
 impl SandboxOps for RemoteContext {
     fn default_stop_timeout(&self) -> Duration {

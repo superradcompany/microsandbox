@@ -140,15 +140,6 @@ struct KeyringRegistryCredential {
     password: String,
 }
 
-impl std::fmt::Debug for KeyringRegistryCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyringRegistryCredential")
-            .field("username", &self.username)
-            .field("password", &"[redacted]")
-            .finish()
-    }
-}
-
 #[derive(Clone, Default, ConfigPatch)]
 pub(crate) struct RegistrySettings {
     auth: AuthSource,
@@ -455,6 +446,15 @@ impl From<KeyringRegistryCredential> for RegistryAuth {
             username: credential.username,
             password: credential.password,
         }
+    }
+}
+
+impl std::fmt::Debug for KeyringRegistryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringRegistryCredential")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish()
     }
 }
 

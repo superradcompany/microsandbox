@@ -125,6 +125,10 @@ struct DirStream {
     ptr: *mut libc::DIR,
 }
 
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
 impl DirHandle {
     fn open(path: &str) -> Result<Self, String> {
         let file = std::fs::OpenOptions::new()
@@ -194,23 +198,6 @@ impl DirHandle {
         Ok(entries)
     }
 }
-
-impl Drop for DirStream {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                libc::closedir(self.ptr);
-            }
-        }
-    }
-}
-
-// SAFETY: the cursor is only reached through its mutex, which serializes access.
-unsafe impl Send for DirStream {}
-
-//--------------------------------------------------------------------------------------------------
-// Methods
-//--------------------------------------------------------------------------------------------------
 
 impl FsState {
     /// Returns whether any queued or running inline `FsWriteFile` task may still touch disk.
@@ -377,12 +364,6 @@ impl InlineWriteGuard {
     }
 }
 
-impl Drop for InlineWriteGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
 impl FsReadSession {
     /// Correlation ID whose relay client owns this read stream.
     pub fn owner_id(&self) -> u32 {
@@ -431,6 +412,29 @@ impl FsWriteSession {
     /// Whether this write session negotiated generation-8 raw bulk.
     pub fn is_bulk(&self) -> bool {
         self.bulk.is_some()
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::closedir(self.ptr);
+            }
+        }
+    }
+}
+
+// SAFETY: the cursor is only reached through its mutex, which serializes access.
+unsafe impl Send for DirStream {}
+
+impl Drop for InlineWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -684,23 +688,19 @@ pub async fn handle_fs_request(
                     // Run the mutation in an unaborted worker so relay disconnect cleanup
                     // cannot drop `write_guard` while a resize/metadata syscall is still
                     // executing, and serialize per-handle `FSetStat` calls in FIFO order.
-                    // If the client disconnects while still queued (before touching disk),
-                    // `resp_tx.closed()` cancels the pending mutation cleanly.
+                    // Always wait for `prev` before signaling `done_tx` so canceling a
+                    // queued update never lets a later update overtake an earlier resize.
                     tokio::spawn(async move {
                         let _write_guard = write_guard;
                         let mut resp_tx = resp_tx;
                         if let Some(prev) = prev {
-                            tokio::select! {
-                                biased;
-                                _ = resp_tx.closed() => {
-                                    let _ = done_tx.send(());
-                                    return;
-                                }
-                                _ = prev => {}
-                            }
+                            let _ = prev.await;
                         }
-                        let resp =
-                            apply_file_fsetstat(file, meta_fd, attrs, Some(&mut resp_tx)).await;
+                        let resp = if resp_tx.is_closed() {
+                            None
+                        } else {
+                            apply_file_fsetstat(file, meta_fd, attrs, Some(&mut resp_tx)).await
+                        };
                         let _ = done_tx.send(());
                         if let Some(resp) = resp {
                             let _ = resp_tx.send(resp);

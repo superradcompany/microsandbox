@@ -240,13 +240,6 @@ pub enum CloudComputeType {
     Performance,
 }
 
-impl CloudComputeType {
-    #[doc(hidden)]
-    #[deprecated(note = "use Performance instead")]
-    #[allow(non_upper_case_globals)]
-    pub const Standard: Self = Self::Performance;
-}
-
 //--------------------------------------------------------------------------------------------------
 // Types: Response
 //--------------------------------------------------------------------------------------------------
@@ -387,6 +380,17 @@ pub struct CloudErrorDetails {
     /// Human-readable error message.
     #[serde(default)]
     pub message: Option<String>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl CloudComputeType {
+    #[doc(hidden)]
+    #[deprecated(note = "use Performance instead")]
+    #[allow(non_upper_case_globals)]
+    pub const Standard: Self = Self::Performance;
 }
 
 //--------------------------------------------------------------------------------------------------
