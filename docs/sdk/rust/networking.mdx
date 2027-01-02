@@ -1588,7 +1588,7 @@ Per-sandbox guest interface overrides. Every field is optional; an omitted field
 | Field | Type | Description |
 |-------|------|-------------|
 | mac | `Option<[u8; 6]>` | Guest MAC address. Default: derived from slot |
-| mtu | `Option<u16>` | Interface MTU. Default: `1500` |
+| mtu | `Option<u16>` | Interface MTU (`68` to `65535`). Default: `1500` |
 | ipv4_address | `Option<Ipv4Addr>` | Guest IPv4 address. Default: derived from slot within `ipv4_pool` |
 | ipv4_pool | `Option<Ipv4Network>` | IPv4 pool guest subnets are derived from. Default: `172.16.0.0/12` |
 | ipv6_address | `Option<Ipv6Addr>` | Guest IPv6 address. Default: derived from slot within `ipv6_pool` |
@@ -1645,6 +1645,7 @@ Errors surfaced by the builders' `build()` methods. The same enum covers [`Netwo
 | `InvalidIpv4Pool { raw }` | `ipv4_pool()` got a pool that can't hold a `/30` sandbox subnet |
 | `InvalidIpv6Pool { raw }` | `ipv6_pool()` got a pool that can't hold a `/64` sandbox prefix |
 | `InvalidTcpAcceptQueueSize { source }` | `tcp_accept_queue_size()` got a value outside `1..=i32::MAX` |
+| `InvalidInterfaceMtu { source }` | `interface()` received an MTU outside `68..=65535` |
 | `InvalidNat64Prefix { raw }` | `nat64_prefix()` got a prefix that is not an IPv6 `/96` |
 | `InvalidOutboundProxy { reason }` | [`SandboxBuilder::proxy()`](/sdk/rust/proxies#proxy) got an invalid proxy configuration |
 | `InvalidDomain { rule_index, raw, source }` | `.domain` / `.domain_suffix` got a value that failed `DomainName` parse |

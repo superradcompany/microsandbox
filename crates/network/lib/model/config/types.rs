@@ -49,6 +49,18 @@ pub struct InvalidTcpAcceptQueueSize {
     pub value: u32,
 }
 
+/// A requested guest interface MTU outside `InterfaceOverrides::MIN_MTU..=InterfaceOverrides::MAX_MTU`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "interface MTU must be between {min} and {max}, got {value}",
+    min = InterfaceOverrides::MIN_MTU,
+    max = InterfaceOverrides::MAX_MTU
+)]
+pub struct InvalidInterfaceMtu {
+    /// The rejected value.
+    pub value: u16,
+}
+
 /// Complete network configuration for a sandbox.
 ///
 /// Narrowed for the smoltcp in-process engine. Gateway, prefix length, and
@@ -173,7 +185,7 @@ pub struct InterfaceOverrides {
     #[serde(default)]
     pub mac: Option<[u8; 6]>,
 
-    /// Interface MTU. Default: 1500.
+    /// Interface MTU (68..=65535). Default: 1500.
     #[serde(default)]
     pub mtu: Option<u16>,
 
@@ -249,6 +261,27 @@ pub enum PortProtocol {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl InterfaceOverrides {
+    /// Minimum guest Ethernet MTU accepted by Linux (`ETH_MIN_MTU`).
+    pub const MIN_MTU: u16 = 68;
+
+    /// Maximum guest interface MTU representable on the wire (`u16::MAX`).
+    pub const MAX_MTU: u16 = u16::MAX;
+
+    /// Validate guest interface overrides.
+    ///
+    /// Rejects MTUs below [`Self::MIN_MTU`], which Linux rejects via `SIOCSIFMTU`
+    /// during guest boot.
+    pub fn validate(&self) -> Result<(), InvalidInterfaceMtu> {
+        if let Some(mtu) = self.mtu
+            && mtu < Self::MIN_MTU
+        {
+            return Err(InvalidInterfaceMtu { value: mtu });
+        }
+        Ok(())
+    }
+}
 
 impl DnsConfig {
     /// Validate user-configured nameservers.
@@ -895,6 +928,33 @@ mod connection_limit_tests {
         }
         assert_eq!(TcpAcceptQueueSize::default(), TcpAcceptQueueSize::DEFAULT);
         assert_eq!(TcpAcceptQueueSize::DEFAULT.get(), 1024);
+    }
+
+    #[test]
+    fn interface_mtu_accepts_68_through_65535() {
+        assert_eq!(InterfaceOverrides::default().validate(), Ok(()));
+        for value in [
+            InterfaceOverrides::MIN_MTU,
+            1500,
+            InterfaceOverrides::MAX_MTU,
+        ] {
+            let overrides = InterfaceOverrides {
+                mtu: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(overrides.validate(), Ok(()), "MTU {value}");
+        }
+        for value in [0, InterfaceOverrides::MIN_MTU - 1] {
+            let overrides = InterfaceOverrides {
+                mtu: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(
+                overrides.validate(),
+                Err(super::InvalidInterfaceMtu { value }),
+                "MTU {value}"
+            );
+        }
     }
 
     #[test]

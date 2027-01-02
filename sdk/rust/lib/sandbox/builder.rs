@@ -2705,6 +2705,9 @@ impl SandboxBuilder {
             network.dns.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
+            network.interface.validate().map_err(|err| {
+                crate::MicrosandboxError::InvalidConfig(format!("invalid network interface: {err}"))
+            })?;
         }
 
         Ok(())

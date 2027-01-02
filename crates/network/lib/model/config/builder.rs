@@ -597,6 +597,7 @@ impl NetworkBuilder {
         {
             return Err(BuildError::IncompleteInterceptCaConfig);
         }
+        self.config.interface.validate()?;
         self.config.secrets.validate()?;
         Ok(self.config)
     }
@@ -1312,6 +1313,37 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, BuildError::InvalidNat64Prefix { .. }));
+    }
+
+    #[test]
+    fn network_builder_validates_interface_mtu_bounds() {
+        for invalid in [0, InterfaceOverrides::MIN_MTU - 1] {
+            let err = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu: Some(invalid),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BuildError::InvalidInterfaceMtu { source } if source.value == invalid
+                ),
+                "{invalid}: {err}"
+            );
+        }
+
+        for valid in [InterfaceOverrides::MIN_MTU, InterfaceOverrides::MAX_MTU] {
+            let cfg = NetworkBuilder::new()
+                .interface(InterfaceOverrides {
+                    mtu: Some(valid),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            assert_eq!(cfg.interface.mtu, Some(valid));
+        }
     }
 
     #[test]
