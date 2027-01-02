@@ -8,6 +8,8 @@ use std::time::Duration;
 use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox as sandbox_entity;
+#[cfg(all(windows, feature = "local"))]
+use crate::runtime::launch_contract::{WindowsLogRotation, resolve_launch_runtime};
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     context::{
@@ -920,6 +922,21 @@ impl SandboxRecord {
         }
     }
 
+    /// Refuse invalid or unsupported Windows rotation before stopping a live VM.
+    /// The CLI and SDK both use this check. Spawn checks the selected binary again.
+    #[cfg(all(windows, feature = "local"))]
+    pub async fn preflight_restart(&self) -> MicrosandboxResult<()> {
+        if let Some(local) = self.backend.as_local()
+            && WindowsLogRotation::configured()? == WindowsLogRotation::Required
+        {
+            let runtime = resolve_launch_runtime(local.config()).await?;
+            WindowsLogRotation::Required
+                .enabled(&runtime.msb_path)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Restart this exact sandbox using default graceful options.
     pub async fn restart(&self) -> MicrosandboxResult<Sandbox> {
         self.restart_with(RestartOptions::default()).await
@@ -1098,6 +1115,8 @@ pub(crate) async fn restart_by_stop_and_start(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             RestartAction::StopThenStart => {
+                #[cfg(all(windows, feature = "local"))]
+                current.preflight_restart().await?;
                 stop_for_convergence(&current, options.force, options.timeout).await?;
                 break current;
             }

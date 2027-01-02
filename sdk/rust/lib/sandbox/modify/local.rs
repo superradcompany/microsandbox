@@ -41,7 +41,9 @@ use crate::db::entity::{
 };
 use crate::error::{Operation, UnsupportedReason};
 use crate::runtime::SpawnMode;
-use crate::runtime::launch_contract::{validate_runtime_config, validate_runtime_workdir};
+use crate::runtime::launch_contract::{
+    validate_offline_config, validate_runtime_config, validate_runtime_workdir,
+};
 use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
@@ -1806,12 +1808,6 @@ fn adds_disk_or_named_mount(patch: &SandboxModificationPatch) -> bool {
     })
 }
 
-/// Whether the installed runtime must accept the prospective config: a restart
-/// launches it, and mount changes are checked even when persisted for later.
-fn runtime_check_required(patch: &SandboxModificationPatch, restart_required: bool) -> bool {
-    restart_required || !patch.mounts.is_empty()
-}
-
 /// Check that the installed runtime can launch the prospective config. Apply
 /// and dry runs share this so a clean plan cannot hide a runtime refusal.
 async fn validate_prospective_runtime(
@@ -1820,11 +1816,14 @@ async fn validate_prospective_runtime(
     patch: &SandboxModificationPatch,
     restart_required: bool,
 ) -> MicrosandboxResult<()> {
-    if !runtime_check_required(patch, restart_required) {
-        return Ok(());
+    if restart_required {
+        return validate_runtime_config(prospective, local.config()).await;
     }
-
-    validate_runtime_config(prospective, local.config()).await
+    // Mounts are checked even when the change is only saved for a later boot.
+    if !patch.mounts.is_empty() {
+        return validate_offline_config(prospective, local.config()).await;
+    }
+    Ok(())
 }
 
 fn plan_requires_restart(plan: &SandboxModificationPlan) -> bool {

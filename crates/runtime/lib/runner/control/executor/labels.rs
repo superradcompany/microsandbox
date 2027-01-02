@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use super::RuntimeControlExecutor;
 use crate::control::RuntimeLifecycle;
 use crate::retention::{RetentionJournal, RetentionTransition, catalog_file_identity};
+use crate::runner::logging::stderr;
 use crate::runner::workload_control::{WORKLOAD_CONTROL_ID, WorkloadControl};
 
 //--------------------------------------------------------------------------------------------------
@@ -589,6 +590,9 @@ async fn update_labels_plan(
             "configuration_not_applied",
             "active run changed before label publication",
         ));
+    }
+    if !set.is_empty() || !remove.is_empty() {
+        stderr::update_labels(owner.sandbox_id, owner.run_id, &after);
     }
     if let Some((guest, message, gate)) = guest_update {
         // Catalog writes are complete. The runtime settles the guest even if the

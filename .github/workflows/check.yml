@@ -823,6 +823,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features net,runner -p microsandbox-runtime --lib --target ${{ matrix.rust_target }} -- `
+            runner::logging:: `
             test_bind_rootfs_backend_exposes_host_file_and_init `
             checkpoint::coordinator::tests `
             checkpoint::local_memory::tests `
@@ -842,6 +843,10 @@ jobs:
             config_paths `
             metrics_lookup `
             volume::fs `
+            runtime::launch_contract::tests::windows_ `
+            logs::cursor::tests:: `
+            logs::stream::tests::catch `
+            logs::stream::tests::windows_ `
             runtime::spawn::tests::windows_ `
             image::cleanup::tests `
             context::local::snapshot::group::capture::tests `
@@ -857,6 +862,11 @@ jobs:
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
           cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
+
+      - name: Test Windows runtime log rotation and resume
+        shell: pwsh
+        run: |
+          cargo +stable test --no-default-features --features local,net -p microsandbox --test unit --target ${{ matrix.rust_target }} log_stream::
 
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
@@ -996,7 +1006,7 @@ jobs:
         if: matrix.component == 'CLI'
         shell: pwsh
         env:
-          RUSTFLAGS: -C target-feature=+crt-static
+          RUSTFLAGS: -C target-feature=+crt-static --cfg tracing_unstable
         run: |
           $ErrorActionPreference = "Stop"
           cargo +stable build --profile ci --no-default-features --features embed-binaries,net,ssh,keyring -p microsandbox-cli --target ${{ matrix.rust_target }}

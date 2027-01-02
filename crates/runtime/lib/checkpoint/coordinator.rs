@@ -687,12 +687,12 @@ impl CheckpointCoordinator {
                 return Err(Failure::post_journal(error));
             }
         }
-        let pause_us = paused_at.elapsed().as_micros();
+        let pause_us = paused_at.elapsed().as_micros() as u64;
         match result {
             Ok((captured, owned_volumes, configuration_receipt)) => {
                 tracing::info!(target: "microsandbox_checkpoint_timing", operation = "capture_disk",
                     checkpoint_id, source_already_paused = user_pause.is_some(), pause_us,
-                    total_us = started.elapsed().as_micros(), "disk-only checkpoint timing");
+                    total_us = started.elapsed().as_micros() as u64, "disk-only checkpoint timing");
                 Ok(crate::control::DiskCheckpointControlState {
                     configuration: configuration_receipt.map(|receipt| receipt.publish()),
                     checkpoint_id: checkpoint_id.into(),
@@ -870,7 +870,7 @@ impl CheckpointCoordinator {
             self.network_resource_binding.as_ref(),
         )
         .map_err(CheckpointFailure::before_pause)?;
-        let admission_us = admission_started.elapsed().as_micros();
+        let admission_us = admission_started.elapsed().as_micros() as u64;
         let staging_started = Instant::now();
         let final_path = local_destination
             .map(Path::to_path_buf)
@@ -889,7 +889,7 @@ impl CheckpointCoordinator {
             ));
         microsandbox_utils::private_file::create_private_directory(&staging)
             .map_err(CheckpointFailure::before_pause)?;
-        let staging_us = staging_started.elapsed().as_micros();
+        let staging_us = staging_started.elapsed().as_micros() as u64;
 
         // Preparing an immutable baseline does not read live guest RAM. Keep this potentially
         // RAM-sized copy outside the freeze/pause window; dirty tracking continues until the
@@ -939,9 +939,9 @@ impl CheckpointCoordinator {
         } else {
             None
         };
-        let memory_prepare_us = memory_prepare_started.elapsed().as_micros();
+        let memory_prepare_us = memory_prepare_started.elapsed().as_micros() as u64;
         if let Some(prepared) = &prepared_local_memory {
-            tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_prepare", prepare_us = prepared.prepare_us, baseline_bytes = prepared.baseline_bytes, reflink = prepared.reflink, ram_backed = prepared.ram_backed, "prepared immutable RAM backing before workload freeze");
+            tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_prepare", prepare_us = prepared.prepare_us as u64, baseline_bytes = prepared.baseline_bytes, reflink = prepared.reflink, ram_backed = prepared.ram_backed, "prepared immutable RAM backing before workload freeze");
         }
 
         // The guest latch is acquired while vCPUs can still service agentd.
@@ -973,7 +973,7 @@ impl CheckpointCoordinator {
                 &acquired_workload
             }
         };
-        let freeze_us = freeze_started.elapsed().as_micros();
+        let freeze_us = freeze_started.elapsed().as_micros() as u64;
         if !workload.covers(&required_mounts) {
             let _ = std::fs::remove_dir_all(&staging);
             if user_pause.is_none() {
@@ -1003,7 +1003,7 @@ impl CheckpointCoordinator {
                 };
             }
         };
-        let pause_barrier_us = pause_started.elapsed().as_micros();
+        let pause_barrier_us = pause_started.elapsed().as_micros() as u64;
         let paused_capture_started = Instant::now();
         let paused = self.capture_paused(
             vm,
@@ -1020,7 +1020,7 @@ impl CheckpointCoordinator {
             configuration,
             workload.resources.as_ref(),
         );
-        let paused_capture_us = paused_capture_started.elapsed().as_micros();
+        let paused_capture_us = paused_capture_started.elapsed().as_micros() as u64;
         for directory in self.owned_directories.values() {
             let _ = directory.cancel_capture();
         }
@@ -1062,7 +1062,7 @@ impl CheckpointCoordinator {
                 false
             }
         };
-        let baseline_publish_us = baseline_started.elapsed().as_micros();
+        let baseline_publish_us = baseline_started.elapsed().as_micros() as u64;
         let resume_started = Instant::now();
         if user_pause.is_none()
             && let Err(error) = vm.resume(pause)
@@ -1074,8 +1074,8 @@ impl CheckpointCoordinator {
                 published: Some(Box::new(captured.result)),
             });
         }
-        let resume_us = resume_started.elapsed().as_micros();
-        let vm_pause_window_us = vm_pause_window_started.elapsed().as_micros();
+        let resume_us = resume_started.elapsed().as_micros() as u64;
+        let vm_pause_window_us = vm_pause_window_started.elapsed().as_micros() as u64;
         let thaw_started = Instant::now();
         if user_pause.is_none()
             && let Err(error) = self.thaw_workload(workload)
@@ -1094,8 +1094,8 @@ impl CheckpointCoordinator {
                 published: Some(Box::new(captured.result)),
             });
         }
-        let thaw_us = thaw_started.elapsed().as_micros();
-        let workload_unavailable_us = workload_unavailable_started.elapsed().as_micros();
+        let thaw_us = thaw_started.elapsed().as_micros() as u64;
+        let workload_unavailable_us = workload_unavailable_started.elapsed().as_micros() as u64;
         if let (Some(cache), Some(memory_manifest)) =
             (&self.memory_cache, &captured.memory_manifest)
         {
@@ -1132,7 +1132,7 @@ impl CheckpointCoordinator {
             })();
             match prepared {
                 Ok(cached) => {
-                    tracing::info!(target: "microsandbox_checkpoint_timing", operation = "memory_cache", prepare_us = cached.prepare_us, cache_hit = cached.cache_hit, reflink = cached.reflink, "prepared immutable capture cache");
+                    tracing::info!(target: "microsandbox_checkpoint_timing", operation = "memory_cache", prepare_us = cached.prepare_us as u64, cache_hit = cached.cache_hit, reflink = cached.reflink, "prepared immutable capture cache");
                     self.cached_baseline = Some((memory_manifest.clone(), cached));
                 }
                 Err(error) => {
@@ -1157,29 +1157,29 @@ impl CheckpointCoordinator {
             source_already_paused = user_pause.is_some(),
             checkpoint_id,
             memory_prepare_us,
-            memory_paused_prepare_us = captured.timings.memory_paused_prepare_us,
-            memory_finish_us = captured.timings.memory_finish_us,
+            memory_paused_prepare_us = captured.timings.memory_paused_prepare_us as u64,
+            memory_finish_us = captured.timings.memory_finish_us as u64,
             memory_mode = ?captured.result.memory_mode,
             memory_logical_bytes = captured.result.memory_logical_bytes,
             memory_emitted_bytes = captured.result.memory_emitted_bytes,
             guest_bytes_read = captured.timings.guest_bytes_read,
             unplugged_bytes_skipped = captured.timings.unplugged_bytes_skipped,
-            total_us = total_started.elapsed().as_micros(),
+            total_us = total_started.elapsed().as_micros() as u64,
             admission_us,
             staging_us,
             freeze_us,
             pause_barrier_us,
             paused_capture_us,
-            execution_us = captured.timings.execution_us,
-            devices_us = captured.timings.devices_us,
-            managed_disk_us = captured.timings.managed_disk_us,
-            memory_plan_us = captured.timings.memory_plan_us,
-            memory_capture_us = captured.timings.memory_capture_us,
-            extent_overlay_us = captured.timings.extent_overlay_us,
-            memory_manifest_us = captured.timings.memory_manifest_us,
-            checkpoint_publish_us = captured.timings.checkpoint_publish_us,
-            pipeline_wait_us = captured.timings.pipeline_wait_us,
-            object_persist_worker_us = captured.timings.object_persist_worker_us,
+            execution_us = captured.timings.execution_us as u64,
+            devices_us = captured.timings.devices_us as u64,
+            managed_disk_us = captured.timings.managed_disk_us as u64,
+            memory_plan_us = captured.timings.memory_plan_us as u64,
+            memory_capture_us = captured.timings.memory_capture_us as u64,
+            extent_overlay_us = captured.timings.extent_overlay_us as u64,
+            memory_manifest_us = captured.timings.memory_manifest_us as u64,
+            checkpoint_publish_us = captured.timings.checkpoint_publish_us as u64,
+            pipeline_wait_us = captured.timings.pipeline_wait_us as u64,
+            object_persist_worker_us = captured.timings.object_persist_worker_us as u64,
             object_packs = captured.timings.object_packs,
             peak_in_flight_bytes = captured.timings.peak_in_flight_bytes,
             object_hashed_bytes = captured.timings.object_hashed_bytes,
@@ -1767,7 +1767,7 @@ impl CheckpointCoordinator {
                 // links and bounded metadata are installed before acknowledging the capture.
                 publish_local_branch(staging, final_path, &bytes)
                     .map_err(CheckpointFailure::resumable)?;
-                tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_capture", incremental, reflink, capture_us = timings.memory_capture_us, paused_prepare_us = timings.memory_paused_prepare_us, finish_us = timings.memory_finish_us, guest_bytes_read = stats.guest_bytes_read, unplugged_bytes_skipped = stats.unplugged_bytes_skipped);
+                tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_capture", incremental, reflink, capture_us = timings.memory_capture_us as u64, paused_prepare_us = timings.memory_paused_prepare_us as u64, finish_us = timings.memory_finish_us as u64, guest_bytes_read = stats.guest_bytes_read, unplugged_bytes_skipped = stats.unplugged_bytes_skipped);
                 Ok((memory, stats))
             })();
             let (memory, stats) = match captured {

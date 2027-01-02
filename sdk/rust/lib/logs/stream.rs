@@ -90,32 +90,93 @@ impl RotationConfig {
         }
     }
 
-    /// Find which rotation slot currently holds the file with the
-    /// given inode generation, or `None` if it has rotated out of
-    /// the retention window.
-    async fn find_index(&self, wanted: u64) -> Option<usize> {
-        for index in 0..=self.max_index {
-            if let Some(found) = FileHandle::generation_of_path(&self.path(index)).await
-                && found == wanted
-            {
-                return Some(index);
-            }
-        }
-        None
+    async fn open_file(&self, index: usize) -> MicrosandboxResult<Option<FileHandle>> {
+        FileHandle::open(
+            &self.path(index),
+            &self.host_file_policy,
+            #[cfg(windows)]
+            self.rotates(),
+        )
+        .await
     }
 
-    /// Queue rotated slots oldest first. A missing slot breaks the text
-    /// stream, so an unfinished line cannot be joined across the gap.
-    async fn queue_rotated(
-        &self,
-        max_index: usize,
-        backfill: &mut VecDeque<Option<FileHandle>>,
-    ) -> MicrosandboxResult<()> {
-        for index in (1..=max_index).rev() {
-            let src = FileHandle::open(&self.path(index), &self.host_file_policy).await?;
-            backfill.push_back(src);
+    async fn generation(&self, index: usize) -> MicrosandboxResult<Option<u64>> {
+        // Windows file IDs are available only through an open handle.
+        #[cfg(windows)]
+        if self.rotates() {
+            return Ok(self.open_file(index).await?.map(|file| file.inode));
         }
-        Ok(())
+        Ok(FileHandle::generation_of_path(&self.path(index)).await)
+    }
+
+    /// Pin the whole readable range before returning any history. A rotation
+    /// between two opens can otherwise skip a generation or add it twice.
+    async fn open_chain(
+        &self,
+        resume: Option<FilePosition>,
+        joins_rotated_text: bool,
+    ) -> MicrosandboxResult<VecDeque<Option<FileHandle>>> {
+        // Limit retries if the writer is rotating faster than we can open files.
+        const ATTEMPTS: usize = 4;
+        'retry: for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(1 << (attempt - 1))).await;
+            }
+            let mut chain = VecDeque::new();
+            for index in 0..=self.max_index {
+                let file = self.open_file(index).await?;
+                let matched = matches!((&file, resume), (Some(src), Some(pos)) if src.inode == pos.generation);
+                chain.push_front(file);
+                if matched {
+                    break;
+                }
+            }
+
+            // Include gaps in the check. They break partial text lines and
+            // can also indicate a rename in progress.
+            for (index, slot) in chain.iter().rev().enumerate() {
+                if self.generation(index).await? != slot.as_ref().map(|file| file.inode) {
+                    continue 'retry;
+                }
+            }
+
+            if let Some(pos) = resume {
+                let Some(file) = chain
+                    .front_mut()
+                    .and_then(Option::as_mut)
+                    .filter(|file| file.inode == pos.generation)
+                else {
+                    return Err(MicrosandboxError::InvalidCursor(format!(
+                        "{} generation {} is not in the current rotation chain. Restart from retained logs",
+                        self.filename, pos.generation
+                    )));
+                };
+                if pos.offset > file.file.metadata().await?.len() {
+                    return Err(MicrosandboxError::InvalidCursor(format!(
+                        "{} position is past the end of the file. Restart from retained logs",
+                        self.filename
+                    )));
+                }
+                file.offset = pos.offset;
+            }
+
+            // A writer shifts .1 to .2 before moving the active file to .1.
+            // Don't discard an unfinished line across this temporary gap.
+            // A missing active file is fine: .1 can already contain new data.
+            let mut retained = chain.iter().skip_while(|slot| slot.is_none());
+            let gap = retained.any(Option::is_none) && retained.any(Option::is_some);
+            // Only fresh JSONL replay can safely skip a missing file.
+            // Text may have a partial line on either side of the gap.
+            if gap && (joins_rotated_text || resume.is_some() || attempt + 1 < ATTEMPTS) {
+                continue 'retry;
+            }
+
+            return Ok(chain);
+        }
+        Err(MicrosandboxError::Runtime(format!(
+            "{} rotation chain is incomplete or changing. Retry the log stream",
+            self.filename
+        )))
     }
 }
 
@@ -280,6 +341,14 @@ impl LogEngine {
         follow: FollowMode,
         host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
+        if let LogStreamStart::From(cursor) = start
+            && cursor.windows_file_ids != cfg!(windows)
+            && LogCursor::has_file_position(&cursor.positions)
+        {
+            return Err(MicrosandboxError::InvalidCursor(
+                "this cursor uses incompatible file identifiers. After a Windows SDK upgrade, restart from the beginning of retained logs and save a new cursor".into(),
+            ));
+        }
         let since = match start {
             LogStreamStart::Since(t) => Some(*t),
             _ => None,
@@ -329,9 +398,7 @@ impl LogEngine {
     /// that entry reflects the complete cross-source state at emit
     /// time.
     fn snapshot_cursor(&self) -> LogCursor {
-        LogCursor {
-            positions: self.readers.iter().map(|r| r.last_position).collect(),
-        }
+        LogCursor::local(self.readers.iter().map(|r| r.last_position).collect())
     }
 
     pub(crate) async fn drain_sorted_snapshot(
@@ -357,9 +424,7 @@ impl LogEngine {
         let mut positions = self.initial_positions.clone();
         for entry in &mut entries {
             positions[entry.reader_idx] = entry.position;
-            entry.entry.cursor = LogCursor {
-                positions: positions.clone(),
-            };
+            entry.entry.cursor = LogCursor::local(positions.clone());
         }
 
         Ok((entries.into_iter().map(|e| e.entry).collect(), end_cursor))
@@ -520,7 +585,6 @@ impl FollowMode {
 //--------------------------------------------------------------------------------------------------
 
 struct Reader {
-    primary_path: PathBuf,
     parser: ParserKind,
     rotation: RotationConfig,
     backfill: VecDeque<Option<FileHandle>>,
@@ -547,7 +611,6 @@ impl Reader {
             filename: config.filename.to_string(),
             max_index: config.max_rotation_index,
         };
-        let primary_path = rotation.path(0);
         let parser = match config.format {
             LogFileFormat::Jsonl => ParserKind::Jsonl {
                 sources: sources.to_vec(),
@@ -561,53 +624,36 @@ impl Reader {
             ));
         }
 
-        let mut backfill = VecDeque::new();
-        let mut initial_live_offset = 0u64;
-        let mut live = None;
-
-        if rotation.rotates() {
-            let resuming_from_cursor = matches!(start, LogStreamStart::From(_))
-                && initial_position != FilePosition::default();
-            if resuming_from_cursor {
-                let Some(index) = rotation.find_index(initial_position.generation).await else {
-                    return Err(MicrosandboxError::InvalidCursor(format!(
-                        "{} generation {} is not in the current rotation chain",
-                        config.filename, initial_position.generation
-                    )));
-                };
-                let path = rotation.path(index);
-                let src = FileHandle::open(&path, &rotation.host_file_policy).await?;
-                let Some(mut src) = src.filter(|src| src.inode == initial_position.generation)
-                else {
-                    return Err(MicrosandboxError::InvalidCursor(format!(
-                        "{} rotated while opening the cursor. Retry with the same cursor",
-                        config.filename,
-                    )));
-                };
-                src.offset = initial_position.offset;
-                if index == 0 {
-                    live = Some(src);
-                } else {
-                    backfill.push_back(Some(src));
-                    rotation.queue_rotated(index - 1, &mut backfill).await?;
-                }
-            } else {
-                rotation
-                    .queue_rotated(rotation.max_index, &mut backfill)
-                    .await?;
-            }
-        } else {
-            initial_live_offset = initial_position.offset;
-        }
-
-        Ok(Self {
-            primary_path,
+        let mut reader = Self {
             parser,
             rotation,
-            backfill,
-            live,
-            initial_live_offset,
-        })
+            backfill: VecDeque::new(),
+            live: None,
+            initial_live_offset: initial_position.offset,
+        };
+        if reader.rotation.rotates() {
+            let resume = (matches!(start, LogStreamStart::From(_))
+                && initial_position != FilePosition::default())
+            .then_some(initial_position);
+            reader.pin_chain(resume).await?;
+        }
+        Ok(reader)
+    }
+
+    async fn pin_chain(&mut self, resume: Option<FilePosition>) -> MicrosandboxResult<()> {
+        self.backfill = self
+            .rotation
+            .open_chain(resume, self.parser.joins_rotated_text())
+            .await?;
+        // If the writer is between rename and create, keep the newest
+        // available file as the anchor for subsequent rotations.
+        while let Some(slot) = self.backfill.pop_back() {
+            if slot.is_some() {
+                self.live = slot;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Read rotated files first, then the live file. A live file can
@@ -616,17 +662,19 @@ impl Reader {
         &mut self,
         since: Option<DateTime<Utc>>,
     ) -> MicrosandboxResult<ParsedChunk> {
+        if self.live.is_none() && self.rotation.rotates() {
+            self.pin_chain(None).await?;
+            if self.live.is_none() {
+                return Ok(ParsedChunk::default());
+            }
+        }
+
         while let Some(slot) = self.backfill.front_mut() {
             if let Some(src) = slot {
                 let mut chunk = self.parser.parse_from(src, since).await?;
                 if chunk.made_progress {
                     if self.parser.joins_rotated_text() {
-                        for (_, position) in &mut chunk.entries {
-                            position.rotated_runtime = true;
-                        }
-                        if let Some(position) = &mut chunk.position {
-                            position.rotated_runtime = true;
-                        }
+                        chunk.mark_rotated_runtime();
                     }
                     return Ok(chunk);
                 }
@@ -637,9 +685,7 @@ impl Reader {
         }
 
         if self.live.is_none() {
-            let Some(mut src) =
-                FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
-            else {
+            let Some(mut src) = self.rotation.open_file(0).await? else {
                 return Ok(ParsedChunk::default());
             };
             src.offset = self.initial_live_offset;
@@ -647,67 +693,53 @@ impl Reader {
         }
 
         let live = self.live.as_mut().unwrap();
-        let chunk = self.parser.parse_from(live, since).await?;
+        let mut chunk = self.parser.parse_from(live, since).await?;
         if chunk.made_progress {
+            if self.parser.joins_rotated_text()
+                && self.rotation.generation(0).await? != Some(live.inode)
+            {
+                chunk.mark_rotated_runtime();
+            }
             return Ok(chunk);
         }
 
-        let current_inode = FileHandle::generation_of_path(&self.primary_path).await;
-        if current_inode.is_none() || current_inode == Some(live.inode) {
+        let current_inode = self.rotation.generation(0).await?;
+        if current_inode == Some(live.inode) {
             return Ok(chunk);
         }
-
         if !self.rotation.rotates() {
             return self.replace_live().await;
         }
 
-        let Some(rotation_index) = self.rotation.find_index(live.inode).await else {
-            return Err(MicrosandboxError::MissedRotation {
-                dropped_from_offset: live.offset,
-            });
-        };
-        self.handle_rotation(rotation_index).await
-    }
+        // Reopen from the exact byte we drained, including any partial
+        // text buffered by the parser. The previous file may have grown
+        // between our EOF read and the rename. Pin and verify every newer
+        // file even if the writer hasn't recreated the active path yet.
+        let previous = FilePosition::new(live.inode, live.offset);
+        match self.pin_chain(Some(previous)).await {
+            Err(MicrosandboxError::InvalidCursor(_)) => {
+                return Err(MicrosandboxError::MissedRotation {
+                    dropped_from_offset: previous.offset,
+                });
+            }
+            result => result?,
+        }
+        if !self.backfill.is_empty() {
+            chunk.made_progress = true;
+            return Ok(chunk);
+        }
 
-    /// Open the files that follow the previous live file, then check
-    /// that another rotation didn't shift the slots while we opened them.
-    async fn handle_rotation(&mut self, rotation_index: usize) -> MicrosandboxResult<ParsedChunk> {
-        let mut backfill = VecDeque::new();
-        self.rotation
-            .queue_rotated(rotation_index.saturating_sub(1), &mut backfill)
-            .await?;
-        let Some(new_live) =
-            FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
-        else {
-            return Ok(ParsedChunk::default());
-        };
-
-        let previous_live_inode = self
+        // We caught the writer between rename and create. Recheck the
+        // old file for a final append between the EOF read and rename.
+        let latest = self
             .live
-            .as_ref()
-            .expect("rotation needs a live file")
-            .inode;
-        let previous_slot = self.rotation.path(rotation_index);
-        if FileHandle::generation_of_path(&previous_slot).await != Some(previous_live_inode) {
-            // Keep the old reader and retry from its inode. The writer shifts
-            // this slot before the newer ones we just opened.
-            return Ok(ParsedChunk {
-                made_progress: true,
-                ..Default::default()
-            });
-        }
-
-        let previous_live = self.live.replace(new_live);
+            .as_mut()
+            .expect("a verified resume always has a file");
+        let mut tail = self.parser.parse_from(latest, since).await?;
         if self.parser.joins_rotated_text() {
-            // The writer can append between our EOF read and the rename.
-            backfill.push_front(previous_live);
+            tail.mark_rotated_runtime();
         }
-        self.backfill = backfill;
-
-        Ok(ParsedChunk {
-            made_progress: true,
-            ..Default::default()
-        })
+        Ok(tail)
     }
 
     /// Non-rotating file's inode changed (e.g. truncate + rewrite):
@@ -715,9 +747,7 @@ impl Reader {
     /// previous inode that wasn't read is lost by design — this
     /// case is reserved for files that don't promise retention.
     async fn replace_live(&mut self) -> MicrosandboxResult<ParsedChunk> {
-        if let Some(src) =
-            FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
-        {
+        if let Some(src) = self.rotation.open_file(0).await? {
             self.live = Some(src);
         }
         Ok(ParsedChunk::default())
@@ -749,7 +779,7 @@ mod tests {
         LogFileConfig {
             filename: "runtime.log",
             format: LogFileFormat::Text,
-            max_rotation_index: if cfg!(unix) { 4 } else { 0 },
+            max_rotation_index: 4,
             produces: &[LogSource::System],
         },
         LogFileConfig {
@@ -900,7 +930,177 @@ mod tests {
         assert_eq!(second.data, Bytes::from("second".as_bytes()));
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_rejects_unverifiable_legacy_positions_before_and_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("runtime.log");
+        std::fs::write(&active, b"first\n").unwrap();
+        let exec = dir.path().join("exec.log");
+        std::fs::write(&exec, b"output\n").unwrap();
+        // v0.8.7 used a hash of creation time and length as the generation.
+        let legacy_exec = FileHandle::generation_of_meta(&exec.metadata().unwrap());
+        let cursor = LogCursor {
+            windows_file_ids: false,
+            positions: vec![FilePosition::new(legacy_exec, 7)],
+        };
+        let opts = LogStreamOptions {
+            start: LogStreamStart::From(cursor.to_string().parse().unwrap()),
+            ..Default::default()
+        };
+        let result = make_state(dir.path().to_owned(), &opts).await;
+        assert!(
+            matches!(result, Err(MicrosandboxError::InvalidCursor(message)) if message.contains("save a new cursor"))
+        );
+
+        let legacy = FileHandle::generation_of_meta(&active.metadata().unwrap());
+        let cursor = LogCursor {
+            windows_file_ids: false,
+            positions: vec![
+                FilePosition::default(),
+                FilePosition::new(legacy, 6),
+                FilePosition::default(),
+            ],
+        };
+        let opts = LogStreamOptions {
+            sources: vec![LogSource::System],
+            start: LogStreamStart::From(cursor.to_string().parse().unwrap()),
+            ..Default::default()
+        };
+        let result = make_state(dir.path().to_owned(), &opts).await;
+        assert!(
+            matches!(result, Err(MicrosandboxError::InvalidCursor(message)) if message.contains("save a new cursor"))
+        );
+
+        std::fs::rename(&active, dir.path().join("runtime.log.1")).unwrap();
+        std::fs::write(&active, b"other\n").unwrap();
+        let result = make_state(dir.path().to_owned(), &opts).await;
+        assert!(
+            matches!(result, Err(MicrosandboxError::InvalidCursor(message)) if message.contains("save a new cursor"))
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_incomplete_rotation_before_initial_text_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("runtime.log");
+        std::fs::write(dir.path().join("runtime.log.2"), b"check").unwrap();
+        std::fs::write(&active, b"point\n").unwrap();
+
+        for start in [
+            LogStreamStart::Beginning,
+            LogStreamStart::Since(DateTime::UNIX_EPOCH),
+        ] {
+            for follow in [false, true] {
+                let options = LogStreamOptions {
+                    sources: vec![LogSource::System],
+                    start: start.clone(),
+                    follow,
+                    ..Default::default()
+                };
+                let result = make_state(dir.path().to_owned(), &options).await;
+                assert!(
+                    matches!(result, Err(MicrosandboxError::Runtime(message)) if message.contains("Retry the log stream"))
+                );
+            }
+        }
+
+        std::fs::rename(&active, dir.path().join("runtime.log.1")).unwrap();
+        std::fs::write(&active, b"next\n").unwrap();
+        let options = LogStreamOptions {
+            sources: vec![LogSource::System],
+            ..Default::default()
+        };
+        let state = make_state(dir.path().to_owned(), &options).await.unwrap();
+        let (lines, _) = state.drain_sorted_snapshot().await.unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].data, "checkpoint\n");
+        assert_eq!(lines[1].data, "next\n");
+    }
+
+    #[tokio::test]
+    async fn catch_up_reads_newer_backups_before_the_active_file_is_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("runtime.log");
+        let backup = dir.path().join("runtime.log.1");
+        std::fs::write(&active, b"first\ncheck").unwrap();
+        let mut reader = Reader::open(
+            &LOG_FILES[1],
+            dir.path(),
+            &[LogSource::System],
+            &LogStreamStart::Beginning,
+            FilePosition::default(),
+            HostFilePolicy::Standard,
+        )
+        .await
+        .unwrap();
+        let first = reader.read_chunk(None).await.unwrap();
+        assert_eq!(first.entries[0].0.data, "first\n");
+
+        // The next rotation has renamed the active file, but has not
+        // created its replacement. The second file is already readable.
+        std::fs::rename(&active, dir.path().join("runtime.log.2")).unwrap();
+        std::fs::write(&backup, b"point\n").unwrap();
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            let chunk = reader.read_chunk(None).await.unwrap();
+            for (entry, pos) in chunk.entries {
+                assert!(pos.rotated_runtime);
+                lines.push(entry.data);
+            }
+            if !chunk.made_progress {
+                break;
+            }
+        }
+        assert_eq!(lines, ["checkpoint\n"]);
+        assert!(!reader.read_chunk(None).await.unwrap().made_progress);
+
+        std::fs::write(&active, b"third\n").unwrap();
+        assert!(reader.read_chunk(None).await.unwrap().made_progress);
+        let third = reader.read_chunk(None).await.unwrap();
+        assert_eq!(third.entries[0].0.data, "third\n");
+        assert!(!third.entries[0].1.rotated_runtime);
+    }
+
+    #[tokio::test]
+    async fn catch_up_preserves_a_split_line_while_a_backup_is_moving() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("runtime.log");
+        std::fs::write(&active, b"check").unwrap();
+        let mut reader = Reader::open(
+            &LOG_FILES[1],
+            dir.path(),
+            &[LogSource::System],
+            &LogStreamStart::Beginning,
+            FilePosition::default(),
+            HostFilePolicy::Standard,
+        )
+        .await
+        .unwrap();
+        assert!(reader.read_chunk(None).await.unwrap().made_progress);
+
+        // Freeze the writer between .1 -> .2 and active -> .1. A bounded
+        // retry must not consume the suffix, reset the line or report EOF.
+        std::fs::rename(&active, dir.path().join("runtime.log.2")).unwrap();
+        std::fs::write(&active, b"point\n").unwrap();
+        let result = reader.read_chunk(None).await;
+        assert!(
+            matches!(result, Err(MicrosandboxError::Runtime(message)) if message.contains("rotation chain"))
+        );
+
+        std::fs::rename(&active, dir.path().join("runtime.log.1")).unwrap();
+        std::fs::write(&active, b"third\n").unwrap();
+        let mut lines = Vec::new();
+        loop {
+            let chunk = reader.read_chunk(None).await.unwrap();
+            if !chunk.made_progress {
+                break;
+            }
+            lines.extend(chunk.entries.into_iter().map(|(entry, _)| entry.data));
+        }
+        assert_eq!(lines, ["checkpoint\n", "third\n"]);
+    }
+
     #[tokio::test]
     async fn catches_up_when_rotation_shifts_the_slots_before_open() {
         for config in &LOG_FILES[..2] {
@@ -942,10 +1142,7 @@ mod tests {
             };
             rotate("second");
             rotate("third");
-            let previous_inode = reader.live.as_ref().unwrap().inode;
-            let stale_slot = reader.rotation.find_index(previous_inode).await.unwrap();
             rotate("fourth");
-            reader.handle_rotation(stale_slot).await.unwrap();
 
             let mut bodies = Vec::new();
             loop {
@@ -1003,9 +1200,7 @@ mod tests {
             "a",
             Some(1),
         )]);
-        let bogus = LogCursor {
-            positions: vec![FilePosition::new(u64::MAX, 0)],
-        };
+        let bogus = LogCursor::local(vec![FilePosition::new(u64::MAX, 0)]);
         let result = make_state(
             dir.path().to_path_buf(),
             &LogStreamOptions {

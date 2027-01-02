@@ -209,7 +209,7 @@ pub(super) async fn guard_target_storage(
     config: &SandboxConfig,
 ) -> MicrosandboxResult<CreationStorage> {
     LocalContext::validate_completed_restore(config)?;
-    launch_contract::validate_runtime_config(config, local.config()).await?;
+    launch_contract::validate_offline_config(config, local.config()).await?;
     owned_volumes::wait_for_disk_release(
         &local.sandboxes_dir().join(name),
         &config.spec.mounts,

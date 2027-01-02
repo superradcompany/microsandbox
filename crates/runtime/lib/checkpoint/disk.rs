@@ -272,7 +272,7 @@ impl RuntimeOwnedRootDisk {
                     None
                 };
             }
-            tracing::info!(target: "microsandbox_checkpoint_timing", operation = "root_journal_admission", reused_layers, hashed_layers, total_us = started.elapsed().as_micros(), "root journal admission timing");
+            tracing::info!(target: "microsandbox_checkpoint_timing", operation = "root_journal_admission", reused_layers, hashed_layers, total_us = started.elapsed().as_micros() as u64, "root journal admission timing");
             write_state(&state_path, &state)?;
             state
         };

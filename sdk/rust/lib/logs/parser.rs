@@ -9,13 +9,21 @@
 //! cross-file [`LogCursor`] from the per-file positions returned
 //! here.
 
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use microsandbox_utils::log_text::{base64_decode, split_leading_timestamp, strip_ansi};
 use serde::Deserialize;
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+};
 
 use crate::host_file::{self, HostFileAccess, HostFileKind, HostFilePolicy};
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -53,31 +61,39 @@ impl FileHandle {
     pub(super) async fn open(
         path: &Path,
         policy: &HostFilePolicy,
+        #[cfg(windows)] rotates: bool,
     ) -> MicrosandboxResult<Option<Self>> {
         let path = path.to_path_buf();
         let policy = policy.clone();
 
-        let file = match tokio::task::spawn_blocking(move || {
-            host_file::open(
+        tokio::task::spawn_blocking(move || {
+            let file = match host_file::open(
                 &path,
                 HostFileKind::Regular,
                 HostFileAccess::ReadOnly,
                 &policy,
-            )
+            ) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(MicrosandboxError::Io(e)),
+            };
+            #[cfg(windows)]
+            let inode = if rotates {
+                Self::windows_file_id(&file)?
+            } else {
+                Self::generation_of_meta(&file.metadata()?)
+            };
+            #[cfg(not(windows))]
+            let inode = Self::generation_of_meta(&file.metadata()?);
+
+            Ok(Some(Self {
+                file: tokio::fs::File::from_std(file),
+                inode,
+                offset: 0,
+            }))
         })
         .await
         .map_err(|error| MicrosandboxError::Runtime(format!("log open worker: {error}")))?
-        {
-            Ok(f) => tokio::fs::File::from_std(f),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(MicrosandboxError::Io(e)),
-        };
-        let inode = Self::inode_of_file(&file).await?;
-        Ok(Some(Self {
-            file,
-            inode,
-            offset: 0,
-        }))
     }
 
     /// Compute the file-identity discriminator (inode on Unix; a
@@ -102,6 +118,30 @@ impl FileHandle {
         h.finish()
     }
 
+    /// Fit the volume and file ID into the existing 64-bit cursor slot.
+    /// Like Unix inodes, both survive appends and renames.
+    #[cfg(windows)]
+    fn windows_file_id(file: &std::fs::File) -> MicrosandboxResult<u64> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the file owns a live handle and info is a writable FILE_ID_INFO.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let digest = Sha256::new()
+            .chain_update(info.VolumeSerialNumber.to_le_bytes())
+            .chain_update(info.FileId.Identifier)
+            .finalize();
+        Ok(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+    }
+
     /// Convenience: stat a path and return its current generation,
     /// or `None` if the path can't be stat'd.
     pub(super) async fn generation_of_path(path: &Path) -> Option<u64> {
@@ -109,12 +149,6 @@ impl FileHandle {
             .await
             .ok()
             .map(|m| Self::generation_of_meta(&m))
-    }
-
-    /// Inode of an already-open tokio file handle.
-    pub(super) async fn inode_of_file(file: &tokio::fs::File) -> MicrosandboxResult<u64> {
-        let meta = file.metadata().await.map_err(MicrosandboxError::Io)?;
-        Ok(Self::generation_of_meta(&meta))
     }
 
     /// Modification time of this open file, falling back to
@@ -196,6 +230,17 @@ pub(super) enum ParserKind {
     Text {
         continuation: Option<TextContinuation>,
     },
+}
+
+impl ParsedChunk {
+    pub(super) fn mark_rotated_runtime(&mut self) {
+        for (_, position) in &mut self.entries {
+            position.rotated_runtime = true;
+        }
+        if let Some(position) = &mut self.position {
+            position.rotated_runtime = true;
+        }
+    }
 }
 
 impl ParserKind {

@@ -305,6 +305,27 @@ pub fn verify_publication_parent(file: &File) -> io::Result<()> {
     windows::verify_policy(file, windows::Policy::Publication)
 }
 
+/// Verify a Unix directory before publishing new host-managed children beneath it.
+///
+/// Permit read and traverse access while excluding other writers and inherited macOS ACLs.
+#[cfg(unix)]
+pub fn verify_publication_parent(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::other(
+            "publication parent must be an owner-controlled directory",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    macos::verify(file)?;
+    Ok(())
+}
+
 /// Readable shared cache artifacts may grant read access, while their owner and all
 /// mutation rights have to remain under trusted host control.
 #[cfg(windows)]

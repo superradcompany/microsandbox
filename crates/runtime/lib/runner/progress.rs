@@ -1,12 +1,16 @@
 //! Startup telemetry on the existing PID pipe, independent of VM work.
 
 use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
+use super::logging::stderr;
+use crate::RuntimeError;
+use crate::boot_error::BootError;
 use crate::startup_progress::{StartupPhase, StartupProgress, StartupProgressCallback};
 
 //--------------------------------------------------------------------------------------------------
@@ -48,14 +52,30 @@ impl StartupFailureChannel {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Keep the last diagnostic visible even when the process exits immediately.
+pub(super) fn report_startup_error(log_dir: &Path, error: &RuntimeError) {
+    if let Err(write_error) = BootError::from_runtime_error(error).write_atomic(log_dir) {
+        write_failure_fallback(&write_error, error);
+        return;
+    }
+    stderr::write_startup_diagnostic(&format!("sandbox error: {error}\n"));
+}
+
 /// Publish the cause before triggering process exit, including asynchronous activation failures
 /// that do not unwind through `enter`. The creator must not replace these with a missing socket.
-pub(super) fn publish_failure(log_dir: &std::path::Path, error: &crate::RuntimeError) {
-    if let Err(write_error) =
-        crate::boot_error::BootError::from_runtime_error(error).write_atomic(log_dir)
-    {
-        tracing::error!(%write_error, %error, "failed to publish startup diagnostic");
+pub(super) fn publish_failure(log_dir: &Path, error: &RuntimeError, context: &'static str) {
+    if let Err(write_error) = BootError::from_runtime_error(error).write_atomic(log_dir) {
+        write_failure_fallback(&write_error, error);
+        return;
     }
+
+    tracing::error!(%error, "{context}");
+}
+
+fn write_failure_fallback(write_error: &std::io::Error, error: &RuntimeError) {
+    stderr::write_startup_diagnostic(&format!(
+        "failed to write boot-error.json: {write_error}\nsandbox error: {error}\n"
+    ));
 }
 
 pub(super) fn start(
@@ -116,7 +136,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use super::*;
-    use crate::boot_error::{BootError, BootErrorStage};
+    use crate::boot_error::BootErrorStage;
 
     #[test]
     fn preparation_task_teardown_cannot_overtake_boot_diagnostic() {
@@ -190,7 +210,7 @@ mod tests {
             "restored kernel rejected identity-and-clock activation; workloads remain frozen"
                 .into(),
         );
-        publish_failure(log_dir.path(), &error);
+        publish_failure(log_dir.path(), &error, "activate restored network");
         let saved = BootError::read(log_dir.path()).unwrap().unwrap();
         assert_eq!(saved.message, error.to_string());
     }

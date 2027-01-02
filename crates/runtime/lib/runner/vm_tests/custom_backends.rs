@@ -203,7 +203,8 @@ fn config(directory: &Path) -> Config {
         startup_pipe: None,
         #[cfg(unix)]
         parent_watchdog: None,
-        forward_output: false,
+        #[cfg(windows)]
+        rotate_runtime_log: false,
         idle_timeout_secs: None,
         max_duration_secs: None,
         metrics_sample_interval_ms: None,

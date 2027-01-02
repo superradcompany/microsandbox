@@ -1772,7 +1772,7 @@ impl AgentRelay {
                 "restored VM did not reach its construction pause".into(),
             ));
         };
-        let wait_paused_us = wait_paused_started.elapsed().as_micros();
+        let wait_paused_us = wait_paused_started.elapsed().as_micros() as u64;
         // Keep activation timing separate from construction I/O; wait_paused_us remains
         // available independently for diagnosing slow preparation.
         let total_started = Instant::now();
@@ -1791,7 +1791,7 @@ impl AgentRelay {
             generation_bytes,
             "prepared",
         )?;
-        let prepared_persist_us = prepared_persist_started.elapsed().as_micros();
+        let prepared_persist_us = prepared_persist_started.elapsed().as_micros() as u64;
         let generation_install_started = Instant::now();
         // With the guest clock off, publish only the new identity so the restored guest
         // continues from its captured wall clock instead of stepping to host time.
@@ -1804,12 +1804,12 @@ impl AgentRelay {
                     activation.description(),
                 ))
             })?;
-        let generation_install_us = generation_install_started.elapsed().as_micros();
+        let generation_install_us = generation_install_started.elapsed().as_micros() as u64;
         let resume_started = Instant::now();
         vm.resume(pause_generation).map_err(|error| {
             RuntimeError::Custom(format!("resume restored VM for activation: {error}"))
         })?;
-        let resume_us = resume_started.elapsed().as_micros();
+        let resume_us = resume_started.elapsed().as_micros() as u64;
 
         let generation_ack_started = Instant::now();
         match vm.wait_vm_generation_processed(request, RESTORE_ACTIVATION_TIMEOUT) {
@@ -1836,15 +1836,15 @@ impl AgentRelay {
                 ));
             }
         }
-        let generation_ack_us = generation_ack_started.elapsed().as_micros();
+        let generation_ack_us = generation_ack_started.elapsed().as_micros() as u64;
         self.kernel_clock_synchronized = activation == RestoreActivationMode::IdentityAndClock;
 
         let ready_started = Instant::now();
         self.install_restored_ready(restored)?;
-        let ready_us = ready_started.elapsed().as_micros();
+        let ready_us = ready_started.elapsed().as_micros() as u64;
         let thaw_started = Instant::now();
         self.thaw_restored_workload(restored)?;
-        let thaw_us = thaw_started.elapsed().as_micros();
+        let thaw_us = thaw_started.elapsed().as_micros() as u64;
         let activated_persist_started = Instant::now();
         persist_restore_activation(
             runtime_dir,
@@ -1852,7 +1852,7 @@ impl AgentRelay {
             generation_bytes,
             "activated",
         )?;
-        let activated_persist_us = activated_persist_started.elapsed().as_micros();
+        let activated_persist_us = activated_persist_started.elapsed().as_micros() as u64;
         if let Some(ref writer) = self.log_writer {
             writer.write_system("--- sandbox restored ---");
         }
@@ -1860,7 +1860,7 @@ impl AgentRelay {
             target: "microsandbox_checkpoint_timing",
             operation = "restore_activate",
             checkpoint_id = restored.attempt_id,
-            total_us = total_started.elapsed().as_micros(),
+            total_us = total_started.elapsed().as_micros() as u64,
             wait_paused_us,
             prepared_persist_us,
             generation_install_us,

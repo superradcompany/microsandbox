@@ -13,11 +13,19 @@
 //!
 //!     cargo nextest run -p microsandbox --test integration --run-ignored=only log_stream_e2e::
 
+#[cfg(all(unix, feature = "local"))]
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
 use microsandbox::Sandbox;
+#[cfg(feature = "local")]
+use microsandbox::logs::log_dir_for;
 use microsandbox::logs::{LogOptions, LogSource, LogStreamOptions, LogStreamStart};
+#[cfg(feature = "local")]
+use microsandbox::sandbox::DeploymentProfile;
+#[cfg(feature = "local")]
+use serde_json::Value;
 use test_utils::msb_test;
 
 const ALPINE: &str = "ghcr.io/superradcompany/ci/alpine";
@@ -26,6 +34,89 @@ async fn stop_and_remove(name: &str) {
     let handle = Sandbox::get(name).await.expect("get");
     handle.stop().await.expect("stop");
     Sandbox::remove(name).await.expect("remove");
+}
+
+/// Each event must reference the labels for its own boot, even after a live edit.
+#[cfg(feature = "local")]
+#[msb_test]
+async fn runtime_snapshots_match_the_multi_tenant_boot() {
+    let name = "log-stream-e2e-identity";
+    let sandbox = Sandbox::builder(name)
+        .image(ALPINE)
+        .cpus(1)
+        .memory(512)
+        .deployment_profile(DeploymentProfile::MultiTenant)
+        .log_level(microsandbox::LogLevel::Info)
+        .label("team", "payments")
+        .replace()
+        .create()
+        .await
+        .expect("create sandbox");
+
+    let logs = log_dir_for(name);
+    let boot_path = logs.with_file_name("runtime").join("runtime-boot-id");
+    let first_boot = std::fs::read_to_string(&boot_path).expect("first boot identity");
+    sandbox
+        .modify()
+        .label("team", "ops")
+        .apply()
+        .await
+        .expect("change labels live");
+
+    let restarted = sandbox.restart().await.expect("restart");
+    let second_boot = std::fs::read_to_string(&boot_path).expect("second boot identity");
+    restarted.stop().await.expect("stop");
+    let contents = std::fs::read_to_string(logs.join("runtime.v2.jsonl"));
+    Sandbox::remove(name).await.expect("remove");
+
+    assert_ne!(first_boot.trim(), second_boot.trim());
+    let contents = contents.expect("structured runtime log");
+    let mut snapshots = Vec::new();
+    let mut offset = 0;
+    let mut snapshot_offset = None;
+    for line in contents
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let row: Value = serde_json::from_str(line).expect("valid JSONL");
+        if row.get("labels").is_some() {
+            assert_eq!(row["sandbox.name"], name);
+            snapshots.push(row);
+            snapshot_offset = Some(offset);
+        } else {
+            let reference = row["label_offset"].as_u64().expect("event label offset");
+            assert_eq!(Some(reference), snapshot_offset);
+        }
+        offset += line.len() as u64;
+    }
+
+    // The first boot has startup, registered and relabeled snapshots.
+    // Restarting with unchanged labels still needs a new boot and run ID.
+    assert_eq!(snapshots.len(), 5, "{snapshots:?}");
+    for (snapshot, boot, team) in [
+        (&snapshots[0], &first_boot, "payments"),
+        (&snapshots[1], &first_boot, "payments"),
+        (&snapshots[2], &first_boot, "ops"),
+        (&snapshots[3], &second_boot, "ops"),
+        (&snapshots[4], &second_boot, "ops"),
+    ] {
+        assert_eq!(snapshot["sandbox.boot_id"], boot.trim());
+        assert_eq!(snapshot["labels"]["team"], team);
+        assert_eq!(snapshot["sandbox.id"], snapshots[0]["sandbox.id"]);
+    }
+    assert!(snapshots[0]["sandbox.id"].is_number());
+    assert!(snapshots[0]["sandbox.run_id"].is_null());
+    assert!(snapshots[1]["sandbox.run_id"].is_number());
+    assert_eq!(
+        snapshots[1]["sandbox.run_id"],
+        snapshots[2]["sandbox.run_id"]
+    );
+    assert!(snapshots[3]["sandbox.run_id"].is_null());
+    assert!(snapshots[4]["sandbox.run_id"].is_number());
+    assert_ne!(
+        snapshots[1]["sandbox.run_id"],
+        snapshots[4]["sandbox.run_id"]
+    );
 }
 
 /// Snapshot path: after exec returns, the relay tap should have
@@ -55,7 +146,13 @@ async fn logs_captures_exec_stdout_from_running_sandbox() {
         .await
         .expect("read logs");
 
+    #[cfg(all(unix, feature = "local"))]
+    let log_directory = std::fs::metadata(log_dir_for(name));
+
     stop_and_remove(name).await;
+
+    #[cfg(all(unix, feature = "local"))]
+    assert_eq!(log_directory.unwrap().permissions().mode() & 0o777, 0o700);
 
     let matched: Vec<_> = entries.iter().filter(|e| contains(e, marker)).collect();
     assert!(

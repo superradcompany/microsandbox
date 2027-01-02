@@ -33,6 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::runtime::launch_input::{legacy_cwd, legacy_env, unsupported};
+use crate::setup::{self, ResolvedRuntime};
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig};
 
 //--------------------------------------------------------------------------------------------------
@@ -60,6 +61,15 @@ pub(crate) struct LaunchContract {
     pub machine: bool,
     /// Whether per-header secret scopes survive launch decoding.
     pub header_fields: bool,
+}
+
+/// Only an explicit request requires rotation support from an older runtime.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsLogRotation {
+    Automatic,
+    Disabled,
+    Required,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +106,40 @@ struct OwnRuntime {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(any(windows, test))]
+impl WindowsLogRotation {
+    #[cfg(windows)]
+    pub(crate) fn configured() -> MicrosandboxResult<Self> {
+        Self::parse(std::env::var_os("MSB_WINDOWS_RUNTIME_LOG_ROTATION").as_deref())
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> MicrosandboxResult<Self> {
+        match value {
+            None => Ok(Self::Automatic),
+            Some(value) if value == "0" => Ok(Self::Disabled),
+            Some(value) if value == "1" => Ok(Self::Required),
+            _ => Err(MicrosandboxError::InvalidConfig(
+                "MSB_WINDOWS_RUNTIME_LOG_ROTATION must be 0 or 1".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn enabled(self, path: &Path) -> MicrosandboxResult<bool> {
+        if self == Self::Disabled {
+            return Ok(false);
+        }
+        let advertised = capabilities(path).await?;
+        let supported =
+            advertised.protocols.contains(&2) && advertised.windows_runtime_log_rotation;
+        if self == Self::Required && !supported {
+            return Err(MicrosandboxError::Runtime(upgrade_required(
+                "Windows runtime log rotation",
+            )));
+        }
+        Ok(supported)
+    }
+}
 
 impl LaunchContract {
     /// Probe network features that `machine` runtimes advertise individually. Earlier contracts
@@ -724,11 +768,49 @@ async fn bounded_advertise(
         .map_err(|_| MicrosandboxError::Runtime("runtime version probe failed".into()))
 }
 
+/// Select the same runtime for preflight and spawn, including first-use installation.
+pub(crate) async fn resolve_launch_runtime(
+    global: &GlobalConfig,
+) -> MicrosandboxResult<ResolvedRuntime> {
+    #[cfg(feature = "embed-binaries")]
+    return setup::ensure_runtime(
+        global,
+        setup::InstallOptions {
+            source: setup::InstallSource::EmbeddedArchive,
+            ..Default::default()
+        },
+    )
+    .await;
+    #[cfg(not(feature = "embed-binaries"))]
+    setup::resolve_runtime(global)
+}
+
 /// Check launch intent before create can replace an existing sandbox.
 /// Host paths, named volumes and network slots are checked again in the final encoder.
 pub(crate) async fn validate_runtime_config(
     config: &SandboxConfig,
     global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    #[cfg(windows)]
+    let requires_rotation = WindowsLogRotation::configured()? == WindowsLogRotation::Required;
+    #[cfg(not(windows))]
+    let requires_rotation = false;
+    validate_config(config, global, requires_rotation).await
+}
+
+/// Recovery and saved edits still need storage and configuration checks, but
+/// they do not start a VM or consume the launcher's log rotation setting.
+pub(crate) async fn validate_offline_config(
+    config: &SandboxConfig,
+    global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    validate_config(config, global, false).await
+}
+
+async fn validate_config(
+    config: &SandboxConfig,
+    global: &GlobalConfig,
+    requires_rotation: bool,
 ) -> MicrosandboxResult<()> {
     #[cfg(feature = "net")]
     let network = config.local_network_config()?;
@@ -738,31 +820,31 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_runtime = needs_guard || requires_rotation;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            if config.spec.resources.nested_virt == Some(true) || needs_runtime =>
         {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
-            crate::setup::ensure_runtime(
-                global,
-                crate::setup::InstallOptions {
-                    source: crate::setup::InstallSource::EmbeddedArchive,
-                    ..Default::default()
-                },
-            )
-            .await?
+            resolve_launch_runtime(global).await?
         }
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            if config.spec.resources.nested_virt != Some(true) && !needs_runtime =>
         {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
     require_protected_guest_state(&runtime.msb_path).await?;
+    #[cfg(windows)]
+    if requires_rotation {
+        WindowsLogRotation::Required
+            .enabled(&runtime.msb_path)
+            .await?;
+    }
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
         require_restore_guard(
@@ -1312,6 +1394,28 @@ mod tests {
     // real-runtime compatibility tests and production callers do not acquire this mutex.
     #[cfg(unix)]
     static PROBE_FIXTURES: Mutex<()> = Mutex::const_new(());
+
+    #[test]
+    fn windows_runtime_log_rotation_defaults_to_negotiation() {
+        assert_eq!(
+            WindowsLogRotation::parse(None).unwrap(),
+            WindowsLogRotation::Automatic
+        );
+        assert_eq!(
+            WindowsLogRotation::parse(Some("0".as_ref())).unwrap(),
+            WindowsLogRotation::Disabled
+        );
+        assert_eq!(
+            WindowsLogRotation::parse(Some("1".as_ref())).unwrap(),
+            WindowsLogRotation::Required
+        );
+        for value in ["", "true", "2"] {
+            assert!(matches!(
+                WindowsLogRotation::parse(Some(value.as_ref())),
+                Err(MicrosandboxError::InvalidConfig(_))
+            ));
+        }
+    }
 
     #[test]
     fn symlinked_bind_roots_are_only_refused_from_the_enforcing_runtime() {
@@ -2364,6 +2468,7 @@ mod tests {
             "protocols": [2, 1],
             "protected_guest_state": true,
             "storage_reader": true,
+            "windows_runtime_log_rotation": true,
             "required_restore_backing": true,
             "tcp_accept_queue_size": true,
             "tcp_nagle": true,
@@ -2420,6 +2525,12 @@ mod tests {
             require_protected_guest_state(&path).await.is_ok(),
         );
         check(
+            "WindowsLogRotation",
+            WindowsLogRotation::Automatic.enabled(&path).await.unwrap()
+                && WindowsLogRotation::Required.enabled(&path).await.unwrap()
+                && !WindowsLogRotation::Disabled.enabled(&path).await.unwrap(),
+        );
+        check(
             "require_restore_backing",
             require_restore_backing(&path).await.is_ok(),
         );
@@ -2471,6 +2582,26 @@ mod tests {
         assert!(probed.is_empty(), "checks that probed again: {probed:?}");
 
         require_restore_guard(&capabilities(&path).await.unwrap(), true, true).unwrap();
+
+        // A pre-rotation runtime remains usable for ordinary launches.
+        let mut previous = all_capabilities();
+        previous.windows_runtime_log_rotation = false;
+        CAPABILITIES
+            .lock()
+            .await
+            .get_mut(&canonical)
+            .unwrap()
+            .capabilities = Arc::new(previous);
+        require_protected_guest_state(&path).await.unwrap();
+        assert!(!WindowsLogRotation::Automatic.enabled(&path).await.unwrap());
+        let error = WindowsLogRotation::Required
+            .enabled(&path)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Windows runtime log rotation"),
+            "{error}"
+        );
 
         // A changed executable is never answered from the old advertisement.
         std::fs::write(&path, b"still not an executable, but longer").unwrap();
@@ -2565,6 +2696,140 @@ mod tests {
         assert!(error.to_string().contains("Probe failed"), "{error}");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_restart_refusal_keeps_the_recorded_process_running() {
+        use std::process::Command;
+
+        use microsandbox_db::entity::{run, sandbox};
+        use sea_orm::{EntityTrait, Set};
+
+        use crate::context::Context;
+        use crate::runtime::ownership::{RuntimeProcess, tests::ChildFixture};
+        use crate::sandbox::{RestartOptions, SandboxStatus};
+
+        // Keep launcher settings isolated from other tests in this process.
+        if std::env::var_os("MSB_TEST_ROTATION_RESTART").is_none() {
+            for setting in ["1", "invalid"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "windows_restart_refusal_keeps_the_recorded_process_running",
+                        "--nocapture",
+                    ])
+                    .env("MSB_TEST_ROTATION_RESTART", "1")
+                    .env("MSB_WINDOWS_RUNTIME_LOG_ROTATION", setting)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let msb = dir.path().join("msb.exe");
+        let library = dir.path().join("libkrunfw.dll");
+        std::fs::write(&msb, b"cached legacy runtime").unwrap();
+        std::fs::write(&library, b"test library").unwrap();
+        let canonical = std::fs::canonicalize(&msb).unwrap();
+        let _evict = EvictCapabilities(canonical.clone());
+        let file = File::open(&canonical).unwrap();
+        let mut legacy = all_capabilities();
+        legacy.windows_runtime_log_rotation = false;
+        // Offline admission also validates the saved launch contract. Seed
+        // both caches so this fixture never needs to execute the dummy file.
+        CONTRACTS.lock().await.insert(
+            canonical.clone(),
+            CachedContract {
+                identity: FileIdentity::capture(&file).unwrap(),
+                contract: LaunchContract::from_capabilities(&Version::new(0, 8, 7), &legacy)
+                    .unwrap(),
+                _file: file.try_clone().unwrap(),
+            },
+        );
+        CAPABILITIES.lock().await.insert(
+            canonical.clone(),
+            CachedCapabilities {
+                identity: FileIdentity::capture(&file).unwrap(),
+                capabilities: Arc::new(legacy),
+                _file: file,
+            },
+        );
+
+        let mut global = GlobalConfig {
+            home: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        global.paths.msb = Some(msb);
+        global.paths.libkrunfw = Some(library);
+        let expected = if std::env::var("MSB_WINDOWS_RUNTIME_LOG_ROTATION").unwrap() == "1" {
+            "Windows runtime log rotation"
+        } else {
+            "MSB_WINDOWS_RUNTIME_LOG_ROTATION must be 0 or 1"
+        };
+        let mut config = SandboxConfig::default();
+        let name = "restart-rotation";
+        config.spec.name = name.into();
+        validate_offline_config(&config, &global).await.unwrap();
+        let error = validate_runtime_config(&config, &global).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        CONTRACTS.lock().await.remove(&canonical);
+
+        let local = Arc::new(crate::test_support::local_backend(global));
+        let db = local.db().await.unwrap();
+        let id = sandbox::Entity::insert(sandbox::ActiveModel {
+            name: Set(name.into()),
+            status: Set(SandboxStatus::Running),
+            config: Set(serde_json::to_string(&config).unwrap()),
+            ephemeral: Set(false),
+            ..Default::default()
+        })
+        .exec(db.write())
+        .await
+        .unwrap()
+        .last_insert_id;
+        let child = ChildFixture::start();
+        let process = RuntimeProcess::capture(child.pid()).unwrap().unwrap();
+        run::Entity::insert(run::ActiveModel {
+            sandbox_id: Set(id),
+            pid: Set(Some(child.pid())),
+            status: Set(run::RunStatus::Running),
+            ..Default::default()
+        })
+        .exec(db.write())
+        .await
+        .unwrap();
+        let run = crate::LocalContext::load_active_run(db.read(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = local.sandboxes_dir().join(name).join("runtime");
+        std::fs::create_dir_all(&directory).unwrap();
+        process.publish(&directory, &run, false).unwrap();
+
+        let record = local.sandbox_ops().get(local.clone(), name).await.unwrap();
+        assert_eq!(record.status_snapshot(), SandboxStatus::Running);
+        for force in [false, true] {
+            let result = record
+                .restart_with(RestartOptions {
+                    force,
+                    ..Default::default()
+                })
+                .await;
+            let error = result.err().expect("restart must be refused");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(process.alive().unwrap());
+            let active = crate::LocalContext::load_active_run(db.read(), id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(active.id, run.id);
+            assert_eq!(
+                record.refresh().await.unwrap().status_snapshot(),
+                SandboxStatus::Running
+            );
+        }
+    }
+
     /// Create and restart admission refuse a restore guard the selected runtime
     /// does not advertise, before any later launch check runs.
     #[tokio::test]
@@ -2618,15 +2883,18 @@ mod tests {
                     },
                 );
 
-                let result = validate_runtime_config(config, &global).await;
-
-                let refused = result
-                    .as_ref()
-                    .is_err_and(|error| error.to_string().contains(refusal));
-                assert_eq!(
-                    refused, !advertised,
-                    "{field} advertised {advertised}: {result:?}"
-                );
+                for result in [
+                    validate_runtime_config(config, &global).await,
+                    validate_offline_config(config, &global).await,
+                ] {
+                    let refused = result
+                        .as_ref()
+                        .is_err_and(|error| error.to_string().contains(refusal));
+                    assert_eq!(
+                        refused, !advertised,
+                        "{field} advertised {advertised}: {result:?}"
+                    );
+                }
             }
         }
     }

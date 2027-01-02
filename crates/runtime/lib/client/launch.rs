@@ -63,6 +63,9 @@ pub struct LaunchCapabilities {
     /// The runtime can validate its selected agent before opening recovery preview disks.
     #[serde(default)]
     pub storage_reader: bool,
+    /// The Windows machine command supports launcher-controlled rotation of runtime.log.
+    #[serde(default)]
+    pub windows_runtime_log_rotation: bool,
     /// Host journals and checkpoint storage are excluded from the guest runtime share.
     /// Absence is unsafe for every launch, including restarts of legacy sandboxes.
     #[serde(default)]
@@ -595,6 +598,7 @@ mod tests {
     fn restore_guard_capabilities_default_off_and_are_always_advertised() {
         let legacy: LaunchCapabilities =
             serde_json::from_value(serde_json::json!({"protocols": [2, 1]})).unwrap();
+        assert!(!legacy.windows_runtime_log_rotation);
         assert!(!legacy.deferred_command_bindings && !legacy.restored_exec_limits);
 
         let current: LaunchCapabilities = serde_json::from_value(serde_json::json!({
