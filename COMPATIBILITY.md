@@ -239,6 +239,13 @@ WebSocket sessions do not gain HTTP inspection. Older runtimes keep connection-l
 settings until reconnect, even with a newer SDK. An older SDK using a new runtime
 gets the new request behavior through the existing secret update operation.
 
+On local runtimes with live installation, a replacement secret may reuse a
+placeholder removed earlier or in the same update. The proxy matches the
+placeholder regardless of the environment variable that supplied it. Existing
+processes can therefore use the replacement under its current policy. An active
+binding still reserves its placeholder, including when its removal is deferred
+to the next start. This changes no wire or storage format.
+
 ## 5. Launcher-to-Runtime Process Protocol
 
 In v0.7.0, the private launcher is `msb machine`; `msb sandbox` is the public command group and `sbx` is its alias. The current CLI also recognizes previous internal `msb sandbox` launches. The SDK selects the tested v0.6.x launch contract for previous executables and encodes the corresponding arguments and JSON. Public top-level verbs such as `msb run` remain supported.

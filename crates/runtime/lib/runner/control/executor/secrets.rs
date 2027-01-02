@@ -1,6 +1,5 @@
 //! Stage new proxy bindings, managed TLS trust and guest placeholders for one catalog commit.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use microsandbox_network::network::{GuestTrust, NetworkSettingsHandle, PreparedNetworkSettings};
@@ -23,14 +22,6 @@ pub(super) struct SecretInstallation<'a> {
     pub batch: &'a SecretInstallBatch,
     pub checkpoint: &'a mut CheckpointCoordinator,
     pub trust_uncertain: &'a mut bool,
-    pub placeholder_owners: &'a mut PlaceholderOwners,
-}
-
-/// Processes can retain placeholders for the entire boot. Keep only the
-/// placeholder and its original environment name, never the resolved value.
-#[derive(Default)]
-pub(super) struct PlaceholderOwners {
-    bindings: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Interception {
@@ -50,38 +41,6 @@ pub(super) struct PreparedSecrets<'a> {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
-
-impl PlaceholderOwners {
-    pub(super) fn record(&mut self, config: &SecretsConfig) {
-        for entry in &config.secrets {
-            self.bindings
-                .entry(entry.placeholder.clone())
-                .or_default()
-                .insert(entry.env_var.clone());
-        }
-    }
-
-    fn validate_additions(
-        &self,
-        batch: &SecretInstallBatch,
-        target: &SecretsConfig,
-    ) -> Result<(), ControlError> {
-        for entry in &target.secrets {
-            if batch.additions.contains_key(&entry.env_var)
-                && self
-                    .bindings
-                    .get(&entry.placeholder)
-                    .is_some_and(|owners| owners.iter().any(|owner| owner != &entry.env_var))
-            {
-                return Err(ControlError::rejected(
-                    "invalid_request",
-                    "another secret used this placeholder during this boot. Choose a different placeholder or restart the sandbox",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
 
 impl<'a> SecretInstallation<'a> {
     /// Build both views from the checked catalog entry. Only the proxy copy receives values.
@@ -134,7 +93,6 @@ impl<'a> SecretInstallation<'a> {
             &mut snapshot,
             defaults,
             &environment,
-            self.placeholder_owners,
         )?;
         network.insert(
             "secrets".into(),
@@ -231,7 +189,6 @@ impl PreparedSecrets<'_> {
                 ));
             }
         }
-        self.installation.placeholder_owners.record(&self.snapshot);
         self.handle.publish(self.snapshot);
         Ok(())
     }
@@ -248,7 +205,6 @@ fn stage_entries(
     snapshot: &mut SecretsConfig,
     defaults: &mut ExecDefaultsUpdateRequest,
     environment: &[EnvVar],
-    owners: &PlaceholderOwners,
 ) -> Result<(), ControlError> {
     if batch.additions.is_empty()
         && !batch
@@ -258,8 +214,6 @@ fn stage_entries(
     {
         return Err(invalid());
     }
-    // Removing the old binding below must not make its placeholder available.
-    owners.validate_additions(batch, target)?;
 
     // Existing bindings may have pending policy changes. Apply only the requested
     // fields, retaining unrelated source references and already-resolved values.
@@ -309,7 +263,8 @@ fn stage_entries(
             }
         }
     }
-    // Keep caller order, including for overlapping placeholders.
+    // A removed placeholder can be reused. Check only the surviving bindings
+    // and earlier additions, in caller order.
     let mut installed = 0;
     for entry in &target.secrets {
         let Some(value) = batch.additions.get(&entry.env_var) else {
@@ -319,9 +274,10 @@ fn stage_entries(
             || !entry.value.is_empty()
             || recorded.contains_env_var(&entry.env_var)
             || snapshot.contains_env_var(&entry.env_var)
-            || snapshot
+            || recorded
                 .secrets
                 .iter()
+                .chain(&snapshot.secrets)
                 .any(|old| old.placeholder == entry.placeholder)
         {
             return Err(invalid());
@@ -430,11 +386,12 @@ mod tests {
     }
 
     #[test]
-    fn mixed_install_keeps_values_out_of_catalog_and_guest_defaults() {
+    fn mixed_install_reuses_removed_placeholder_and_keeps_values_host_only() {
         let mut recorded = SecretsConfig {
             secrets: vec![entry("OLD"), entry("DROP")],
             ..Default::default()
         };
+        recorded.secrets[1].placeholder = "custom-token".into();
         let mut snapshot = recorded.clone();
         let mut target = SecretsConfig {
             secrets: vec![entry("OLD"), entry("NEW")],
@@ -470,7 +427,6 @@ mod tests {
             &mut snapshot,
             &mut defaults,
             &[],
-            &PlaceholderOwners::default(),
         )
         .unwrap();
 
@@ -479,6 +435,7 @@ mod tests {
             assert!(saved.value.is_empty());
             assert_eq!(saved.env_var, desired.env_var);
             assert_eq!(saved.source, desired.source);
+            assert_eq!(saved.placeholder, desired.placeholder);
             assert_eq!(saved.allowed_hosts, desired.allowed_hosts);
         }
         assert_eq!(defaults.env_set, ["NEW=custom-token"]);
@@ -519,7 +476,6 @@ mod tests {
             &mut snapshot,
             &mut defaults,
             &[EnvVar::new("OVERRIDE", "user-value")],
-            &PlaceholderOwners::default(),
         )
         .unwrap();
 
@@ -527,71 +483,6 @@ mod tests {
         assert!(defaults.env_set.is_empty());
         assert!(recorded.secrets.is_empty());
         assert!(snapshot.secrets.is_empty());
-    }
-
-    #[test]
-    fn removed_placeholders_stay_reserved_across_live_batches() {
-        let mut recorded = SecretsConfig {
-            secrets: vec![entry("OLD")],
-            ..Default::default()
-        };
-        let mut snapshot = recorded.clone();
-        let mut owners = PlaceholderOwners::default();
-        owners.record(&snapshot);
-        let mut target = SecretsConfig {
-            secrets: vec![entry("NEW")],
-            ..Default::default()
-        };
-        target.secrets[0].placeholder = entry("OLD").placeholder;
-        let mut batch = SecretInstallBatch {
-            additions: [("NEW".into(), SecretValue("host-only".into()))].into(),
-            changes: vec![SecretChange::Remove { name: "OLD".into() }],
-        };
-        let mut defaults = ExecDefaultsUpdateRequest::default();
-
-        let error = stage_entries(
-            &batch,
-            &target,
-            &mut recorded,
-            &mut snapshot,
-            &mut defaults,
-            &[],
-            &owners,
-        )
-        .unwrap_err();
-        assert_eq!(error.effect, ErrorEffect::None);
-        assert!(recorded.contains_env_var("OLD"));
-        assert!(snapshot.contains_env_var("OLD"));
-        assert!(defaults.env_set.is_empty());
-        assert!(defaults.env_remove.is_empty());
-
-        // A separate removal also leaves the old placeholder in running processes.
-        snapshot.secrets.clear();
-        recorded.secrets.clear();
-        batch.changes.clear();
-        assert!(
-            stage_entries(
-                &batch,
-                &target,
-                &mut recorded,
-                &mut snapshot,
-                &mut defaults,
-                &[],
-                &owners
-            )
-            .is_err()
-        );
-        stage_entries(
-            &batch,
-            &target,
-            &mut recorded,
-            &mut snapshot,
-            &mut defaults,
-            &[],
-            &PlaceholderOwners::default(),
-        )
-        .unwrap();
-        assert!(snapshot.contains_env_var("NEW"));
     }
 
     #[test]
@@ -615,7 +506,6 @@ mod tests {
             &mut snapshot,
             &mut defaults,
             &[EnvVar::new("NEW", "override")],
-            &PlaceholderOwners::default(),
         )
         .unwrap_err();
 
@@ -656,7 +546,6 @@ mod tests {
                 &mut snapshot,
                 &mut defaults,
                 &[],
-                &PlaceholderOwners::default(),
             )
             .unwrap_err();
 

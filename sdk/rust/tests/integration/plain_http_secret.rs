@@ -779,6 +779,47 @@ done | nc host.microsandbox.internal {port}"#
         stdin.write(b"third\n").await.unwrap();
         assert_request("$MSB_API_KEY").await;
 
+        // Allowing a restart must still keep the original process and socket alive.
+        sb.modify()
+            .secret(|s| {
+                s.env("REPLACEMENT")
+                    .placeholder("$MSB_API_KEY")
+                    .value("replacement")
+                    .allow("host.microsandbox.internal")
+                    .require_tls_identity(false)
+            })
+            .restart()
+            .apply()
+            .await
+            .unwrap();
+        let env = sb
+            .shell(r#"printf '%s %s' "${API_KEY-unset}" "$REPLACEMENT""#)
+            .await
+            .unwrap();
+        assert_eq!(env.stdout().unwrap(), "unset $MSB_API_KEY");
+        stdin.write(b"fourth\n").await.unwrap();
+        assert_request("replacement").await;
+
+        // Hand the placeholder back in one update, without a gap in substitution.
+        sb.modify()
+            .remove_secret("REPLACEMENT")
+            .secret(|s| {
+                s.env("API_KEY")
+                    .value("restored")
+                    .allow("host.microsandbox.internal")
+                    .require_tls_identity(false)
+            })
+            .apply()
+            .await
+            .unwrap();
+        let env = sb
+            .shell(r#"printf '%s %s' "$API_KEY" "${REPLACEMENT-unset}""#)
+            .await
+            .unwrap();
+        assert_eq!(env.stdout().unwrap(), "$MSB_API_KEY unset");
+        stdin.write(b"fifth\n").await.unwrap();
+        assert_request("restored").await;
+
         stdin.close().await.unwrap();
         drop(reader);
         client.wait().await.unwrap();

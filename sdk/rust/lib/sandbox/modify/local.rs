@@ -1733,8 +1733,8 @@ fn build_plan(
         secrets_remove: &patch.secrets_remove,
     });
     // Only local runtimes with an active snapshot can install a brand-new binding.
-    // A removal cannot retract a placeholder from a running process, even
-    // when the removal and addition are part of the same modification.
+    // Only a live removal in this patch frees a running placeholder.
+    // A removal saved for the next start leaves the old binding active.
     let explicit_tls_change = patch
         .network
         .as_ref()
@@ -1760,7 +1760,8 @@ fn build_plan(
                     !entries.contains_key(&secret.name)
                         && !entries.values().any(|entry| {
                             matches!(entry, RunningSecret::Known(old)
-                                if Some(&old.placeholder) == secret.after_ref.as_ref())
+                                if Some(&old.placeholder) == secret.after_ref.as_ref()
+                                    && !patch.secrets_remove.contains(&old.name))
                         })
                 })
             }
@@ -13265,7 +13266,7 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
-    fn live_removal_cannot_transfer_a_placeholder_to_another_secret() {
+    fn live_removal_frees_a_placeholder_for_another_secret() {
         let config = config_with_secret("OLD", SECRET_SENTINEL);
         let mut replacement = source_spec("NEW", &["service.example"]);
         replacement.placeholder = Some("$MSB_OLD".into());
@@ -13288,21 +13289,18 @@ mod tests {
             )
         };
 
-        let live = preview(&patch, ModificationPolicy::NoRestart);
-        assert!(plan_requires_restart(&live));
-        assert!(validate_apply_supported(&live).is_err());
+        for policy in [ModificationPolicy::NoRestart, ModificationPolicy::Restart] {
+            let plan = preview(&patch, policy);
+            assert!(validate_apply_supported(&plan).is_ok());
+            assert_eq!(
+                secret_plan_dispositions(&plan),
+                [ModificationDisposition::Live; 2]
+            );
+        }
 
-        let restart = preview(&patch, ModificationPolicy::Restart);
-        assert!(plan_requires_restart(&restart));
-        assert!(validate_apply_supported(&restart).is_ok());
-
-        patch.secrets[0].placeholder = None;
-        let distinct = preview(&patch, ModificationPolicy::NoRestart);
-        assert!(validate_apply_supported(&distinct).is_ok());
-        assert_eq!(
-            secret_plan_dispositions(&distinct),
-            [ModificationDisposition::Live; 2]
-        );
+        patch.secrets_remove.clear();
+        let duplicate = preview(&patch, ModificationPolicy::Restart);
+        assert!(validate_apply_supported(&duplicate).is_err());
     }
 
     #[cfg(feature = "net")]

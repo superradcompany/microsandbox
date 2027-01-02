@@ -212,7 +212,6 @@ impl RuntimeControlExecutor {
                     batch,
                     checkpoint: &mut state.checkpoint,
                     trust_uncertain: &mut state.guest_trust_uncertain,
-                    placeholder_owners: &mut state.placeholder_owners,
                 }),
             },
             |journal, source| journal.confirm(source),

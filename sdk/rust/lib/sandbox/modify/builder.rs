@@ -502,8 +502,10 @@ impl SecretPatchBuilder {
 
     /// Set the guest-visible placeholder. New secrets default to
     /// `$MSB_<env_var>`, matching create-time secret configuration.
-    /// Placeholder changes cannot reach already-running processes, so they
-    /// classify as restart-required on a running sandbox.
+    /// Changing an existing secret's placeholder requires a restart. On a
+    /// compatible local runtime, a new secret can reuse a placeholder removed
+    /// earlier or in this update. Processes still sending that placeholder
+    /// use the new secret wherever its policy allows substitution.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.spec.placeholder = Some(placeholder.into());
         self
