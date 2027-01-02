@@ -510,6 +510,69 @@ impl RuntimeControlExecutor {
             .block_on(writer.exec_controls.signal(&writer, request))
     }
 
+    /// Queue `core.shutdown` through the relay's ordinary control writer without
+    /// consuming one of the 128 agent-relay client slots.
+    ///
+    /// Waits without holding `self.state` for the relay writer to come online
+    /// during fresh boot (`Starting`), then acquires `self.state` to serialize
+    /// against lifecycle mutations (pause, checkpoint, branch, compaction, and
+    /// unconfirmed activation) before queueing shutdown.
+    pub(crate) fn guest_shutdown(&self) -> Result<(), FramedControlError> {
+        use crate::runner::workload_control::OrdinaryWriterWaitError;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        if self
+            .resident_paused
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(FramedControlError::rejected(
+                "runtime_paused",
+                "cannot gracefully stop paused sandbox; resume it first or explicitly kill it",
+            ));
+        }
+        let wait_budget = deadline.saturating_duration_since(std::time::Instant::now());
+        let writer = self
+            .signal_runtime
+            .block_on(self.signal_workload.wait_for_ordinary_writer(wait_budget))
+            .map_err(|error| match error {
+                OrdinaryWriterWaitError::Closed => {
+                    FramedControlError::rejected("runtime_closed", "guest transport is unavailable")
+                }
+                OrdinaryWriterWaitError::TimedOut => FramedControlError::rejected(
+                    "runtime_not_ready",
+                    "timed out waiting for guest transport readiness",
+                ),
+            })?;
+
+        let state = self.state.lock().unwrap();
+        if state.user_pause.is_some()
+            || self
+                .resident_paused
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(FramedControlError::rejected(
+                "runtime_paused",
+                "cannot gracefully stop paused sandbox; resume it first or explicitly kill it",
+            ));
+        }
+        if state.retention.record().pending == Some(crate::retention::RetentionTransition::Start) {
+            return Err(FramedControlError::rejected(
+                "runtime_busy",
+                "runtime activation has not confirmed its configuration",
+            ));
+        }
+        if state.lifecycle != RuntimeLifecycle::Running {
+            return Err(FramedControlError::rejected(
+                "runtime_busy",
+                "runtime lifecycle does not currently admit shutdown",
+            ));
+        }
+        let send_budget = deadline.saturating_duration_since(std::time::Instant::now());
+        self.signal_runtime
+            .block_on(writer.request_guest_shutdown(send_budget))
+            .map_err(|error| FramedControlError::rejected("guest_shutdown_failed", error))
+    }
+
     fn execute_locked(
         &self,
         state: &mut ExecutorState,

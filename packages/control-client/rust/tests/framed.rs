@@ -135,12 +135,15 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
         welcome(&mut server, 64).await;
         let request = codec::read_raw_frame(&mut server).await.unwrap();
         let envelope = Envelope::decode(&request.body).unwrap();
-        assert_eq!((envelope.v, envelope.t.as_str()), (2, "control.pause"));
+        assert_eq!(
+            (envelope.v, envelope.t.as_str()),
+            (CONTROL_GENERATION, "control.pause")
+        );
         assert_eq!(envelope.payload::<Pause>().unwrap(), Pause::default());
         codec::write_raw_frame(
             &mut server,
             &Envelope::new(
-                2,
+                CONTROL_GENERATION,
                 "control.pause.state",
                 &PauseState {
                     paused: true,
@@ -156,7 +159,7 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
         .unwrap();
     });
     let client = ControlClient::connect_stream(stream).await.unwrap();
-    assert_eq!(client.ready().welcome.generation, 2);
+    assert_eq!(client.ready().welcome.generation, CONTROL_GENERATION);
     assert!(
         client
             .request_typed(&PauseRuntime::default())
@@ -226,7 +229,7 @@ async fn invalid_welcome_never_admits_an_application_request() {
             let mut generation = 1;
             match case {
                 0 => selected.protocol = "other".into(),
-                1 => selected.generation = 3,
+                1 => selected.generation = CONTROL_GENERATION + 1,
                 2 => selected.max_frame_size = 4095,
                 3 => selected.max_frame_size = 4 * 1024 * 1024 + 1,
                 4 => selected.max_in_flight = 65,
@@ -587,4 +590,25 @@ fn resize_extension_is_opt_in_and_has_no_legacy_mutation_fallback() {
     ));
     let decoded: ResizeRequest = wire::decode_record(&request.message().unwrap().payload).unwrap();
     assert_eq!(decoded, request.0);
+}
+
+#[test]
+fn shutdown_guest_uses_generation_three_with_no_legacy_json_fallback() {
+    let encoded = ShutdownGuest.message().unwrap();
+    assert_eq!(encoded.message_type, "control.shutdown");
+    assert_eq!(ShutdownGuest.min_generation(), 3);
+    assert_eq!(
+        ShutdownGuest
+            .decode(message_at(3, "control.shutdown.result", &Empty {}))
+            .unwrap(),
+        Empty {}
+    );
+    assert!(matches!(
+        ShutdownGuest.decode(message_at(2, "control.shutdown.result", &Empty {})),
+        Err(ControlClientError::InvalidResponse { .. })
+    ));
+    assert!(matches!(
+        ShutdownGuest.compatibility_json_bytes(),
+        Err(ControlClientError::UnsupportedMode)
+    ));
 }

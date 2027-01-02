@@ -19,7 +19,10 @@
 //!
 //!     cargo nextest run -p microsandbox --test integration --run-ignored=only stop_flush::
 
-use microsandbox::Sandbox;
+use std::time::Duration;
+
+use microsandbox::{Sandbox, sandbox::SandboxStatus};
+use microsandbox_protocol::AGENT_RELAY_MAX_CLIENTS;
 use test_utils::msb_test;
 
 const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
@@ -92,5 +95,72 @@ async fn graceful_stop_flushes_writes_to_rootfs() {
         stdout.trim(),
         MARKER_VALUE,
         "marker content did not survive graceful stop"
+    );
+}
+
+/// Graceful stop must still succeed even when all 128 agent relay client slots
+/// are occupied.
+#[msb_test]
+async fn graceful_stop_succeeds_when_agent_relay_is_full() {
+    let name = "stop-relay-full-2434";
+    cleanup(name).await;
+
+    let creator = Sandbox::builder(name)
+        .image(IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .create_detached()
+        .await
+        .expect("create detached sandbox");
+
+    let mut held = Vec::new();
+    let mut saturation_err = None;
+    for _ in 0..200 {
+        match Sandbox::get_running(name).await {
+            Ok(sb) => held.push(sb),
+            Err(err) => {
+                saturation_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let saturation_err = saturation_err.unwrap_or_else(|| {
+        panic!(
+            "expected agent relay to saturate at AGENT_RELAY_MAX_CLIENTS (held {})",
+            held.len()
+        )
+    });
+    assert!(
+        saturation_err.to_string().contains("early eof"),
+        "expected relay capacity exhaustion handshake error, got: {saturation_err}"
+    );
+    assert!(
+        held.len() >= AGENT_RELAY_MAX_CLIENTS as usize - 1,
+        "expected creator + {} receivers to fill {} relay slots, got {}",
+        AGENT_RELAY_MAX_CLIENTS - 1,
+        AGENT_RELAY_MAX_CLIENTS,
+        held.len()
+    );
+
+    // A separate handle with no existing relay connection must still be able
+    // to gracefully stop the sandbox while all relay slots are held.
+    let stopper = Sandbox::get(name).await.expect("get handle for stop");
+    let stop_result = stopper.stop_with_timeout(Duration::from_secs(30)).await;
+    let observed_status = match Sandbox::get(name).await {
+        Ok(s) => s.status().await.ok(),
+        Err(_) => None,
+    };
+
+    drop(held);
+    drop(creator);
+    cleanup(name).await;
+
+    stop_result.expect("graceful stop should succeed even while agent relay is full");
+    assert_eq!(
+        observed_status,
+        Some(SandboxStatus::Stopped),
+        "sandbox should be stopped after graceful stop"
     );
 }

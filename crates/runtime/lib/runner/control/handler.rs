@@ -107,6 +107,7 @@ pub(crate) enum Reply {
     DiskCheckpoint(DiskCheckpointState),
     Branch(BranchResult),
     Pause(PauseState),
+    GuestShutdown,
     RootDisk(RootDiskState),
     DiskCompact(DiskCompactionResult),
     Error(ControlError),
@@ -167,6 +168,7 @@ impl Reply {
             }
             Self::Branch(value) => Envelope::new(generation, "control.branch.result", value),
             Self::Pause(value) => Envelope::new(generation, "control.pause.state", value),
+            Self::GuestShutdown => Envelope::new(generation, "control.shutdown.result", &Empty {}),
             Self::RootDisk(value) => Envelope::new(generation, "control.root-disk.state", value),
             Self::DiskCompact(value) => {
                 Envelope::new(generation, "control.disk.compact.result", value)
@@ -221,6 +223,21 @@ impl Handler for ControlContext {
     }
 
     fn handle(&self, request: ControlOperation, generation: u8) -> Response {
+        if matches!(request, ControlOperation::GuestShutdown) {
+            return match self.executor.guest_shutdown() {
+                Ok(()) => Response {
+                    json: JsonControlResponse {
+                        ok: true,
+                        ..Default::default()
+                    },
+                    framed: Reply::GuestShutdown,
+                },
+                Err(error) => {
+                    let legacy = error.message.clone();
+                    Response::error(error, legacy)
+                }
+            };
+        }
         // Both transports enter the release's executor. Framed traffic cannot
         // bypass a checkpoint, resident pause, or revision ownership fence.
         let mutation = !matches!(
@@ -424,6 +441,12 @@ fn operation_to_legacy(
         },
         ControlOperation::Resume => Legacy::Resume,
         ControlOperation::PauseState => Legacy::PauseState,
+        ControlOperation::GuestShutdown => {
+            return Err(ControlError::rejected(
+                "unsupported_operation",
+                "guest shutdown requires framed control generation 3",
+            ));
+        }
         ControlOperation::RootDiskGrow(request) => Legacy::RootDiskGrow {
             size_bytes: request.size_bytes,
         },

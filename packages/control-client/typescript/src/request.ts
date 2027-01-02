@@ -1,4 +1,4 @@
-import { encodedMessage, encodeRecord, WireError, type EncodedMessage, type InboundFrame } from "@microsandbox/protocol-client";
+import { encodedMessage, encodeRecord, readRecord, WireError, type EncodedMessage, type InboundFrame } from "@microsandbox/protocol-client";
 import type { Mebibytes } from "@microsandbox/types/size";
 import { ControlClientError } from "./error.js";
 import {
@@ -231,6 +231,19 @@ export class GetPauseState extends GenerationTwoRequest<PauseState> {
   decode(frame: InboundFrame): PauseState { return checked(frame, "control.pause.state", decodePauseState, 2); }
   jsonRequest(): ExtendedLegacyControlRequest { return { op: "pause_state" }; }
   decodeJson(reply: JsonReply): PauseState { return reply.checked(value => jsonPause(value.get("pause"))); }
+}
+
+export class ShutdownGuest implements CompatibleControlRequest<Record<string, never>> {
+  readonly minGeneration = 3;
+  message(): EncodedMessage { return encodedMessage("control.shutdown", encodeRecord({})); }
+  decode(frame: InboundFrame): Record<string, never> {
+    return checked(frame, "control.shutdown.result", bytes => {
+      readRecord(bytes);
+      return {};
+    }, 3);
+  }
+  jsonRequest(): never { throw new ControlClientError("unsupported_mode"); }
+  decodeJson(): never { throw new ControlClientError("unsupported_mode"); }
 }
 
 export class GrowRootDisk extends GenerationTwoRequest<RootDiskState> {
